@@ -5,7 +5,22 @@ use std::process::ExitCode;
 use clap::{Parser, Subcommand};
 use serde::Serialize;
 
+/// Write a line to stderr, ignoring failures: a closed or broken stderr must never
+/// turn into a panic and change the exit code a script relies on.
+macro_rules! note {
+    ($($t:tt)*) => {{
+        use std::io::Write as _;
+        let _ = writeln!(std::io::stderr(), $($t)*);
+    }};
+}
+
+/// Every freed heap block is wiped first, so temporary copies of secrets made by
+/// parsers, formatting or growing buffers don't stay behind in freed memory.
+#[global_allocator]
+static ALLOC: passback_harden::alloc::ZeroizeOnFree = passback_harden::alloc::ZeroizeOnFree::system();
+
 mod build_info;
+mod vault_cmd;
 
 #[derive(Parser)]
 #[command(
@@ -18,12 +33,16 @@ struct Cli {
     /// Machine-readable JSON output.
     #[arg(long, global = true)]
     json: bool,
+    #[command(flatten)]
+    vault: vault_cmd::VaultArgs,
     #[command(subcommand)]
     cmd: Cmd,
 }
 
 #[derive(Subcommand)]
 enum Cmd {
+    #[command(flatten)]
+    Vault(Box<vault_cmd::VaultCmd>),
     /// Show version, build target and compiled-in features.
     Version,
     /// Run the cryptographic self-tests and report the result.
@@ -43,12 +62,30 @@ enum Cmd {
     },
 }
 
-fn emit<T: Serialize>(json: bool, value: &T, human: impl FnOnce(&T)) {
+/// Print `value` as JSON or, through `human`, as text. Written in one go; if stdout
+/// is closed or broken, exit 1 (never a panic, never exit 0 without the output).
+fn emit<T: Serialize>(json: bool, value: &T, human: impl FnOnce(&T, &mut String)) {
+    use std::io::Write as _;
+    let mut text = String::new();
     if json {
-        println!("{}", serde_json::to_string_pretty(value).expect("serializable"));
+        text = serde_json::to_string_pretty(value).expect("serializable");
+        text.push('\n');
     } else {
-        human(value);
+        human(value, &mut text);
     }
+    let mut out = std::io::stdout().lock();
+    if out.write_all(text.as_bytes()).and_then(|()| out.flush()).is_err() {
+        note!("passback: cannot write output");
+        std::process::exit(1);
+    }
+}
+
+/// Append a line to `emit`'s text.
+macro_rules! line_to {
+    ($o:expr, $($t:tt)*) => {{
+        use std::fmt::Write as _;
+        let _ = writeln!($o, $($t)*);
+    }};
 }
 
 #[derive(Serialize)]
@@ -96,20 +133,32 @@ fn main() -> ExitCode {
 /// can exercise the failure path; `main` always passes the real self-test.
 fn run(cli: Cli, hardening: passback_harden::Report, selftest: fn() -> passback_crypto::Result<()>) -> ExitCode {
     if let Err(e) = selftest() {
-        eprintln!("passback: {e}. This binary is not safe to use.");
+        note!("passback: {e}. This binary is not safe to use.");
         return ExitCode::from(70);
     }
 
     match cli.cmd {
+        Cmd::Vault(cmd) => {
+            if let Err(f) = vault_cmd::run(*cmd, &cli.vault, cli.json) {
+                // Messages can quote vault text (titles, a query): escaped like any
+                // other vault text shown on the terminal.
+                note!("passback: {}", vault_cmd::line(&f.message));
+                for d in &f.details {
+                    note!("  {}", vault_cmd::line(d));
+                }
+                return ExitCode::from(f.code);
+            }
+        }
         Cmd::Version => {
             let info = build_info::get();
-            emit(cli.json, &info, |i| {
-                println!("passback {} ({}, {})", i.version, i.target, i.commit);
-                println!("features: {}", i.features.join(", "));
+            emit(cli.json, &info, |i, o| {
+                line_to!(o, "passback {} ({}, {})", i.version, i.target, i.commit);
+                line_to!(o, "features: {}", i.features.join(", "));
             });
         }
-        Cmd::Selftest => emit(cli.json, &serde_json::json!({"selftest": "passed"}), |_| {
-            println!(
+        Cmd::Selftest => emit(cli.json, &serde_json::json!({"selftest": "passed"}), |_, o| {
+            line_to!(
+                o,
                 "self-tests passed: Argon2id, HKDF-SHA256, XChaCha20-Poly1305, Ed25519, X-Wing, composite signature, committing AEAD"
             );
         }),
@@ -124,15 +173,16 @@ fn run(cli: Cli, hardening: passback_harden::Report, selftest: fn() -> passback_
                 telemetry: "none",
                 suite: suite(),
             };
-            emit(cli.json, &s, |s| {
-                println!("self-test:   {}", s.selftest);
+            emit(cli.json, &s, |s, o| {
+                line_to!(o, "self-test:   {}", s.selftest);
                 for a in &s.hardening_applied {
-                    println!("hardening:   + {a}");
+                    line_to!(o, "hardening:   + {a}");
                 }
                 for m in &s.hardening_missing {
-                    println!("hardening:   - {m}");
+                    line_to!(o, "hardening:   - {m}");
                 }
-                println!(
+                line_to!(
+                    o,
                     "memory lock: {}",
                     if s.secure_memory_locked {
                         "yes"
@@ -140,20 +190,25 @@ fn run(cli: Cli, hardening: passback_harden::Report, selftest: fn() -> passback_
                         "no (raise RLIMIT_MEMLOCK)"
                     }
                 );
-                println!("network:     {}", s.network);
-                println!("telemetry:   {}", s.telemetry);
-                println!(
+                line_to!(o, "network:     {}", s.network);
+                line_to!(o, "telemetry:   {}", s.telemetry);
+                line_to!(
+                    o,
                     "suite {}:     {} | {} | {} | {}",
-                    s.suite.id, s.suite.kdf, s.suite.aead, s.suite.kem, s.suite.signature
+                    s.suite.id,
+                    s.suite.kdf,
+                    s.suite.aead,
+                    s.suite.kem,
+                    s.suite.signature
                 );
             });
         }
         Cmd::SelfHash => match build_info::self_hash() {
-            Ok((path, hash)) => emit(cli.json, &serde_json::json!({"path": path, "sha256": hash}), |_| {
-                println!("{hash}  {path}");
+            Ok((path, hash)) => emit(cli.json, &serde_json::json!({"path": path, "sha256": hash}), |_, o| {
+                line_to!(o, "{hash}  {}", vault_cmd::line(&path));
             }),
             Err(e) => {
-                eprintln!("passback: cannot read own executable: {e}");
+                note!("passback: cannot read own executable: {e}");
                 return ExitCode::FAILURE;
             }
         },
@@ -167,13 +222,13 @@ fn run(cli: Cli, hardening: passback_harden::Report, selftest: fn() -> passback_
                     emit(
                         cli.json,
                         &serde_json::json!({"m_mib": p.m_kib / 1024, "t": p.t, "p": p.p, "measured_ms": ms}),
-                        |_| {
-                            println!("Argon2id m={} MiB t={} p={} -> {} ms", p.m_kib / 1024, p.t, p.p, ms);
+                        |_, o| {
+                            line_to!(o, "Argon2id m={} MiB t={} p={} -> {} ms", p.m_kib / 1024, p.t, p.p, ms);
                         },
                     );
                 }
                 Err(e) => {
-                    eprintln!("passback: {e}");
+                    note!("passback: {e}");
                     return ExitCode::FAILURE;
                 }
             }

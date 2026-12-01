@@ -1,14 +1,17 @@
 //! The `.pbv` single-file vault container.
 //!
 //! ```text
-//! file   = magic "PASSBACK" (8) || format u16 (=1) || len(header) || header
+//! file   = magic "PASSBACK" (8) || format u16 (=2) || len(header) || header
 //!          || header_mac (32) || len(body) || body || len(sig) || file_sig
 //! header = suite || account_id (16) || salt (32) || kdf (12) || factor_mask (1)
 //!          || wrapped_account_key || sealed_identity
 //!          || len(kem_pk) || kem_pk || len(sig_pk) || sig_pk || created_ms (8)
 //! body   = n_vaults (4) || { vault_id (16) || wrapped_vault_key }*
 //!          || n_records (4) || record* || n_commits (4) || commit*
-//! header_mac = HMAC-SHA256(HKDF(account_key, "passback/v1/header-mac"), magic..header)
+//! header_mac = HMAC-SHA256(HKDF(account_key, "passback/v1/header-mac"),
+//!                "PASSBACK" || 0x0001 || header)
+//!              (always the format 1 bytes, whatever the file's format version:
+//!              the version is covered by file_sig instead)
 //! file_sig   = composite signature ("vault-file") over SHA-256(magic .. body)
 //! ```
 //!
@@ -41,8 +44,10 @@ use crate::{
 
 /// File magic.
 pub const MAGIC: &[u8; 8] = b"PASSBACK";
-/// Container format version.
-pub const FORMAT_VERSION: u16 = 1;
+/// Container format version written. Version 2 added erasable records.
+pub const FORMAT_VERSION: u16 = 2;
+/// Oldest container format version still read.
+pub const MIN_FORMAT_VERSION: u16 = 1;
 const MAX_HEADER: usize = 64 * 1024;
 /// Largest vault body (1 GiB).
 pub const MAX_BODY: usize = 1 << 30;
@@ -93,6 +98,21 @@ impl Vault {
     }
 }
 
+/// One version of an item, as recorded in the signed commit chain.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VersionInfo {
+    /// Item version.
+    pub version: u64,
+    /// Author's clock when it was committed (informational, not trusted).
+    pub time_ms: u64,
+    /// Device that committed it.
+    pub device: Id,
+    /// True if this version deleted the item.
+    pub deleted: bool,
+    /// True if this version's content was erased (the item was purged).
+    pub erased: bool,
+}
+
 /// An unlocked, fully verified vault file.
 pub struct VaultFile {
     account: Account,
@@ -114,6 +134,7 @@ pub struct Opened {
 pub struct Unlocked<'a> {
     account: Account,
     body: &'a [u8],
+    format: u16,
 }
 
 impl Unlocked<'_> {
@@ -127,6 +148,7 @@ impl Unlocked<'_> {
     pub fn verify(self, known: &BTreeMap<Id, Checkpoint>) -> Result<Opened> {
         let vaults = VaultFile::decode_body(
             self.body,
+            self.format,
             self.account.account_key(),
             self.account.identity().sign.public(),
         )?;
@@ -144,9 +166,7 @@ impl Unlocked<'_> {
 /// Read the public header without unlocking (to know which factors to ask for).
 pub fn peek(bytes: &[u8]) -> Result<Header> {
     let mut r = Reader::new(bytes);
-    if r.raw(8).ok() != Some(&MAGIC[..]) || r.u16().ok() != Some(FORMAT_VERSION) {
-        return Err(FormatError::NotAVault);
-    }
+    read_magic_and_version(&mut r)?;
     Header::decode(r.bytes(MAX_HEADER)?)
 }
 
@@ -176,9 +196,7 @@ impl VaultFile {
     /// this, then [`Unlocked::verify`].
     pub fn unlock<'a>(bytes: &'a [u8], factors: &[Factor<'_>]) -> Result<Unlocked<'a>> {
         let mut r = Reader::new(bytes);
-        if r.raw(8).ok() != Some(&MAGIC[..]) || r.u16().ok() != Some(FORMAT_VERSION) {
-            return Err(FormatError::NotAVault);
-        }
+        let format = read_magic_and_version(&mut r)?;
         let header_bytes = r.bytes(MAX_HEADER)?;
         let mac: [u8; 32] = r.fixed()?;
         let body = r.bytes(MAX_BODY)?;
@@ -194,10 +212,10 @@ impl VaultFile {
             .public()
             .verify("vault-file", &digest, file_sig)
             .map_err(|_| FormatError::FileSignature)?;
-        Ok(Unlocked { account, body })
+        Ok(Unlocked { account, body, format })
     }
 
-    fn decode_body(body: &[u8], ak: &AccountKey, signer: &VerifyingKey) -> Result<Vec<Vault>> {
+    fn decode_body(body: &[u8], format: u16, ak: &AccountKey, signer: &VerifyingKey) -> Result<Vec<Vault>> {
         let mut r = Reader::new(body);
         let mut vaults: BTreeMap<Id, Vault> = BTreeMap::new();
         for _ in 0..r.u32()? {
@@ -219,7 +237,15 @@ impl VaultFile {
         let mut records: BTreeMap<(Id, Id, u64), Record> = BTreeMap::new();
         for _ in 0..r.u32()? {
             let rec = Record::decode(&mut r)?;
-            records.insert((rec.vault_id, rec.item_id, rec.version), rec);
+            // Format 1 had only one kind of record; anything else there is forged or corrupt.
+            if format == 1 && (!rec.legacy || rec.is_erased()) {
+                return Err(passback_crypto::Error::Malformed("record kind for format 1").into());
+            }
+            // One record per item version: a second copy (say, sealed next to erased)
+            // would stay in the file without being checked.
+            if records.insert((rec.vault_id, rec.item_id, rec.version), rec).is_some() {
+                return Err(passback_crypto::Error::Malformed("duplicate record").into());
+            }
         }
         let mut signers = Signers::new();
         signers.allow(signer.clone());
@@ -251,11 +277,31 @@ impl VaultFile {
         if used != records.len() {
             return Err(FormatError::RecordMismatch);
         }
+        // Content is erased only when an item is purged: an erased version of an item
+        // that still exists would be silent data loss.
+        for v in vaults.values_mut() {
+            if v.records
+                .iter()
+                .any(|r| r.is_erased() && !v.state.is_deleted(&r.item_id))
+            {
+                return Err(FormatError::ErasedLive);
+            }
+            // Items deleted by format 1 (or by a writer that didn't erase): drop their
+            // content now, so the next write of the file no longer holds it.
+            let state = &v.state;
+            for r in v.records.iter_mut().filter(|r| state.is_deleted(&r.item_id)) {
+                r.erase();
+            }
+        }
         Ok(vaults.into_values().collect())
     }
 
     /// Serialize, MAC and sign.
     pub fn to_bytes(&self) -> Result<Vec<u8>> {
+        self.to_bytes_as(FORMAT_VERSION)
+    }
+
+    fn to_bytes_as(&self, format: u16) -> Result<Vec<u8>> {
         let header_bytes = self.account.header_bytes();
         let mut body = Writer::new();
         body.u32(self.vaults.len() as u32);
@@ -278,7 +324,7 @@ impl VaultFile {
             return Err(FormatError::Limit("vault body too large"));
         }
         let mut w = Writer::new();
-        w.fixed(MAGIC).u16(FORMAT_VERSION).bytes(&header_bytes);
+        w.fixed(MAGIC).u16(format).bytes(&header_bytes);
         w.fixed(&self.account.header_mac()).bytes(&body);
         let mut out = w.finish();
         let sig = self.account.identity().sign.sign("vault-file", &hash::sha256(&out))?;
@@ -350,22 +396,26 @@ impl VaultFile {
     /// Write a new version of an item (creates it if absent). Returns the new version.
     pub fn put(&mut self, vault: &Id, item: &Id, plaintext: &[u8], device: Id, now_ms: u64) -> Result<u64> {
         let v = self.vault_mut(vault)?;
-        let version = v.state.item(item).map(|(n, _)| n + 1).unwrap_or(1);
+        let version = next_version(&v.state, item)?.unwrap_or(1);
         let rec = Record::seal(&v.key, *vault, *item, version, &ItemKey::generate()?, plaintext)?;
         self.commit_records(vault, vec![rec], device, now_ms)?;
         Ok(version)
     }
 
-    /// Delete an item (signed tombstone).
+    /// Delete an item: a signed tombstone, and the content of all its earlier
+    /// versions is erased (copies of the file made before keep it).
     pub fn delete(&mut self, vault: &Id, item: &Id, device: Id, now_ms: u64) -> Result<()> {
         let v = self.vault_mut(vault)?;
-        let version = v
-            .state
-            .item(item)
-            .map(|(n, _)| n + 1)
-            .ok_or(FormatError::RecordMismatch)?;
+        let version = next_version(&v.state, item)?.ok_or(FormatError::RecordMismatch)?;
         let rec = Record::tombstone(&v.key, *vault, *item, version)?;
-        self.commit_records(vault, vec![rec], device, now_ms)
+        self.commit_records(vault, vec![rec], device, now_ms)?;
+        // Erase the content of every earlier version: the next write of the file no
+        // longer holds the item's data, only the hashes the signed history needs.
+        let v = self.vault_mut(vault)?;
+        for r in v.records.iter_mut().filter(|r| &r.item_id == item) {
+            r.erase();
+        }
+        Ok(())
     }
 
     /// Current plaintext of an item; `None` if absent or deleted.
@@ -376,15 +426,70 @@ impl VaultFile {
         let Some((version, _)) = v.state.item(item) else {
             return Ok(None);
         };
-        let rec = v
-            .records
-            .iter()
-            .find(|r| &r.item_id == item && r.version == version)
-            .ok_or(FormatError::RecordMismatch)?;
-        if rec.tombstone {
+        self.get_version(vault, item, version)
+    }
+
+    /// Plaintext of one past or current version; `None` if there is no such version,
+    /// it is a deletion, or its content was erased.
+    pub fn get_version(&self, vault: &Id, item: &Id, version: u64) -> Result<Option<Zeroizing<Vec<u8>>>> {
+        let Some(v) = self.vaults.iter().find(|v| &v.id == vault) else {
+            return Ok(None);
+        };
+        let Some(rec) = v.records.iter().find(|r| &r.item_id == item && r.version == version) else {
+            return Ok(None);
+        };
+        if rec.tombstone || rec.is_erased() {
             return Ok(None);
         }
         Ok(Some(rec.open(&v.key)?))
+    }
+
+    /// Every version of an item, oldest first, from the signed commit chain.
+    pub fn history(&self, vault: &Id, item: &Id) -> Vec<VersionInfo> {
+        let Some(v) = self.vaults.iter().find(|v| &v.id == vault) else {
+            return vec![];
+        };
+        v.commits
+            .iter()
+            .flat_map(|c| c.changes.iter().map(move |ch| (c, ch)))
+            .filter(|(_, ch)| &ch.item_id == item)
+            .map(|(c, ch)| VersionInfo {
+                version: ch.version,
+                time_ms: c.time_ms,
+                device: c.device,
+                deleted: v
+                    .records
+                    .iter()
+                    .any(|r| &r.item_id == item && r.version == ch.version && r.tombstone),
+                erased: v
+                    .records
+                    .iter()
+                    .any(|r| &r.item_id == item && r.version == ch.version && r.is_erased()),
+            })
+            .collect()
+    }
+}
+
+/// Check the magic and return the container format version, if it is one we read.
+fn read_magic_and_version(r: &mut Reader<'_>) -> Result<u16> {
+    if r.raw(8).ok() != Some(&MAGIC[..]) {
+        return Err(FormatError::NotAVault);
+    }
+    match r.u16() {
+        Ok(v) if (MIN_FORMAT_VERSION..=FORMAT_VERSION).contains(&v) => Ok(v),
+        _ => Err(FormatError::NotAVault),
+    }
+}
+
+/// Version the next change to `item` gets: `None` if the item never existed.
+/// Fails without writing if the item was deleted or its version can't grow.
+fn next_version(state: &VaultState, item: &Id) -> Result<Option<u64>> {
+    if state.is_deleted(item) {
+        return Err(FormatError::ItemDeleted);
+    }
+    match state.item(item) {
+        None => Ok(None),
+        Some((n, _)) => n.checked_add(1).map(Some).ok_or(FormatError::Limit("item version")),
     }
 }
 
@@ -424,6 +529,19 @@ mod tests {
         assert!(re.get(&v, &b).unwrap().is_none());
         assert_eq!(re.vaults()[0].state(), vf.vaults()[0].state());
         assert_eq!(re.to_bytes().unwrap().len(), bytes.len());
+        // Every version stays readable after reopening; the deletion is recorded.
+        assert_eq!(&*re.get_version(&v, &a, 1).unwrap().unwrap(), b"alpha");
+        assert!(re.get_version(&v, &a, 3).unwrap().is_none());
+        let h: Vec<(u64, u64, bool)> = re
+            .history(&v, &b)
+            .iter()
+            .map(|i| (i.version, i.time_ms, i.deleted))
+            .collect();
+        assert_eq!(h, [(1, 3, false), (2, 5, true)]);
+        assert!(
+            re.get_version(&v, &b, 2).unwrap().is_none(),
+            "a deletion has no content"
+        );
 
         assert!(open(&bytes, &[Factor::Password("pw")]).is_err(), "missing secret key");
         let wrong = SecretKey::generate().unwrap();
@@ -572,5 +690,147 @@ mod tests {
         let mut longer = bytes.clone();
         longer.push(0);
         assert!(open(&longer, &f).is_err());
+    }
+
+    #[test]
+    fn deleted_items_stay_deleted_and_versions_cannot_overflow() {
+        let (mut vf, v) = small_file();
+        let dev = new_id().unwrap();
+        let a = new_id().unwrap();
+        vf.put(&v, &a, b"a", dev, 3).unwrap();
+        vf.delete(&v, &a, dev, 4).unwrap();
+        let bytes = vf.to_bytes().unwrap();
+        assert_eq!(vf.delete(&v, &a, dev, 5), Err(FormatError::ItemDeleted));
+        assert_eq!(vf.put(&v, &a, b"back", dev, 5), Err(FormatError::ItemDeleted));
+        assert_eq!(vf.to_bytes().unwrap(), bytes, "a refused change writes nothing");
+        assert_eq!(
+            vf.delete(&v, &new_id().unwrap(), dev, 5),
+            Err(FormatError::RecordMismatch)
+        );
+
+        // A validly signed record at the highest version: the next write fails cleanly.
+        let b = new_id().unwrap();
+        let key = &vf.vaults[0].key;
+        let max = Record::seal(key, v, b, u64::MAX, &ItemKey::generate().unwrap(), b"m").unwrap();
+        vf.commit_records(&v, vec![max], dev, 6).unwrap();
+        let bytes = vf.to_bytes().unwrap();
+        assert_eq!(vf.put(&v, &b, b"x", dev, 7), Err(FormatError::Limit("item version")));
+        assert_eq!(vf.delete(&v, &b, dev, 7), Err(FormatError::Limit("item version")));
+        assert_eq!(vf.to_bytes().unwrap(), bytes);
+    }
+
+    #[test]
+    fn deleting_erases_every_earlier_version_and_the_history_still_verifies() {
+        let f = [Factor::Password("pw")];
+        let (mut vf, v) = small_file();
+        let dev = new_id().unwrap();
+        let (a, keep) = (new_id().unwrap(), new_id().unwrap());
+        vf.put(&v, &a, b"one", dev, 3).unwrap();
+        vf.put(&v, &a, b"two", dev, 4).unwrap();
+        vf.put(&v, &keep, b"kept", dev, 5).unwrap();
+        let sealed: Vec<Vec<u8>> = vf.vaults[0]
+            .records
+            .iter()
+            .filter(|r| r.item_id == a)
+            .flat_map(|r| match &r.body {
+                crate::record::Body::Sealed { item_key, content } => [item_key.to_bytes(), content.to_bytes()],
+                crate::record::Body::Erased(_) => unreachable!(),
+            })
+            .collect();
+        vf.delete(&v, &a, dev, 6).unwrap();
+        let bytes = vf.to_bytes().unwrap();
+        for c in &sealed {
+            assert!(
+                !bytes.windows(c.len()).any(|w| w == c),
+                "an erased wrapped item key or ciphertext is still in the file"
+            );
+        }
+
+        let re = open(&bytes, &f).unwrap();
+        assert!(re.get_version(&v, &a, 1).unwrap().is_none());
+        assert!(re.get_version(&v, &a, 2).unwrap().is_none());
+        assert_eq!(&*re.get(&v, &keep).unwrap().unwrap(), b"kept", "other items untouched");
+        let h: Vec<(u64, bool, bool)> = re
+            .history(&v, &a)
+            .iter()
+            .map(|i| (i.version, i.deleted, i.erased))
+            .collect();
+        assert_eq!(h, [(1, false, true), (2, false, true), (3, true, false)]);
+        assert_eq!(re.vaults()[0].state(), vf.vaults()[0].state());
+
+        // A validly signed file that erased a live item's content is refused.
+        let (mut vf, _) = small_file();
+        vf.vaults[0].records[0].erase();
+        let bytes = vf.to_bytes().unwrap();
+        assert_eq!(open(&bytes, &f).err(), Some(FormatError::ErasedLive));
+    }
+
+    #[test]
+    fn signed_files_with_duplicate_substituted_or_misplaced_records_are_rejected() {
+        let f = [Factor::Password("pw")];
+        let malformed = |m: &'static str| Some(FormatError::Crypto(passback_crypto::Error::Malformed(m)));
+        let dev = new_id().unwrap();
+        let deleted_file = || {
+            let (mut vf, v) = small_file();
+            let a = new_id().unwrap();
+            vf.put(&v, &a, b"a", dev, 3).unwrap();
+            vf.delete(&v, &a, dev, 4).unwrap();
+            vf
+        };
+
+        // A sealed copy next to the erased one, in either order.
+        for first in [true, false] {
+            let (mut vf, _) = small_file();
+            let mut erased = vf.vaults[0].records[0].clone();
+            erased.erase();
+            if first {
+                vf.vaults[0].records.insert(0, erased);
+            } else {
+                vf.vaults[0].records.push(erased);
+            }
+            let bytes = vf.to_bytes().unwrap();
+            assert_eq!(open(&bytes, &f).err(), malformed("duplicate record"), "first={first}");
+        }
+
+        // The same content under the other record kind has another hash.
+        let (mut vf, _) = small_file();
+        vf.vaults[0].records[0].legacy = true;
+        assert_eq!(
+            open(&vf.to_bytes().unwrap(), &f).err(),
+            Some(FormatError::RecordMismatch)
+        );
+
+        // An erased record with a made-up hash, for a deleted item, of either kind.
+        for legacy in [false, true] {
+            let mut vf = deleted_file();
+            let r = vf.vaults[0].records.iter_mut().find(|r| r.is_erased()).unwrap();
+            r.legacy = legacy;
+            r.body = crate::record::Body::Erased([7; 32]);
+            assert_eq!(
+                open(&vf.to_bytes().unwrap(), &f).err(),
+                Some(FormatError::RecordMismatch)
+            );
+        }
+
+        // Format 1 knew only sealed format-1 records.
+        let vf = deleted_file();
+        assert_eq!(
+            open(&vf.to_bytes_as(1).unwrap(), &f).err(),
+            malformed("record kind for format 1")
+        );
+        let (mut vf, _) = small_file();
+        vf.vaults[0].records[0].legacy = true;
+        assert_eq!(
+            open(&vf.to_bytes_as(1).unwrap(), &f).err(),
+            Some(FormatError::RecordMismatch)
+        );
+        // Unknown container versions are not vaults.
+        let (vf, _) = small_file();
+        for version in [0, 3] {
+            assert_eq!(
+                open(&vf.to_bytes_as(version).unwrap(), &f).err(),
+                Some(FormatError::NotAVault)
+            );
+        }
     }
 }

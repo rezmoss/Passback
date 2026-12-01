@@ -27,6 +27,15 @@ pub enum FormatError {
     /// An item version did not increase.
     #[error("item version did not increase")]
     VersionRegression,
+    /// A change to an item that was deleted. Deletion is final.
+    #[error("the item was deleted; deleted items cannot change")]
+    ItemDeleted,
+    /// The content of this version was erased (the item was purged).
+    #[error("this version's content was erased")]
+    Erased,
+    /// An erased version of an item that is not deleted.
+    #[error("an erased version belongs to an item that is not deleted")]
+    ErasedLive,
     /// A record referenced by a commit is missing or does not match its hash.
     #[error("record missing or does not match commit")]
     RecordMismatch,
