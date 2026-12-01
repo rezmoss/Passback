@@ -44,16 +44,19 @@ impl SecretKey {
 
     /// Text form for display and the emergency kit.
     pub fn to_display(&self) -> zeroize::Zeroizing<String> {
-        let v = u128::from_be_bytes(self.0);
+        // The whole key as one number: wiped when done, like `parse`'s.
+        let v = zeroize::Zeroizing::new(u128::from_be_bytes(self.0));
         let mut chars = Vec::with_capacity(BODY + CHECK);
         for i in 0..BODY {
             let shift = 125 - 5 * i as u32;
-            chars.push(ALPHABET[((v >> shift) & 31) as usize]);
+            chars.push(ALPHABET[((*v >> shift) & 31) as usize]);
         }
         let c = Self::checksum(&self.0);
         chars.push(ALPHABET[(c >> 5) as usize & 31]);
         chars.push(ALPHABET[c as usize & 31]);
-        let mut out = String::from(PREFIX);
+        // Sized up front: prefix, digits and one dash per group of 4. Never reallocates.
+        let mut out = String::with_capacity(PREFIX.len() + chars.len() + chars.len().div_ceil(4));
+        out.push_str(PREFIX);
         for group in chars.chunks(4) {
             out.push('-');
             out.push_str(core::str::from_utf8(group).expect("ascii"));
@@ -65,11 +68,12 @@ impl SecretKey {
     /// Parse the text form. Case, spaces and dashes are ignored, and the Crockford
     /// look-alikes O/I/L are accepted for 0/1/1.
     pub fn parse(s: &str) -> Result<Self> {
-        let mut clean: zeroize::Zeroizing<Vec<u8>> = zeroize::Zeroizing::new(
+        // Sized to the input up front, so it never reallocates (no stray copies).
+        let mut clean = zeroize::Zeroizing::new(Vec::with_capacity(s.len()));
+        clean.extend(
             s.bytes()
                 .filter(|b| !matches!(b, b'-' | b' ' | b'\t'))
-                .map(|b| b.to_ascii_uppercase())
-                .collect(),
+                .map(|b| b.to_ascii_uppercase()),
         );
         if !clean.starts_with(PREFIX.as_bytes()) {
             return Err(Error::SecretKeyFormat("missing PB1 prefix"));
@@ -78,7 +82,9 @@ impl SecretKey {
         if clean.len() != BODY + CHECK {
             return Err(Error::SecretKeyFormat("wrong length"));
         }
-        let mut digits = [0u8; BODY + CHECK];
+        // Every buffer holding (part of) the key is wiped on every exit, errors
+        // included: a mistyped key differs from the real one in a character or two.
+        let mut digits = zeroize::Zeroizing::new([0u8; BODY + CHECK]);
         for (d, &c) in digits.iter_mut().zip(clean.iter()) {
             let c = match c {
                 b'O' => b'0',
@@ -93,17 +99,16 @@ impl SecretKey {
         if digits[0] > 7 {
             return Err(Error::SecretKeyFormat("out of range"));
         }
-        let mut v: u128 = 0;
+        let mut v = zeroize::Zeroizing::new(0u128);
         for &d in &digits[..BODY] {
-            v = (v << 5) | d as u128;
+            *v = (*v << 5) | d as u128;
         }
-        let bytes = v.to_be_bytes();
+        let bytes = zeroize::Zeroizing::new(v.to_be_bytes());
         let want = ((digits[BODY] as u16) << 5) | digits[BODY + 1] as u16;
-        digits.zeroize();
         if Self::checksum(&bytes) != want {
             return Err(Error::SecretKeyFormat("checksum mismatch (typo?)"));
         }
-        Ok(Self(bytes))
+        Ok(Self(*bytes))
     }
 }
 
@@ -116,6 +121,13 @@ impl fmt::Debug for SecretKey {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_display_form_is_built_without_reallocating() {
+        let k = SecretKey::generate().unwrap();
+        let s = k.to_display();
+        assert_eq!(s.len(), s.capacity());
+    }
 
     #[test]
     fn display_parse_roundtrip() {

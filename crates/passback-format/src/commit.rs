@@ -13,7 +13,7 @@
 //! - serve an older version (sequence number below the device's [`Checkpoint`]),
 //! - show different histories to different devices (fork detection).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use hmac::{Hmac, KeyInit, Mac};
 use passback_crypto::{
@@ -174,6 +174,9 @@ fn leaf_data(item_id: &Id, version: u64, record_hash: &Hash) -> Hash {
 pub struct VaultState {
     vault_id: Id,
     items: BTreeMap<Id, (u64, Hash)>,
+    /// Items whose current version is a deletion. A deletion is final: no later
+    /// version of the item is accepted, whoever signed it.
+    deleted: BTreeSet<Id>,
     history: Vec<Hash>,
 }
 
@@ -183,6 +186,7 @@ impl VaultState {
         Self {
             vault_id,
             items: BTreeMap::new(),
+            deleted: BTreeSet::new(),
             history: Vec::new(),
         }
     }
@@ -205,6 +209,11 @@ impl VaultState {
     /// Current version and record hash of an item.
     pub fn item(&self, id: &Id) -> Option<(u64, Hash)> {
         self.items.get(id).copied()
+    }
+
+    /// True if the item's current version is a deletion.
+    pub fn is_deleted(&self, id: &Id) -> bool {
+        self.deleted.contains(id)
     }
 
     /// Iterate current items.
@@ -238,6 +247,9 @@ impl VaultState {
         }
         let mut next = self.items.clone();
         for c in changes {
+            if self.deleted.contains(&c.item_id) {
+                return Err(FormatError::ItemDeleted);
+            }
             let old = next.get(&c.item_id).map(|(v, _)| *v).unwrap_or(0);
             if c.version <= old {
                 return Err(FormatError::VersionRegression);
@@ -291,15 +303,18 @@ impl VaultState {
         if records.len() != commit.changes.len() {
             return Err(FormatError::RecordMismatch);
         }
+        let mut deletions = Vec::new();
         for c in &commit.changes {
-            let ok = records.iter().any(|r| {
+            let rec = records.iter().find(|r| {
                 r.vault_id == self.vault_id
                     && r.item_id == c.item_id
                     && r.version == c.version
                     && r.hash() == c.record_hash
             });
-            if !ok {
-                return Err(FormatError::RecordMismatch);
+            match rec {
+                Some(r) if r.tombstone => deletions.push(c.item_id),
+                Some(_) => {}
+                None => return Err(FormatError::RecordMismatch),
             }
         }
         let next = self.next_items(&commit.changes)?;
@@ -307,6 +322,7 @@ impl VaultState {
             return Err(FormatError::RootMismatch(commit.seq));
         }
         self.items = next;
+        self.deleted.extend(deletions);
         self.history.push(commit.hash());
         Ok(())
     }
@@ -630,5 +646,36 @@ mod tests {
         lowered.seq = 1;
         assert!(lowered.verify_tag(&k, &tag).is_err());
         assert_eq!(Checkpoint::from_bytes(&cp.to_bytes()).unwrap(), cp);
+    }
+
+    #[test]
+    fn a_deletion_is_final_even_for_a_validly_signed_commit() {
+        let f = fx();
+        let a = new_id().unwrap();
+        let mut s = VaultState::new(f.vault);
+        let r1 = rec(&f, a, 1, b"a1");
+        let c1 = s.prepare(&[&r1], f.dev, &f.key, 1).unwrap();
+        s.apply(&c1, &f.signers, &[&r1]).unwrap();
+        // A non-deleted twin of the state, to build commits the writer would refuse.
+        let mut twin = s.clone();
+        let tomb = Record::tombstone(&f.vk, f.vault, a, 2).unwrap();
+        let c2 = s.prepare(&[&tomb], f.dev, &f.key, 2).unwrap();
+        s.apply(&c2, &f.signers, &[&tomb]).unwrap();
+        assert!(s.is_deleted(&a));
+        let r2 = rec(&f, a, 2, b"a2");
+        let c2b = twin.prepare(&[&r2], f.dev, &f.key, 2).unwrap();
+        twin.apply(&c2b, &f.signers, &[&r2]).unwrap();
+        let before = s.clone();
+
+        for next in [rec(&f, a, 3, b"back"), Record::tombstone(&f.vk, f.vault, a, 3).unwrap()] {
+            assert_eq!(s.prepare(&[&next], f.dev, &f.key, 3), Err(FormatError::ItemDeleted));
+            // Same change signed by an authorized key on top of the deletion.
+            let mut c = twin.prepare(&[&next], f.dev, &f.key, 3).unwrap();
+            c.prev = s.head();
+            resign(&mut c, &f.key);
+            let mut t = s.clone();
+            assert_eq!(t.apply(&c, &f.signers, &[&next]), Err(FormatError::ItemDeleted));
+            assert_eq!(t, before, "state changed after rejection");
+        }
     }
 }

@@ -148,9 +148,9 @@ fn a_diverging_history_is_a_fork() {
 
     // Device B starts from the same base and writes a different seq 2.
     let b_dir = d.path().join("b");
-    std::fs::create_dir_all(&b_dir).unwrap();
+    std::fs::create_dir_all(b_dir.join("vault")).unwrap();
     let b = Paths {
-        vault: b_dir.join("vault.pbv"),
+        vault: b_dir.join("vault/vault.pbv"),
         device: b_dir.join("device/device.json"),
         ..paths.clone()
     };
@@ -386,13 +386,18 @@ fn a_second_copy_advancing_the_same_account_makes_the_other_session_stale() {
 }
 
 #[test]
-fn a_password_only_vault_works_and_ignores_a_supplied_secret_key() {
+fn a_password_only_vault_works_and_refuses_a_supplied_secret_key() {
     let d = tempfile::tempdir().unwrap();
     let paths = Paths::under(d.path(), false);
     let (_, sk) = Vault::init(paths.clone(), PW, None, false, KdfParams::MIN, 1).unwrap();
     assert!(sk.is_none());
     put(&paths, b"v1");
-    let (v, notices) = open_with_key(&paths, &SecretKey::from_bytes([1; 16])).unwrap();
+    // A Secret Key given for a vault that has none is a mistake, not silently dropped.
+    assert!(matches!(
+        open_with_key(&paths, &SecretKey::from_bytes([1; 16])),
+        Err(VaultError::SecretKeyNotUsed)
+    ));
+    let (v, notices) = open(&paths).unwrap();
     assert!(notices.is_empty(), "{notices:?}");
     assert!(v.secret_key().is_none());
     let entry = &device_json(&paths)["accounts"]
@@ -424,16 +429,14 @@ fn failed_init_leaves_no_vault_behind() {
     let d = tempfile::tempdir().unwrap();
     let blocker = d.path().join("not-a-dir");
     std::fs::write(&blocker, b"").unwrap();
-    // Device state can't be written (its parent is a file), so init must fail and clean up.
+    // The device-state directory can't be made (its parent is a file): refused
+    // before anything is written.
     let paths = Paths {
         device: blocker.join("device.json"),
         ..Paths::under(&d.path().join("v"), false)
     };
     assert!(Vault::init(paths.clone(), PW, None, true, KdfParams::MIN, 1).is_err());
-    assert!(
-        !paths.vault.exists(),
-        "a vault whose Secret Key was never shown must not remain"
-    );
+    assert!(!paths.vault.exists());
 }
 
 #[test]
@@ -480,7 +483,7 @@ fn delete_hides_the_item_permanently() {
         v.delete(&vault, &ITEM, 3).unwrap();
         assert!(v.get(&vault, &ITEM).unwrap().is_none());
         assert!(
-            matches!(v.delete(&vault, &[0x99; 16], 4), Err(VaultError::NoSuchVault)),
+            matches!(v.delete(&vault, &[0x99; 16], 4), Err(VaultError::NoSuchItem(_))),
             "deleting a missing item"
         );
     }

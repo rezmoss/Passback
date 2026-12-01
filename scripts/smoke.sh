@@ -2,8 +2,8 @@
 # Smoke-tests one release binary on a machine that can run it natively.
 #   scripts/smoke.sh <path-to-binary> <rust-target> <expected-version>
 # Fails (non-zero) if the binary doesn't start, its self-tests fail, it reports the
-# wrong version/target/features, network code is present, or required hardening is
-# missing. All comparisons run inside jq so Windows CRLF output can't break them.
+# wrong version/target/features, network code is present, required hardening is
+# missing, or a basic vault journey (init, add, get, wrong password) fails. All comparisons run inside jq so Windows CRLF output can't break them.
 set -euo pipefail
 bin=$1 target=$2 version=$3
 chmod +x "$bin" 2>/dev/null || true
@@ -34,4 +34,27 @@ esac
 for r in "${required[@]}"; do
   check "$s" '.hardening_applied | any(contains($r))' "missing hardening: $r" --arg r "$r"
 done
+# A real vault journey: create, add a secret, read it back, refuse a wrong password.
+# Everything lives in a throwaway home; native paths on Windows (Git Bash).
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+native() { if command -v cygpath >/dev/null 2>&1; then cygpath -w "$1"; else printf '%s' "$1"; fi; }
+w=$(native "$work")
+export HOME="$w" USERPROFILE="$w" XDG_DATA_HOME="$w/data" XDG_STATE_HOME="$w/state" \
+  APPDATA="$w/appdata" LOCALAPPDATA="$w/localappdata"
+pb() { "$bin" "$@" --vault "$w/data/vault.pbv" --password-stdin; }
+printf 'smoke-pw\n' | pb init --kdf-memory-mib 64 --kdf-iterations 2 --kdf-parallelism 1 --json >/dev/null 2>&1 \
+  || { echo "FAIL: init"; exit 1; }
+printf 'smoke-pw\nPB-SMOKE-secret\n' | pb add login --title Smoke --field username=u --secret password --json >/dev/null \
+  || { echo "FAIL: add"; exit 1; }
+got=$(printf 'smoke-pw\n' | pb get Smoke --field password | tr -d '\r')
+[ "$got" = "PB-SMOKE-secret" ] || { echo "FAIL: get returned the wrong value"; exit 1; }
+masked=$(printf 'smoke-pw\n' | pb get Smoke --json)
+check "$masked" '.fields[] | select(.label == "password") | .value == null' "secret not masked by default"
+set +e
+printf 'wrong-pw\n' | pb list >/dev/null 2>&1
+rc=$?
+set -e
+[ "$rc" -eq 3 ] || { echo "FAIL: wrong password exit $rc, want 3"; exit 1; }
+
 echo "smoke ok: $target $version"

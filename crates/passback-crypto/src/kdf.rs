@@ -2,7 +2,7 @@
 
 use argon2::{Algorithm, Argon2, Params, Version};
 use unicode_normalization::UnicodeNormalization;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::{Error, Key32, Result};
 
@@ -76,8 +76,21 @@ impl KdfParams {
 /// Normalize a password to Unicode NFKC so the same password typed on different
 /// keyboards or OSes derives the same key.
 pub fn normalize_password(password: &str) -> Zeroizing<Vec<u8>> {
-    let s: Zeroizing<String> = Zeroizing::new(password.nfkc().collect());
-    Zeroizing::new(s.as_bytes().to_vec())
+    // NFKC grows UTF-8 text by at most 11x (Unicode's stated bound), so this never
+    // reallocates; should it ever have to, the old buffer is wiped by hand.
+    let mut out = Zeroizing::new(Vec::with_capacity(password.len().saturating_mul(11)));
+    let mut ch = [0u8; 4];
+    for c in password.nfkc() {
+        let enc = c.encode_utf8(&mut ch).as_bytes();
+        if out.len() + enc.len() > out.capacity() {
+            let mut bigger = Zeroizing::new(Vec::with_capacity((out.capacity() * 2).max(16)));
+            bigger.extend_from_slice(&out);
+            out = bigger;
+        }
+        out.extend_from_slice(enc);
+    }
+    ch.zeroize();
+    out
 }
 
 /// Argon2id(password, salt) -> 32 bytes, after NFKC normalization.
@@ -125,6 +138,17 @@ pub fn calibrate(m_kib: u32, p: u32, target: std::time::Duration) -> Result<KdfP
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn normalization_matches_nfkc_and_never_reallocates() {
+        // U+FDFA expands to 18 characters (the worst case), U+FB01 to "fi".
+        for pw in ["", "plain", "\u{fdfa}\u{fdfa}x", "\u{fb01}ne", "e\u{301}"] {
+            let got = normalize_password(pw);
+            let want: String = pw.nfkc().collect();
+            assert_eq!(&*got, want.as_bytes(), "{pw:?}");
+            assert_eq!(got.capacity(), pw.len() * 11, "{pw:?}: buffer grew");
+        }
+    }
 
     #[test]
     fn limits_accept_bounds_and_reject_one_past() {

@@ -26,6 +26,23 @@ pub fn open_lock_private(path: &Path) -> io::Result<File> {
     imp::open_lock_private(path)
 }
 
+/// Open an existing regular file for reading. Anything else at `path` (a FIFO, a
+/// device, a directory) is refused without blocking: on Unix the open itself never
+/// waits (`O_NONBLOCK`, which changes nothing for regular files). Without
+/// `follow_links`, a symlink (on Windows, any reparse point) at `path` itself is
+/// refused too (`InvalidInput`) instead of followed.
+pub fn open_read(path: &Path, follow_links: bool) -> io::Result<File> {
+    imp::open_read(path, follow_links)
+}
+
+fn regular(f: File) -> io::Result<File> {
+    if f.metadata()?.is_file() {
+        Ok(f)
+    } else {
+        Err(io::Error::new(io::ErrorKind::InvalidInput, "not a regular file"))
+    }
+}
+
 /// Replace `dst` with `src` (same directory). On Windows uses `MoveFileExW` with
 /// `MOVEFILE_WRITE_THROUGH`, so the rename is durable when this returns. On Unix a
 /// plain `rename`; the caller fsyncs the directory.
@@ -69,8 +86,10 @@ mod imp {
             .create(true)
             .truncate(false)
             .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            // Never waits on a FIFO or device planted at the name; refused below.
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
             .open(path)?;
+        let f = super::regular(f)?;
         // SAFETY: geteuid has no preconditions.
         if f.metadata()?.uid() != unsafe { libc::geteuid() } {
             return Err(io::Error::new(
@@ -80,6 +99,25 @@ mod imp {
         }
         f.set_permissions(fs::Permissions::from_mode(0o600))?;
         Ok(f)
+    }
+
+    pub fn open_read(path: &Path, follow_links: bool) -> io::Result<File> {
+        let mut flags = libc::O_NONBLOCK | libc::O_CLOEXEC;
+        if !follow_links {
+            flags |= libc::O_NOFOLLOW;
+        }
+        let f = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(flags)
+            .open(path)
+            .map_err(|e| {
+                if !follow_links && e.raw_os_error() == Some(libc::ELOOP) {
+                    io::Error::new(io::ErrorKind::InvalidInput, "is a symlink")
+                } else {
+                    e
+                }
+            })?;
+        super::regular(f)
     }
 
     pub fn replace(src: &Path, dst: &Path) -> io::Result<()> {
@@ -323,6 +361,21 @@ mod imp {
         Ok(f)
     }
 
+    pub fn open_read(path: &Path, follow_links: bool) -> io::Result<File> {
+        use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
+        if follow_links {
+            return super::regular(File::open(path)?);
+        }
+        let f = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)?;
+        if f.metadata()?.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "is a reparse point"));
+        }
+        super::regular(f)
+    }
+
     pub fn replace(src: &Path, dst: &Path) -> io::Result<()> {
         let (s, d) = (wide(src), wide(dst));
         // SAFETY: NUL-terminated paths.
@@ -421,6 +474,46 @@ mod imp {
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[test]
+    fn open_read_takes_only_regular_files_and_links_only_when_asked() {
+        let d = tempfile::tempdir().unwrap();
+        let file = d.path().join("f");
+        std::fs::write(&file, b"x").unwrap();
+        assert!(open_read(&file, false).is_ok());
+        assert!(open_read(&file, true).is_ok());
+        assert!(open_read(d.path(), true).is_err(), "a directory is not a regular file");
+        assert_eq!(
+            open_read(&d.path().join("missing"), false).unwrap_err().kind(),
+            io::ErrorKind::NotFound
+        );
+        #[cfg(unix)]
+        {
+            let link = d.path().join("l");
+            std::os::unix::fs::symlink(&file, &link).unwrap();
+            assert_eq!(open_read(&link, false).unwrap_err().kind(), io::ErrorKind::InvalidInput);
+            assert!(open_read(&link, true).is_ok());
+            // A FIFO with no writer: refused at once, never waited on.
+            let fifo = d.path().join("p");
+            let c = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+            // SAFETY: valid NUL-terminated path.
+            assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+            // On a helper thread with a deadline: a blocking open fails the test
+            // instead of hanging the suite.
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                let _ = tx.send((
+                    open_read(&fifo, true).map(drop).map_err(|e| e.kind()),
+                    open_lock_private(&fifo).is_err(),
+                ));
+            });
+            let (read, lock_refused) = rx
+                .recv_timeout(std::time::Duration::from_secs(30))
+                .expect("opening a FIFO blocked");
+            assert_eq!(read, Err(io::ErrorKind::InvalidInput));
+            assert!(lock_refused);
+        }
+    }
 
     #[test]
     fn created_files_dirs_and_locks_are_owner_only_and_replace_works() {
