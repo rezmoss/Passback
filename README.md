@@ -4,9 +4,10 @@ Open-source password and secrets manager for people and AI agents. One binary fo
 every platform that works as a CLI, as a local service with a web UI, or as a
 self-hosted sync server.
 
-> Status: early development. The cryptographic core, vault format, storage and
-> release pipeline are in place; vault commands (add, get, edit, generate, import)
-> come next.
+> Status: early development. The cryptographic core, vault format, release pipeline
+> and the basic vault commands (`init`, `add`, `get`, `list`, `edit`, `rm`, `restore`,
+> `history`) are in place; generators, TOTP, search and import come next. Not ready
+> for real secrets yet.
 
 ## Why I'm building this
 

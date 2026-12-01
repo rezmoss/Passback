@@ -63,7 +63,7 @@ fn version_json_contract() {
     assert!(!v["target"].as_str().unwrap().is_empty());
     let has_cli = v["features"].as_array().unwrap().iter().any(|f| f == "cli");
     assert_eq!(has_cli, cfg!(feature = "cli"), "features must match the build");
-    assert_eq!(v["format_version"], 1);
+    assert_eq!(v["format_version"], 2);
     assert_eq!(v["crypto_suite"], 1);
 }
 

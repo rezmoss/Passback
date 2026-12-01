@@ -62,12 +62,14 @@ impl Env {
 pub struct NoHome;
 
 impl Paths {
-    /// Everything under one directory (portable mode and tests).
+    /// Everything under one directory (portable mode and tests). Outside portable
+    /// mode the vault and device state get separate subdirectories, as they must.
     pub fn under(dir: &Path, portable: bool) -> Self {
+        let vault_dir = if portable { dir.to_path_buf() } else { dir.join("vault") };
         Self {
-            vault: dir.join("vault.pbv"),
+            vault: vault_dir.join("vault.pbv"),
             device: dir.join("device").join("device.json"),
-            backups: dir.join("backups"),
+            backups: vault_dir.join("backups"),
             portable,
         }
     }
@@ -101,10 +103,17 @@ impl Paths {
     /// device-state path (or its lock), or, outside portable mode, device state in the
     /// vault's own directory (it would be copied or synced along with the vault).
     /// Paths are compared by real location (absolute, symlinks and `..` resolved,
-    /// case-insensitive on macOS and Windows), not by spelling.
+    /// case-insensitive on macOS and Windows) and, where they exist, by file-system
+    /// identity (which also catches case-insensitive directories on Linux), not by
+    /// spelling.
     pub fn validate(&self) -> Result<(), crate::VaultError> {
-        if self.vault.file_name().is_none() {
+        let Some(name) = self.vault.file_name() else {
             return Err(crate::VaultError::BadPaths("the vault path has no file name"));
+        };
+        if reserved_name(name) {
+            return Err(crate::VaultError::BadPaths(
+                "the vault's file name has the form of a lock or temporary file (`*.lock`, `.*.<hex>.tmp`)",
+            ));
         }
         let lock_of = |p: &Path| {
             let mut s = p.as_os_str().to_owned();
@@ -120,12 +129,53 @@ impl Paths {
                 "the vault and the device state use the same file",
             ));
         }
-        if !self.portable && same(&dir(&vault), &dir(&device)) {
+        let (vdir, ddir) = (dir(&vault), dir(&device));
+        if !self.portable && (inside(&ddir, &vdir) || inside(&vdir, &ddir)) {
             return Err(crate::VaultError::BadPaths(
-                "device state must not live in the vault's directory (it would be synced or backed up with it)",
+                "device state must not live in or around the vault's directory (it would be synced or backed up with it)",
             ));
         }
         Ok(())
+    }
+
+    /// Get ready to use these locations, before anything secret is read or written:
+    /// check the vault exists (unless `init`), create the device-state directory
+    /// (and on `init` the vault's), then replace every path by its one real location
+    /// ([`crate::fsutil::canonical`]) and check them again. Everything after (locks,
+    /// temp files, cleanup, the device-state move) works from those, so no two
+    /// spellings of one file are ever treated as two files. Names of directories that
+    /// don't exist yet can only be compared as text, which misses aliases; the check
+    /// on the real locations catches them.
+    pub fn prepare(&self, init: bool) -> Result<Self, crate::VaultError> {
+        self.validate()?;
+        if !init {
+            match std::fs::metadata(&self.vault) {
+                Ok(m) if m.is_file() => {}
+                Ok(_) => return Err(crate::VaultError::BadPaths("the vault path is not a regular file")),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    return Err(crate::VaultError::NotInitialized(self.vault.clone()));
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+        let mut dirs = vec![dir_of(&self.device)];
+        if init {
+            dirs.push(dir_of(&self.vault));
+        }
+        for d in dirs {
+            crate::fsutil::create_private_dir(&d)?;
+        }
+        let real = |p: &Path| crate::fsutil::canonical(p);
+        let vault = real(&self.vault)?;
+        let prepared = Self {
+            device: real(&self.device)?,
+            // Always next to the vault (see `resolve` and `under`).
+            backups: dir_of(&vault).join("backups"),
+            vault,
+            portable: self.portable,
+        };
+        prepared.validate()?;
+        Ok(prepared)
     }
 
     fn data_dir(env: &Env) -> Result<PathBuf, NoHome> {
@@ -143,23 +193,80 @@ impl Paths {
     }
 
     fn device_dir(env: &Env) -> Result<PathBuf, NoHome> {
-        // Always a dedicated `Device`/`device` directory, so it can't coincide with the
-        // vault's directory even if the data and state roots are set to the same place.
+        // A directory of its own, never inside the vault's directory, so copying,
+        // syncing or backing up the vault folder never takes the Secret Key and
+        // checkpoints with it.
         if cfg!(windows) {
             return env
                 .local_appdata
                 .as_ref()
-                .map(|d| d.join("Passback").join("Device"))
+                .map(|d| d.join("Passback Device"))
                 .ok_or(NoHome);
         }
         let home = env.home.as_ref().ok_or(NoHome);
         if cfg!(target_os = "macos") {
-            return Ok(home?.join("Library/Application Support/Passback/Device"));
+            return Ok(home?.join("Library/Application Support/Passback Device"));
         }
         Ok(match &env.xdg_state {
-            Some(d) => d.join("passback").join("device"),
-            None => home?.join(".local/state/passback/device"),
+            Some(d) => d.join("passback-device"),
+            None => home?.join(".local/state/passback-device"),
         })
+    }
+
+    /// Where earlier pre-releases kept device state (on macOS inside the vault's
+    /// default directory).
+    fn legacy_device_dir(env: &Env) -> Option<PathBuf> {
+        if cfg!(windows) {
+            return env.local_appdata.as_ref().map(|d| d.join("Passback").join("Device"));
+        }
+        if cfg!(target_os = "macos") {
+            return env
+                .home
+                .as_ref()
+                .map(|h| h.join("Library/Application Support/Passback/Device"));
+        }
+        match &env.xdg_state {
+            Some(d) => Some(d.join("passback").join("device")),
+            None => env.home.as_ref().map(|h| h.join(".local/state/passback/device")),
+        }
+    }
+
+    /// Where earlier pre-releases kept this platform's device-state file.
+    pub fn legacy_device_state(&self, env: &Env) -> Option<PathBuf> {
+        Self::legacy_device_dir(env).map(|d| d.join("device.json"))
+    }
+
+    /// Move device state from where earlier pre-releases kept it to its own
+    /// directory (see [`crate::device::move_state`]). Does nothing if there is
+    /// nothing to move, in portable mode, or for a non-default device location.
+    pub fn move_legacy_device_state(&self, env: &Env) -> Result<crate::device::Move, crate::device::DeviceError> {
+        let nothing = Ok(crate::device::Move::Nothing);
+        let (Some(old), Ok(default)) = (Self::legacy_device_dir(env), Self::device_dir(env)) else {
+            return nothing;
+        };
+        let old = old.join("device.json");
+        if self.portable
+            || !same(
+                &real_location(&default.join("device.json")),
+                &real_location(&self.device),
+            )
+            || same(&real_location(&old), &real_location(&self.device))
+        {
+            return nothing;
+        }
+        crate::device::move_state(&old, &self.device)
+    }
+}
+
+/// True if `a` and `b` name the same location (see [`Paths::validate`] for how).
+pub(crate) fn same_location(a: &Path, b: &Path) -> bool {
+    same(&real_location(a), &real_location(b))
+}
+
+fn dir_of(p: &Path) -> PathBuf {
+    match p.parent() {
+        Some(d) if !d.as_os_str().is_empty() => d.to_path_buf(),
+        _ => PathBuf::from("."),
     }
 }
 
@@ -198,17 +305,118 @@ fn real_location(p: &Path) -> PathBuf {
     out
 }
 
-fn same(a: &Path, b: &Path) -> bool {
-    if cfg!(any(windows, target_os = "macos")) {
-        a.to_string_lossy().to_lowercase() == b.to_string_lossy().to_lowercase()
+/// How the platform's file system compares one name: macOS (APFS, HFS+) ignores
+/// Unicode normalization and, by default, case; Windows ignores case; Linux
+/// compares bytes. Folding more than the file system does only makes the checks
+/// stricter, never lets two locations that are the same pass as different.
+fn fold(name: &str) -> String {
+    use unicode_normalization::UnicodeNormalization;
+    // Lower, upper, lower: so final sigma (ς), σ and Σ agree, and ẞ, ß and "ss".
+    // Not every alias a file system makes is caught by text; `Paths::prepare` checks
+    // the real locations once the directories exist.
+    let fold_case = |s: &str| s.to_lowercase().to_uppercase().to_lowercase();
+    if cfg!(target_os = "macos") {
+        fold_case(&name.nfd().collect::<String>()).nfd().collect()
+    } else if cfg!(windows) {
+        // Win32 drops trailing dots and spaces from a name it creates.
+        fold_case(name.trim_end_matches(['.', ' ']))
     } else {
-        a == b
+        name.to_owned()
     }
+}
+
+/// Names of the files kept next to a vault: its lock (`<name>.lock`) and temp files
+/// (`.<name>.<hex>.tmp`). A vault with such a name would share another vault's lock,
+/// or be removed by its cleanup. Compared as the file system compares names, and
+/// ignoring case everywhere (Linux can mount case-insensitive file systems too):
+/// `.LOCK`, or a Unicode letter that folds to one of these, counts. Refusing a
+/// few more names than needed costs nothing.
+fn reserved_name(name: &std::ffi::OsStr) -> bool {
+    let folded = fold(&name.to_string_lossy())
+        .to_lowercase()
+        .to_uppercase()
+        .to_lowercase();
+    folded.ends_with(".lock") || crate::fsutil::temp_base(std::ffi::OsStr::new(&folded)).is_some()
+}
+
+/// True if `child` is `parent` or inside it, compared component by component (so
+/// `Passback Device` is not inside `Passback`), as the file system compares names.
+/// Also by identity where the directories exist: a case-insensitive directory on
+/// Linux gives one directory two spellings that text can't match.
+fn inside(child: &Path, parent: &Path) -> bool {
+    inside_by_name(child, parent) || child.ancestors().any(|a| crate::fsutil::same_file(a, parent))
+}
+
+fn inside_by_name(child: &Path, parent: &Path) -> bool {
+    let key = |p: &Path| -> Vec<String> { p.components().map(|c| fold(&c.as_os_str().to_string_lossy())).collect() };
+    let (c, p) = (key(child), key(parent));
+    c.len() >= p.len() && c[..p.len()] == p[..]
+}
+
+fn same(a: &Path, b: &Path) -> bool {
+    (a.components().count() == b.components().count() && inside_by_name(a, b)) || crate::fsutil::same_file(a, b)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn vault_names_of_lock_or_temp_files_are_refused() {
+        let d = tempfile::tempdir().unwrap();
+        for name in [
+            "vault.pbv.lock",
+            "vault.pbv.LOCK",
+            "vault.pbv.loc\u{212a}", // Kelvin sign: folds to `k`
+            ".vault.pbv.0123456789abcdef.tmp",
+            ".vault.pbv.0123456789ABCDEF.TMP",
+        ] {
+            let p = Paths {
+                vault: d.path().join("v").join(name),
+                ..Paths::under(d.path(), false)
+            };
+            assert!(matches!(p.validate(), Err(crate::VaultError::BadPaths(_))), "{name}");
+        }
+        for fine in ["vault.pbv", "locked.pbv", "vault.lock.pbv", ".hidden.pbv"] {
+            let p = Paths {
+                vault: d.path().join("v").join(fine),
+                ..Paths::under(d.path(), false)
+            };
+            assert!(p.validate().is_ok(), "{fine}");
+        }
+    }
+
+    /// A vault path that only resolves to a reserved name (through a symlink) is
+    /// refused too: the check runs again on the real location.
+    #[cfg(unix)]
+    #[test]
+    fn a_vault_path_resolving_to_a_reserved_name_is_refused() {
+        let d = tempfile::tempdir().unwrap();
+        let p = Paths::under(d.path(), false);
+        let dir = p.vault.parent().unwrap();
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(dir.join("other.pbv.lock"), b"").unwrap();
+        std::os::unix::fs::symlink("other.pbv.lock", &p.vault).unwrap();
+        assert!(p.validate().is_ok(), "the name as given is fine");
+        assert!(matches!(p.prepare(false), Err(crate::VaultError::BadPaths(_))));
+    }
+
+    /// Existing directories are compared by identity too, so a spelling text can't
+    /// match (here a symlink, left unresolved on purpose; on Linux, a case-insensitive
+    /// directory) still counts as the same place.
+    #[cfg(unix)]
+    #[test]
+    fn existing_directories_are_compared_by_identity_not_spelling() {
+        let d = tempfile::tempdir().unwrap();
+        let real = d.path().join("vault");
+        std::fs::create_dir(&real).unwrap();
+        let other_name = d.path().join("other-name");
+        std::os::unix::fs::symlink(&real, &other_name).unwrap();
+        assert!(!inside_by_name(&other_name.join("device"), &real));
+        assert!(inside(&other_name.join("device"), &real));
+        assert!(same(&other_name, &real));
+        assert!(!same(&d.path().join("missing"), &real));
+    }
 
     #[test]
     fn precedence_and_device_state_stays_local() {
@@ -346,5 +554,113 @@ mod tests {
         }
         .validate()
         .unwrap();
+    }
+
+    #[test]
+    fn device_state_nested_in_or_around_the_vault_folder_is_rejected() {
+        let d = tempfile::tempdir().unwrap();
+        let r = d.path();
+        let p = |vault: &str, device: &str| Paths {
+            vault: r.join(vault),
+            device: r.join(device),
+            backups: r.join("b"),
+            portable: false,
+        };
+        for (vault, device) in [
+            ("Passback/vault.pbv", "Passback/Device/device.json"),
+            ("Passback/vault.pbv", "Passback/a/b/device.json"),
+            ("v/sub/vault.pbv", "v/device.json"),
+        ] {
+            assert!(p(vault, device).validate().is_err(), "{vault} / {device}");
+        }
+        // Sibling folders, even with a shared name prefix, are separate.
+        p("Passback/vault.pbv", "Passback Device/device.json")
+            .validate()
+            .unwrap();
+        p("Passback/vault.pbv", "PassbackX/device.json").validate().unwrap();
+        // `..` cannot hide nesting.
+        assert!(
+            p("Passback/vault.pbv", "x/../Passback/Device/device.json")
+                .validate()
+                .is_err()
+        );
+        if cfg!(any(windows, target_os = "macos")) {
+            assert!(
+                p("Passback/vault.pbv", "PASSBACK/Device/device.json")
+                    .validate()
+                    .is_err()
+            );
+        }
+        if cfg!(target_os = "macos") {
+            // Neither folder exists yet, and the names are spelled with different
+            // Unicode normalization (and case): APFS treats them as one folder.
+            for device in ["e\u{301}/device.json", "E\u{301}/device.json", "\u{c9}/x/device.json"] {
+                assert!(p("\u{e9}/vault.pbv", device).validate().is_err(), "{device:?}");
+            }
+        }
+        if cfg!(any(windows, target_os = "macos")) {
+            for device in ["\u{3c3}/device.json", "\u{3c2}/device.json"] {
+                assert!(p("\u{3a3}/vault.pbv", device).validate().is_err(), "{device:?}");
+            }
+            assert!(
+                p("\u{1e9e}/vault.pbv", "\u{df}/device.json").validate().is_err(),
+                "capital sharp s"
+            );
+        }
+        if cfg!(windows) {
+            for device in ["v./device.json", "v ./device.json", "v. . /device.json"] {
+                assert!(p("v/vault.pbv", device).validate().is_err(), "{device:?}");
+            }
+        }
+
+        // Platform defaults, also with every root set to the same place.
+        for root in [None, Some(r.join("same"))] {
+            let env = Env {
+                home: Some(r.join("home")),
+                xdg_data: root.clone().or(Some(r.join("data"))),
+                xdg_state: root.clone().or(Some(r.join("state"))),
+                appdata: root.clone().or(Some(r.join("appdata"))),
+                local_appdata: root.clone().or(Some(r.join("local"))),
+                ..Env::default()
+            };
+            Paths::resolve(None, &env).unwrap().validate().unwrap();
+        }
+    }
+
+    #[test]
+    fn device_state_from_earlier_versions_is_moved_on_every_platform() {
+        use crate::device::{DeviceError, DeviceState, Move};
+        let d = tempfile::tempdir().unwrap();
+        let r = d.path();
+        let env = Env {
+            home: Some(r.join("home")),
+            xdg_state: Some(r.join("state")),
+            local_appdata: Some(r.join("local")),
+            appdata: Some(r.join("appdata")),
+            ..Env::default()
+        };
+        let p = Paths::resolve(None, &env).unwrap();
+        let old = Paths::legacy_device_dir(&env).unwrap().join("device.json");
+        assert_ne!(old, p.device);
+        assert_eq!(p.move_legacy_device_state(&env).unwrap(), Move::Nothing);
+
+        let id = DeviceState::load(old.clone()).unwrap();
+        let (acct, key) = ([7u8; 16], passback_crypto::keys::AccountKey::generate().unwrap());
+        let mut id = id;
+        id.commit_account(&acct, &key, &crate::device::AccountState::default(), &|_| true)
+            .unwrap();
+        assert_eq!(p.move_legacy_device_state(&env).unwrap(), Move::Moved);
+        let now = DeviceState::load(p.device.clone()).unwrap();
+        assert_eq!(now.device_id(), id.device_id());
+        assert!(now.account(&acct, &key).unwrap().is_some());
+        // Only a note is left; a session still using the old path fails, never writes.
+        let note = std::fs::read_to_string(&old).unwrap();
+        assert!(note.contains("moved_to") && !note.contains("device_id"));
+        assert!(matches!(DeviceState::load(old.clone()), Err(DeviceError::Moved(_))));
+        assert_eq!(p.move_legacy_device_state(&env).unwrap(), Move::Nothing, "runs once");
+
+        // Portable mode never touches the default locations.
+        let portable = Paths::under(&r.join("usb"), true);
+        assert_eq!(portable.move_legacy_device_state(&env).unwrap(), Move::Nothing);
     }
 }

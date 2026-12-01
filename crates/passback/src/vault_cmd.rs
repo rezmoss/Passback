@@ -1,0 +1,1111 @@
+//! Vault commands: init, add, get, list, edit, rm, restore, purge, history.
+//!
+//! Secrets never come from argv or the environment. The master password and secret
+//! field values are read from the terminal with echo off, or, with
+//! `--password-stdin`, from stdin in a fixed order that never depends on what this
+//! device already knows: one line for the master password, one line per
+//! `--secret`/`--set-secret` in the order given, then (with `--notes-file -`)
+//! everything left, byte for byte, is the notes. Any other input is refused before
+//! the vault is opened. A Secret Key for a new device comes from the terminal or
+//! `--secret-key-file`, never from this stream.
+
+use std::{
+    collections::VecDeque,
+    io::Read,
+    path::{Path, PathBuf},
+};
+
+use clap::{Args, Subcommand};
+use passback_crypto::{kdf::KdfParams, secret_key::SecretKey};
+use passback_vault::{
+    ErrorKind, Notice, Unlock, Vault, VaultError,
+    device::Move,
+    item::{FieldKind, Item, ItemType, ItemUrl, is_secret_label},
+    items::Entry,
+    paths::{Env, Paths},
+};
+use serde_json::{Value, json};
+use zeroize::Zeroizing;
+
+/// Options shared by every vault command.
+#[derive(Args, Clone, Debug, Default)]
+pub struct VaultArgs {
+    /// Vault file to use (default: PASSBACK_VAULT, then the platform data directory).
+    #[arg(long, global = true, value_name = "FILE")]
+    pub vault: Option<PathBuf>,
+    /// Read the master password (and any other secrets) from stdin, one per line.
+    #[arg(long, global = true)]
+    pub password_stdin: bool,
+    /// Key file used as an extra unlock factor.
+    #[arg(long, global = true, value_name = "FILE")]
+    pub key_file: Option<PathBuf>,
+    /// File holding the vault's Secret Key (PB1-...), for a device that doesn't know
+    /// it yet. Always used to unlock when given.
+    #[arg(long, global = true, value_name = "FILE")]
+    pub secret_key_file: Option<PathBuf>,
+}
+
+/// Vault commands.
+#[derive(Subcommand, Debug)]
+pub enum VaultCmd {
+    /// Create a new vault. Shows the Secret Key once: keep it with your emergency kit.
+    Init {
+        /// Don't use a Secret Key (password and optional key file only). Weaker if the
+        /// vault file is stolen.
+        #[arg(long)]
+        no_secret_key: bool,
+        /// Argon2id memory in MiB (default 256).
+        #[arg(long, value_name = "MIB")]
+        kdf_memory_mib: Option<u32>,
+        /// Argon2id iterations (default 3).
+        #[arg(long, value_name = "N")]
+        kdf_iterations: Option<u32>,
+        /// Argon2id lanes (default 4).
+        #[arg(long, value_name = "N")]
+        kdf_parallelism: Option<u32>,
+    },
+    /// Add an item.
+    Add {
+        /// Item type: login, note, card, identity, ssh-key, api-credential, database,
+        /// server, wifi, software-license, document.
+        #[arg(value_name = "TYPE")]
+        kind: String,
+        #[command(flatten)]
+        edit: ItemArgs,
+    },
+    /// Show an item. Secret fields are masked unless --reveal or --field is given.
+    Get {
+        /// Item id (or unique prefix) or exact title.
+        item: String,
+        /// Print only this field's value (by label or id), unmasked.
+        #[arg(long, value_name = "NAME")]
+        field: Option<String>,
+        /// Show secret field values.
+        #[arg(long)]
+        reveal: bool,
+    },
+    /// List items (no secret values).
+    List {
+        /// Only this type.
+        #[arg(long = "type", value_name = "TYPE")]
+        kind: Option<String>,
+        /// Only this folder (and its subfolders).
+        #[arg(long)]
+        folder: Option<String>,
+        /// Only items with this tag.
+        #[arg(long)]
+        tag: Option<String>,
+        /// Only favorites.
+        #[arg(long)]
+        favorite: bool,
+        /// Show the trash instead.
+        #[arg(long)]
+        trash: bool,
+        /// Include archived items.
+        #[arg(long)]
+        archived: bool,
+    },
+    /// Change an item.
+    Edit {
+        /// Item id (or unique prefix) or exact title.
+        item: String,
+        #[command(flatten)]
+        edit: ItemArgs,
+        /// Remove a field (by label or id).
+        #[arg(long, value_name = "NAME")]
+        unset: Vec<String>,
+        /// Remove a tag.
+        #[arg(long, value_name = "TAG")]
+        untag: Vec<String>,
+        /// Remove a URL.
+        #[arg(long, value_name = "URL")]
+        remove_url: Vec<String>,
+        /// Clear the favorite flag.
+        #[arg(long, conflicts_with = "favorite")]
+        unfavorite: bool,
+        /// Archive (hide from default lists).
+        #[arg(long)]
+        archive: bool,
+        /// Unarchive.
+        #[arg(long, conflicts_with = "archive")]
+        unarchive: bool,
+    },
+    /// Move an item to the trash (restorable).
+    Rm {
+        /// Item id (or unique prefix) or exact title.
+        item: String,
+    },
+    /// Take an item out of the trash.
+    Restore {
+        /// Item id (or unique prefix) or exact title.
+        item: String,
+    },
+    /// Permanently delete an item that is in the trash. Its content, in every past
+    /// version, is erased from the vault file; copies made earlier (backups, synced
+    /// or older copies of the file) are not affected.
+    Purge {
+        /// Item id (or unique prefix) or exact title.
+        item: String,
+    },
+    /// List an item's versions, or restore an old one as a new version.
+    History {
+        /// Item id (or unique prefix) or exact title.
+        item: String,
+        /// Write version N's content as a new version.
+        #[arg(long, value_name = "N")]
+        restore: Option<u64>,
+    },
+}
+
+/// Item content options shared by `add` and `edit`.
+#[derive(Args, Debug, Default)]
+pub struct ItemArgs {
+    /// Title.
+    #[arg(long)]
+    title: Option<String>,
+    /// Set a non-secret field: LABEL=VALUE (repeatable).
+    #[arg(long = "field", value_name = "LABEL=VALUE")]
+    fields: Vec<String>,
+    /// Set a secret field; the value is read from the terminal (or stdin) (repeatable).
+    #[arg(long = "secret", visible_alias = "set-secret", value_name = "LABEL")]
+    secrets: Vec<String>,
+    /// Add a URL (repeatable).
+    #[arg(long = "url", value_name = "URL")]
+    urls: Vec<String>,
+    /// Read notes (Markdown) from FILE, or `-` for stdin (after any other stdin lines).
+    /// Notes are treated as secret: never on the command line, hidden unless revealed.
+    #[arg(long, value_name = "FILE")]
+    notes_file: Option<PathBuf>,
+    /// Folder path, `/`-separated.
+    #[arg(long)]
+    folder: Option<String>,
+    /// Add a tag (repeatable).
+    #[arg(long = "tag", value_name = "TAG")]
+    tags: Vec<String>,
+    /// Mark as favorite.
+    #[arg(long)]
+    favorite: bool,
+    /// Expiry date (YYYY-MM-DD).
+    #[arg(long, value_name = "DATE")]
+    expires: Option<String>,
+}
+
+/// A failure with its exit code.
+pub struct Failure {
+    pub code: u8,
+    pub message: String,
+    pub details: Vec<String>,
+}
+
+impl Failure {
+    fn usage(message: impl Into<String>) -> Self {
+        Self {
+            code: 2,
+            message: message.into(),
+            details: vec![],
+        }
+    }
+    fn other(message: impl Into<String>) -> Self {
+        Self {
+            code: 1,
+            message: message.into(),
+            details: vec![],
+        }
+    }
+}
+
+impl From<VaultError> for Failure {
+    fn from(e: VaultError) -> Self {
+        let code = match e.kind() {
+            ErrorKind::Auth => 3,
+            ErrorKind::Integrity => 4,
+            ErrorKind::NotFound => 5,
+            ErrorKind::Other => 1,
+        };
+        let details = match &e {
+            VaultError::Ambiguous(list) => list.clone(),
+            _ => vec![],
+        };
+        Self {
+            code,
+            message: e.to_string(),
+            details,
+        }
+    }
+}
+
+type Res<T> = Result<T, Failure>;
+
+/// Where secrets come from.
+struct Input {
+    stdin: Option<StdinInput>,
+}
+
+/// `--password-stdin` input, split up front into the expected lines and the rest.
+struct StdinInput {
+    lines: VecDeque<Zeroizing<String>>,
+    rest: Option<Zeroizing<String>>,
+}
+
+/// Most stdin accepted with `--password-stdin`.
+const MAX_STDIN: u64 = 1 << 20;
+
+/// Read a bounded file or stream into one pre-sized buffer (never reallocated, so
+/// no partial copies of a secret are left in freed memory).
+fn read_bounded(mut r: impl Read, limit: u64, what: &str) -> Res<Zeroizing<Vec<u8>>> {
+    let mut buf = Zeroizing::new(Vec::with_capacity(limit as usize + 1));
+    (&mut r)
+        .take(limit + 1)
+        .read_to_end(&mut buf)
+        .map_err(|e| Failure::other(format!("cannot read {what}: {e}")))?;
+    if buf.len() as u64 > limit {
+        return Err(Failure::usage(format!("{what} is larger than {} KiB", limit / 1024)));
+    }
+    Ok(buf)
+}
+
+fn utf8(buf: Zeroizing<Vec<u8>>, what: &str) -> Res<Zeroizing<String>> {
+    let s = std::str::from_utf8(&buf).map_err(|_| Failure::usage(format!("{what} is not UTF-8")))?;
+    let mut out = Zeroizing::new(String::with_capacity(s.len()));
+    out.push_str(s);
+    Ok(out)
+}
+
+fn read_all_stdin() -> Res<Zeroizing<String>> {
+    utf8(read_bounded(std::io::stdin(), MAX_STDIN, "stdin")?, "stdin")
+}
+
+impl Input {
+    /// `lines`: how many lines stdin must start with (master password, then one per
+    /// secret). `notes`: whether everything after them is the notes. Any missing or
+    /// extra input is a usage error, raised here, before anything is opened or written.
+    fn new(from_stdin: bool, lines: usize, notes: bool) -> Res<Self> {
+        if !from_stdin {
+            return Ok(Self { stdin: None });
+        }
+        let text = read_all_stdin()?;
+        let mut out = VecDeque::with_capacity(lines);
+        let mut pos = 0;
+        while out.len() < lines {
+            if pos >= text.len() {
+                return Err(Failure::usage(format!(
+                    "--password-stdin: expected {lines} line(s) (the master password, then one per --secret), got {}",
+                    out.len()
+                )));
+            }
+            let end = text[pos..].find('\n').map_or(text.len(), |i| pos + i);
+            let line = &text[pos..end];
+            // CR is part of a CRLF line end only, never of an unterminated last value.
+            let line = if end < text.len() {
+                line.strip_suffix('\r').unwrap_or(line)
+            } else {
+                line
+            };
+            out.push_back(Zeroizing::new(line.to_owned()));
+            pos = (end + 1).min(text.len());
+        }
+        let left = &text[pos..];
+        let rest = if notes {
+            let mut r = Zeroizing::new(String::with_capacity(left.len()));
+            r.push_str(left);
+            Some(r)
+        } else if left.is_empty() {
+            None
+        } else {
+            return Err(Failure::usage(
+                "--password-stdin: unexpected input after the master password and secret values \
+                 (a Secret Key goes in --secret-key-file, notes need --notes-file -)",
+            ));
+        };
+        Ok(Self {
+            stdin: Some(StdinInput { lines: out, rest }),
+        })
+    }
+
+    /// Everything after the expected lines, unchanged (for `--notes-file -`).
+    fn rest(&mut self) -> Res<Zeroizing<String>> {
+        match &mut self.stdin {
+            Some(s) => Ok(s.rest.take().unwrap_or_default()),
+            None => read_all_stdin(),
+        }
+    }
+
+    fn secret(&mut self, prompt: &str) -> Res<Zeroizing<String>> {
+        match &mut self.stdin {
+            Some(s) => s.lines.pop_front().ok_or_else(|| {
+                Failure::usage(format!(
+                    "--password-stdin: stdin has no line for {}",
+                    prompt.trim_end_matches([':', ' '])
+                ))
+            }),
+            None => passback_harden::tty::read_secret(prompt).map_err(|e| {
+                Failure::usage(format!(
+                    "cannot read from the terminal ({e}); use --password-stdin in scripts"
+                ))
+            }),
+        }
+    }
+}
+
+/// `YYYY-MM-DD HH:MM UTC` from milliseconds since the epoch (civil-from-days).
+fn utc(ms: u64) -> String {
+    let secs = ms / 1000;
+    let (days, rem) = ((secs / 86_400) as i64, secs % 86_400);
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = yoe + era * 400 + i64::from(m <= 2);
+    format!("{y:04}-{m:02}-{d:02} {:02}:{:02} UTC", rem / 3600, rem % 3600 / 60)
+}
+
+fn now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// Resolve and prepare the locations ([`Paths::prepare`]: checked, directories
+/// created, real locations), then move device state left by earlier versions. The
+/// move comes after the checks, so it never writes into a location that is refused.
+fn paths(args: &VaultArgs, init: bool) -> Res<Paths> {
+    let env = Env::from_process();
+    let paths = Paths::resolve(args.vault.as_deref(), &env).map_err(|e| Failure::other(e.to_string()))?;
+    let paths = paths.prepare(init)?;
+    match paths.move_legacy_device_state(&env) {
+        Ok(Move::Moved) => note!(
+            "passback: moved device state to {}",
+            line(&paths.device.parent().unwrap_or(&paths.device).display().to_string())
+        ),
+        // Refused, not warned: going on with either side alone could accept a rollback.
+        Ok(Move::BothExist) => {
+            return Err(Failure::other(format!(
+                "device state exists both at {} (from an earlier version) and at {}, and they \
+                 can't be merged safely; keep the one you trust and delete the other \
+                 (the vault then treats this device as seen for the first time)",
+                paths
+                    .legacy_device_state(&env)
+                    .map_or_else(String::new, |p| p.display().to_string()),
+                paths.device.display()
+            )));
+        }
+        Ok(Move::Nothing) => {}
+        Err(e) => {
+            return Err(Failure::other(format!(
+                "cannot move device state to its new location: {e}"
+            )));
+        }
+    }
+    Ok(paths)
+}
+
+/// Largest key file accepted.
+const MAX_KEY_FILE: u64 = 1 << 20;
+
+fn key_file(args: &VaultArgs) -> Res<Option<Zeroizing<Vec<u8>>>> {
+    let Some(p) = &args.key_file else { return Ok(None) };
+    let f = std::fs::File::open(p).map_err(|e| Failure::other(format!("cannot read key file: {e}")))?;
+    let buf = read_bounded(f, MAX_KEY_FILE, "the key file")?;
+    if buf.is_empty() {
+        return Err(Failure::usage("the key file must be 1 byte to 1 MiB"));
+    }
+    Ok(Some(buf))
+}
+
+fn tell(notices: &[Notice]) {
+    for n in notices {
+        match n {
+            Notice::FirstUse { vault, seq } => note!(
+                "passback: first time this device opens vault {}; trusting its current state (version {seq})",
+                hex::encode(vault)
+            ),
+            Notice::SecretKeySaved => note!("passback: Secret Key saved on this device"),
+        }
+    }
+}
+
+/// Largest Secret Key file accepted.
+const MAX_SECRET_KEY_FILE: u64 = 4096;
+
+fn bad_secret_key() -> Failure {
+    Failure {
+        code: 3,
+        message: "that is not a valid Secret Key".into(),
+        details: vec![],
+    }
+}
+
+fn secret_key_file(args: &VaultArgs) -> Res<Option<SecretKey>> {
+    let Some(p) = &args.secret_key_file else {
+        return Ok(None);
+    };
+    if p.as_path() == Path::new("-") {
+        return Err(Failure::usage(
+            "--secret-key-file needs a file; stdin is reserved for --password-stdin",
+        ));
+    }
+    let f = std::fs::File::open(p).map_err(|e| Failure::other(format!("cannot read the Secret Key file: {e}")))?;
+    let text = utf8(
+        read_bounded(f, MAX_SECRET_KEY_FILE, "the Secret Key file")?,
+        "the Secret Key file",
+    )?;
+    SecretKey::parse(text.trim()).map(Some).map_err(|_| bad_secret_key())
+}
+
+fn open(args: &VaultArgs, input: &mut Input) -> Res<Vault> {
+    let paths = paths(args, false)?;
+    let kf = key_file(args)?;
+    let given = secret_key_file(args)?;
+    let password = input.secret("Master password: ")?;
+    let unlock = |sk| Unlock {
+        password: &password,
+        key_file: kf.as_deref().map(|v| v.as_slice()),
+        secret_key: sk,
+    };
+    let (vault, notices) = match Vault::open(paths.clone(), unlock(given)) {
+        Err(VaultError::NeedSecretKey) if input.stdin.is_some() => {
+            return Err(Failure {
+                code: 3,
+                message: "this device doesn't know the vault's Secret Key yet: pass --secret-key-file FILE, \
+                          or run without --password-stdin to type it"
+                    .into(),
+                details: vec![],
+            });
+        }
+        Err(VaultError::NeedSecretKey) => {
+            let text = input.secret("Secret Key (PB1-...): ")?;
+            let sk = SecretKey::parse(text.trim()).map_err(|_| bad_secret_key())?;
+            Vault::open(paths, unlock(Some(sk)))?
+        }
+        Err(VaultError::SecretKeyNotUsed) => {
+            return Err(Failure::usage(VaultError::SecretKeyNotUsed.to_string()));
+        }
+        r => r?,
+    };
+    tell(&notices);
+    Ok(vault)
+}
+
+/// Write one line to stdout. A failed write (closed pipe, full disk) is exit 1,
+/// never a panic or a silent success.
+fn write_out(args: std::fmt::Arguments<'_>) -> Res<()> {
+    use std::io::Write;
+    let mut stdout = std::io::stdout().lock();
+    stdout
+        .write_fmt(args)
+        .and_then(|()| stdout.write_all(b"\n"))
+        .and_then(|()| stdout.flush())
+        .map_err(|e| Failure::other(format!("cannot write output: {e}")))
+}
+
+/// Text from a vault shown on the terminal: control characters (and, for notes,
+/// all but newline and tab) and bidi controls are shown escaped (`\u{1b}`), so a
+/// stored value can't move the cursor, set the clipboard (OSC 52) or reorder what is
+/// displayed. `get --field` and JSON output stay exact, for scripts.
+pub(crate) struct Shown<'a>(pub(crate) &'a str, pub(crate) bool);
+
+impl std::fmt::Display for Shown<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        use std::fmt::Write;
+        for c in self.0.chars() {
+            let keep = self.1 && matches!(c, '\n' | '\t');
+            let bidi =
+                matches!(c, '\u{61c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}');
+            if (c.is_control() || bidi) && !keep {
+                write!(f, "\\u{{{:x}}}", c as u32)?;
+            } else {
+                f.write_char(c)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// One line of vault text, escaped for the terminal.
+pub(crate) fn line(s: &str) -> Shown<'_> {
+    Shown(s, false)
+}
+
+macro_rules! say {
+    ($($t:tt)*) => { write_out(format_args!($($t)*))? };
+}
+
+/// Print JSON and wipe it (output may hold revealed secrets). A failed write is an
+/// error: a script must never get exit 0 without the data.
+fn print_json(mut v: Value) -> Res<()> {
+    use std::io::Write;
+    let out = passback_vault::item::to_json_zeroizing(&v, true);
+    passback_vault::item::wipe(&mut v);
+    let out = out.map_err(|e| Failure::other(e.to_string()))?;
+    let mut stdout = std::io::stdout().lock();
+    stdout
+        .write_all(&out)
+        .and_then(|()| stdout.write_all(b"\n"))
+        .and_then(|()| stdout.flush())
+        .map_err(|e| Failure::other(format!("cannot write output: {e}")))
+}
+
+fn parse_type(s: &str) -> Res<ItemType> {
+    ItemType::parse_known(s).ok_or_else(|| {
+        let known: Vec<&str> = ItemType::KNOWN.iter().map(|k| k.as_str()).collect();
+        Failure::usage(format!("unknown item type {s:?}; one of: {}", known.join(", ")))
+    })
+}
+
+fn split_field(arg: &str) -> Res<(&str, &str)> {
+    let (label, value) = arg
+        .split_once('=')
+        .ok_or_else(|| Failure::usage("--field wants LABEL=VALUE"))?; // never echo: it may be a secret
+    let label = label.trim();
+    if label.is_empty() {
+        return Err(Failure::usage("--field label is empty"));
+    }
+    if is_secret_label(label) {
+        return Err(Failure::usage(format!(
+            "{label:?} looks like a secret; command-line arguments are visible to other programs. \
+             Use --secret {label:?} instead (it reads the value from the terminal or stdin)"
+        )));
+    }
+    Ok((label, value))
+}
+
+/// Argument checks that need no vault: run before the (slow) unlock.
+fn check_args(a: &ItemArgs) -> Res<()> {
+    for f in &a.fields {
+        split_field(f)?;
+    }
+    if a.secrets.iter().any(|l| l.trim().is_empty()) {
+        return Err(Failure::usage("--secret label is empty"));
+    }
+    // Checked before any prompt shows the label.
+    if a.secrets.iter().any(|l| l.chars().any(char::is_control)) {
+        return Err(Failure::usage("--secret label has control characters"));
+    }
+    Ok(())
+}
+
+fn rng(e: passback_vault::item::ItemError) -> Failure {
+    Failure::other(e.to_string())
+}
+
+/// Apply the non-secret options. A `--field` that targets a secret field (see
+/// [`Item::needs_secret`], e.g. a card `number`, by label or field id) is refused:
+/// its value would be on the command line.
+fn apply_plain(item: &mut Item, a: &ItemArgs) -> Res<()> {
+    for f in &a.fields {
+        let (label, value) = split_field(f)?;
+        if item.needs_secret(label) {
+            return Err(Failure::usage(format!(
+                "{label:?} is a secret field; command-line arguments are visible to other programs. \
+                 Use --secret {label:?} instead"
+            )));
+        }
+        item.set_field(label, Zeroizing::new(value.to_owned()), None)
+            .map_err(rng)?;
+    }
+    if let Some(t) = &a.title {
+        item.title = t.clone();
+    }
+    for u in &a.urls {
+        if !item.urls.iter().any(|x| &x.url == u) {
+            item.urls.push(ItemUrl {
+                url: u.clone(),
+                match_rule: None,
+                extra: Default::default(),
+            });
+        }
+    }
+    if let Some(f) = &a.folder {
+        let f = f.trim_matches('/');
+        item.folder = (!f.is_empty()).then(|| f.to_owned());
+    }
+    for t in &a.tags {
+        if !item.tags.contains(t) {
+            item.tags.push(t.clone());
+        }
+    }
+    if a.favorite {
+        item.favorite = true;
+    }
+    if let Some(e) = &a.expires {
+        item.expires = (!e.is_empty()).then(|| e.clone());
+    }
+    Ok(())
+}
+
+/// Read secret values (in argument order), then notes, from the terminal or stdin.
+fn apply_secrets(item: &mut Item, a: &ItemArgs, input: &mut Input) -> Res<()> {
+    for label in &a.secrets {
+        let label = label.trim();
+        let value = input.secret(&format!("{}: ", line(label)))?;
+        // Keep a concealed kind the field already has (or its template gives it), e.g.
+        // `totp` or a kind from a newer Passback; otherwise make it a secret.
+        let keep = item.kind_for(label).is_some_and(|k| k.is_concealed());
+        let kind = (!keep).then_some(FieldKind::Secret);
+        item.set_field(label, value, kind).map_err(rng)?;
+    }
+    if let Some(p) = &a.notes_file {
+        let notes = if p.as_os_str() == "-" {
+            input.rest()?
+        } else {
+            let f = std::fs::File::open(p).map_err(|e| Failure::other(format!("cannot read notes file: {e}")))?;
+            utf8(read_bounded(f, MAX_STDIN, "the notes file")?, "the notes file")?
+        };
+        item.notes = (!notes.is_empty()).then_some(notes);
+    }
+    Ok(())
+}
+
+/// Item rules (title, folder, dates...) broken by user input are usage errors.
+fn validate(item: &Item) -> Res<()> {
+    item.validate().map_err(|e| Failure::usage(e.to_string()))
+}
+
+fn summary(e: &Entry) -> Value {
+    let it = &e.item;
+    json!({
+        "id": e.id_hex(),
+        "title": it.title,
+        "type": it.kind.as_str(),
+        "folder": it.folder,
+        "tags": it.tags,
+        "favorite": it.favorite,
+        "username": it.username(),
+        "url": it.urls.first().map(|u| &u.url),
+        "trashed": it.trashed_at.is_some(),
+        "archived": it.archived,
+        "version": e.version,
+        "updated": it.updated,
+    })
+}
+
+fn full(e: &Entry, reveal: bool) -> Value {
+    let it = &e.item;
+    let fields: Vec<Value> = it
+        .fields
+        .iter()
+        .map(|f| {
+            // The same rule that keeps it off the command line (`Item::is_secret`).
+            let secret = it.is_secret(f);
+            let hide = secret && !reveal;
+            let mut o = json!({
+                "id": f.id,
+                "label": f.label,
+                "kind": f.kind.as_str(),
+                "concealed": secret,
+            });
+            // Inserted directly (not through `json!`, which would clone it into a
+            // temporary that is freed unwiped); `print_json` wipes this one copy.
+            let value = if hide {
+                Value::Null
+            } else {
+                Value::String(f.value.to_string())
+            };
+            o.as_object_mut().expect("object").insert("value".into(), value);
+            o
+        })
+        .collect();
+    let mut v = summary(e);
+    let o = v.as_object_mut().expect("object");
+    o.insert("vault".into(), hex::encode(e.vault).into());
+    o.insert("fields".into(), fields.into());
+    o.insert(
+        "urls".into(),
+        it.urls.iter().map(|u| u.url.clone()).collect::<Vec<_>>().into(),
+    );
+    o.insert(
+        "notes".into(),
+        it.notes.as_ref().filter(|_| reveal).map(|n| n.to_string()).into(),
+    );
+    o.insert("has_notes".into(), it.notes.is_some().into());
+    o.insert("expires".into(), it.expires.clone().into());
+    o.insert("created".into(), it.created.into());
+    v
+}
+
+fn print_item(e: &Entry, reveal: bool) -> Res<()> {
+    let it = &e.item;
+    say!("{}  ({})", line(&it.title), line(it.kind.as_str()));
+    say!("id:       {}", e.id_hex());
+    if let Some(f) = &it.folder {
+        say!("folder:   {}", line(f));
+    }
+    if !it.tags.is_empty() {
+        say!("tags:     {}", line(&it.tags.join(", ")));
+    }
+    for u in &it.urls {
+        say!("url:      {}", line(&u.url));
+    }
+    for f in &it.fields {
+        let shown = if it.is_secret(f) && !reveal {
+            "******** (hidden; use --reveal or --field)"
+        } else {
+            f.value.as_str()
+        };
+        say!("{}: {}", line(&f.label), line(shown));
+    }
+    if let Some(x) = &it.expires {
+        say!("expires:  {}", line(x));
+    }
+    if it.trashed_at.is_some() {
+        say!("(in the trash)");
+    }
+    match &it.notes {
+        Some(n) if reveal => say!("notes:\n{}", Shown(n.as_str(), true)),
+        Some(_) => say!("notes:    (hidden; use --reveal or --field notes)"),
+        None => {}
+    }
+    Ok(())
+}
+
+fn changed(json_out: bool, e: &Entry, status: &str) -> Res<()> {
+    if json_out {
+        print_json(json!({"id": e.id_hex(), "title": e.item.title, "version": e.version, "status": status}))?;
+    } else {
+        say!("{status}: {} ({})", line(&e.item.title), e.id_hex());
+    }
+    Ok(())
+}
+
+/// Run a vault command.
+pub fn run(cmd: VaultCmd, args: &VaultArgs, json_out: bool) -> Res<()> {
+    let (secrets, notes) = match &cmd {
+        VaultCmd::Add { edit, .. } | VaultCmd::Edit { edit, .. } => {
+            (edit.secrets.len(), edit.notes_file.as_deref() == Some(Path::new("-")))
+        }
+        _ => (0, false),
+    };
+    if matches!(cmd, VaultCmd::Init { .. }) && args.secret_key_file.is_some() {
+        return Err(Failure::usage(
+            "init creates a new Secret Key; --secret-key-file is for opening",
+        ));
+    }
+    let mut input = Input::new(args.password_stdin, 1 + secrets, notes)?;
+    match cmd {
+        VaultCmd::Init {
+            no_secret_key,
+            kdf_memory_mib,
+            kdf_iterations,
+            kdf_parallelism,
+        } => {
+            let d = KdfParams::DEFAULT;
+            let kdf = KdfParams {
+                m_kib: kdf_memory_mib.map(|m| m.saturating_mul(1024)).unwrap_or(d.m_kib),
+                t: kdf_iterations.unwrap_or(d.t),
+                p: kdf_parallelism.unwrap_or(d.p),
+            };
+            kdf.validate()
+                .map_err(|e| Failure::usage(format!("KDF parameters rejected: {e}")))?;
+            let paths = paths(args, true)?;
+            if paths.vault.exists() {
+                return Err(VaultError::AlreadyInitialized(paths.vault).into());
+            }
+            let kf = key_file(args)?;
+            let password = input.secret("New master password: ")?;
+            if password.is_empty() {
+                return Err(Failure::usage("the master password must not be empty"));
+            }
+            if input.stdin.is_none() {
+                let again = input.secret("Repeat master password: ")?;
+                if *again != *password {
+                    return Err(Failure::usage("the passwords don't match"));
+                }
+            }
+            let (vault, sk) = Vault::init(
+                paths,
+                &password,
+                kf.as_deref().map(|v| v.as_slice()),
+                !no_secret_key,
+                kdf,
+                now_ms(),
+            )?;
+            let sk_text = sk.as_ref().map(|k| k.to_display());
+            let file = vault.paths().vault.display().to_string();
+            if json_out {
+                print_json(json!({
+                    "vault_file": file,
+                    "account_id": hex::encode(vault.account().account_id()),
+                    "vault_id": hex::encode(vault.default_vault()?),
+                    "secret_key": sk_text.as_ref().map(|s| s.as_str()),
+                }))?;
+            } else {
+                say!("created {}", line(&file));
+                if let Some(s) = &sk_text {
+                    say!("Secret Key: {}", s.as_str());
+                }
+            }
+            if sk_text.is_some() {
+                note!(
+                    "passback: write the Secret Key down and keep it safe. You need it, with your password, \
+                     to open this vault on another device. It is shown only now."
+                );
+            }
+            if kdf.below_default() {
+                note!("passback: warning: KDF parameters are below the default; unlocking is cheaper to attack");
+            }
+        }
+        VaultCmd::Add { kind, edit } => {
+            let kind = parse_type(&kind)?;
+            let title = edit.title.clone().ok_or_else(|| Failure::usage("add needs --title"))?;
+            // Everything that needs no vault is checked before the (slow) unlock.
+            check_args(&edit)?;
+            let mut item = Item::new(kind, &title, 0);
+            apply_plain(&mut item, &edit)?;
+            validate(&item)?;
+            let mut v = open(args, &mut input)?;
+            apply_secrets(&mut item, &edit, &mut input)?;
+            validate(&item)?;
+            let vault = v.default_vault()?;
+            let e = v.add_item(&vault, item, now_ms())?;
+            changed(json_out, &e, "added")?;
+        }
+        VaultCmd::Get { item, field, reveal } => {
+            let v = open(args, &mut input)?;
+            let e = v.find(&item)?;
+            match field {
+                Some(name) if e.item.field(&name).is_none() && name.eq_ignore_ascii_case("notes") => {
+                    let notes = e.item.notes.as_ref().map(|n| n.as_str()).unwrap_or_default();
+                    if json_out {
+                        print_json(json!({"id": e.id_hex(), "field": "notes", "value": notes}))?;
+                    } else {
+                        // Exactly as stored; a newline is added only if the notes lack one.
+                        say!("{}", notes.strip_suffix('\n').unwrap_or(notes));
+                    }
+                }
+                Some(name) => {
+                    let f = e
+                        .item
+                        .field(&name)
+                        .ok_or_else(|| VaultError::NoSuchItem(format!("{} / field {name}", e.item.title)))?;
+                    if json_out {
+                        print_json(json!({
+                            "id": e.id_hex(), "field": f.id, "label": f.label,
+                            "kind": f.kind.as_str(), "value": f.value.as_str(),
+                        }))?;
+                    } else {
+                        say!("{}", f.value.as_str());
+                    }
+                }
+                None if json_out => print_json(full(&e, reveal))?,
+                None => print_item(&e, reveal)?,
+            }
+        }
+        VaultCmd::List {
+            kind,
+            folder,
+            tag,
+            favorite,
+            trash,
+            archived,
+        } => {
+            let kind = kind.as_deref().map(parse_type).transpose()?;
+            let v = open(args, &mut input)?;
+            let folder = folder.map(|f| f.trim_matches('/').to_lowercase());
+            let (all, unreadable) = v.items_and_unreadable()?;
+            if !unreadable.is_empty() {
+                note!(
+                    "passback: {} item(s) can't be read by this version of Passback (upgrade to see them):",
+                    unreadable.len()
+                );
+                for (id, why) in &unreadable {
+                    note!("  {}  {}", hex::encode(id), line(why));
+                }
+            }
+            let shown: Vec<Entry> = all
+                .into_iter()
+                .filter(|e| e.item.trashed_at.is_some() == trash)
+                .filter(|e| archived || trash || !e.item.archived)
+                .filter(|e| kind.as_ref().is_none_or(|k| &e.item.kind == k))
+                .filter(|e| !favorite || e.item.favorite)
+                .filter(|e| {
+                    tag.as_ref()
+                        .is_none_or(|t| e.item.tags.iter().any(|x| x.eq_ignore_ascii_case(t)))
+                })
+                .filter(|e| {
+                    folder.as_ref().is_none_or(|want| {
+                        e.item.folder.as_ref().is_some_and(|f| {
+                            let f = f.to_lowercase();
+                            f == *want || f.starts_with(&format!("{want}/"))
+                        })
+                    })
+                })
+                .collect();
+            if json_out {
+                print_json(Value::Array(shown.iter().map(summary).collect()))?;
+            } else {
+                for e in &shown {
+                    let user = e.item.username().map(|u| format!("  {}", line(u))).unwrap_or_default();
+                    say!(
+                        "{}  {:<16} {}{user}",
+                        &e.id_hex()[..8],
+                        line(e.item.kind.as_str()).to_string(),
+                        line(&e.item.title)
+                    );
+                }
+            }
+        }
+        VaultCmd::Edit {
+            item,
+            edit,
+            unset,
+            untag,
+            remove_url,
+            unfavorite,
+            archive,
+            unarchive,
+        } => {
+            check_args(&edit)?;
+            let mut v = open(args, &mut input)?;
+            let e = v.find(&item)?;
+            let mut it = e.item.clone();
+            // Judge `--field` targets on the item as stored, before any `--unset`: removing
+            // a secret field and re-adding it from argv must not turn it into plain text.
+            apply_plain(&mut e.item.clone(), &edit)?;
+            for name in &unset {
+                if !it.remove_field(name) {
+                    return Err(Failure::usage(format!("the item has no field {name:?}")));
+                }
+            }
+            apply_plain(&mut it, &edit)?;
+            apply_secrets(&mut it, &edit, &mut input)?;
+            it.tags.retain(|t| !untag.contains(t));
+            it.urls.retain(|u| !remove_url.contains(&u.url));
+            if unfavorite {
+                it.favorite = false;
+            }
+            if archive {
+                it.archived = true;
+            }
+            if unarchive {
+                it.archived = false;
+            }
+            if it == e.item {
+                return Err(Failure::usage("nothing to change"));
+            }
+            validate(&it)?;
+            let e = v.update_item(&e, it, now_ms())?;
+            changed(json_out, &e, "updated")?;
+        }
+        VaultCmd::Rm { item } => {
+            let mut v = open(args, &mut input)?;
+            let e = v.find(&item)?;
+            let e = v.trash(&e, now_ms())?;
+            changed(json_out, &e, "trashed")?;
+        }
+        VaultCmd::Restore { item } => {
+            let mut v = open(args, &mut input)?;
+            let e = v.find(&item)?;
+            let e = v.untrash(&e, now_ms())?;
+            changed(json_out, &e, "restored")?;
+        }
+        VaultCmd::Purge { item } => {
+            let mut v = open(args, &mut input)?;
+            let e = v.find(&item)?;
+            let version = v.purge(&e, now_ms())?;
+            changed(json_out, &Entry { version, ..e }, "purged")?;
+        }
+        VaultCmd::History { item, restore } => {
+            let mut v = open(args, &mut input)?;
+            let e = v.find(&item)?;
+            if let Some(n) = restore {
+                let new = v.restore_version(&e, n, now_ms())?;
+                if json_out {
+                    print_json(json!({"id": new.id_hex(), "version": new.version, "restored_from": n}))?;
+                } else {
+                    say!(
+                        "restored version {n} of {} as version {}",
+                        line(&new.item.title),
+                        new.version
+                    );
+                }
+                return Ok(());
+            }
+            let versions = v.item_history(&e)?;
+            if json_out {
+                let list: Vec<Value> = versions
+                    .iter()
+                    .map(|(info, it)| {
+                        json!({
+                            "version": info.version,
+                            "time_ms": info.time_ms,
+                            "device": hex::encode(info.device),
+                            "deleted": info.deleted,
+                            "erased": info.erased,
+                            "title": it.as_ref().map(|i| i.title.clone()),
+                            "trashed": it.as_ref().is_some_and(|i| i.trashed_at.is_some()),
+                        })
+                    })
+                    .collect();
+                print_json(Value::Array(list))?;
+            } else {
+                for (info, it) in &versions {
+                    let what = match it {
+                        None if info.erased => "(erased)".to_owned(),
+                        None => "(deleted)".to_owned(),
+                        Some(i) if i.trashed_at.is_some() => format!("{} (in trash)", line(&i.title)),
+                        Some(i) => line(&i.title).to_string(),
+                    };
+                    say!("v{:<4} {}  {what}", info.version, utc(info.time_ms));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bounded_reads_take_exactly_the_limit_and_refuse_one_byte_more() {
+        for limit in [MAX_STDIN, MAX_KEY_FILE, MAX_SECRET_KEY_FILE] {
+            let at = vec![b'a'; limit as usize];
+            assert_eq!(read_bounded(&at[..], limit, "x").ok().unwrap().len(), limit as usize);
+            let over = vec![b'a'; limit as usize + 1];
+            assert_eq!(read_bounded(&over[..], limit, "x").err().unwrap().code, 2, "{limit}");
+        }
+    }
+
+    #[test]
+    fn a_new_secret_value_keeps_the_fields_concealed_kind() {
+        let json = br#"{"v":1,"type":"login","title":"t","created":1,"updated":1,"fields":[
+            {"id":"a","label":"2fa","kind":"totp","value":"old"},
+            {"id":"b","label":"seed","kind":"seed-phrase","value":"old"},
+            {"id":"c","label":"note","kind":"text","value":"old"}]}"#;
+        let mut item = Item::from_json(json).unwrap();
+        let args = ItemArgs {
+            secrets: vec!["2fa".into(), "seed".into(), "note".into(), "pin".into()],
+            ..Default::default()
+        };
+        let lines = ["n1", "n2", "n3", "n4"].map(|l| Zeroizing::new(l.to_owned()));
+        let mut input = Input {
+            stdin: Some(StdinInput {
+                lines: lines.into_iter().collect(),
+                rest: None,
+            }),
+        };
+        assert!(apply_secrets(&mut item, &args, &mut input).is_ok());
+        let kinds: Vec<&str> = item.fields.iter().map(|f| f.kind.as_str()).collect();
+        // Existing concealed kinds stay; a plain field and a new field become secret.
+        assert_eq!(kinds, ["totp", "seed-phrase", "secret", "secret"]);
+        assert_eq!(item.field("seed").unwrap().value.as_str(), "n2");
+    }
+
+    #[test]
+    fn utc_dates_are_correct_across_leap_years_and_month_ends() {
+        for (ms, want) in [
+            (0, "1970-01-01 00:00 UTC"),
+            (951_782_400_000, "2000-02-29 00:00 UTC"),
+            (1_709_251_199_000, "2024-02-29 23:59 UTC"),
+            (4_102_444_800_000, "2100-01-01 00:00 UTC"),
+        ] {
+            assert_eq!(super::utc(ms), want);
+        }
+    }
+}

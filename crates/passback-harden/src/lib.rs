@@ -19,7 +19,9 @@
 
 use core::fmt;
 
+pub mod alloc;
 pub mod fs;
+pub mod tty;
 
 /// What [`harden_process`] managed to apply.
 #[derive(Debug, Default, Clone)]

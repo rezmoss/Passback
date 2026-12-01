@@ -49,6 +49,46 @@ fn every_surface_has_a_seed_and_mutated_seeds_never_panic() {
 }
 
 #[test]
+fn mutated_records_of_every_kind_never_panic() {
+    use passback_crypto::keys::{ItemKey, VaultKey, new_id};
+    use passback_format::record::Record;
+    let vk = VaultKey::generate().unwrap();
+    let mut r = Record::seal(
+        &vk,
+        new_id().unwrap(),
+        new_id().unwrap(),
+        1,
+        &ItemKey::generate().unwrap(),
+        b"x",
+    )
+    .unwrap();
+    let sealed = r.to_bytes();
+    r.erase();
+    let erased = r.to_bytes();
+    // Every record kind: sealed (1 legacy, 2) and erased (3, 4 legacy); the kind is
+    // the first byte, and the two layouts per state are the same.
+    let mut seeds = Vec::new();
+    for (bytes, kinds) in [(&sealed, [1u8, 2]), (&erased, [3, 4])] {
+        for k in kinds {
+            let mut s = bytes.clone();
+            s[0] = k;
+            seeds.push(s);
+        }
+    }
+    let mut rng = 0x2545_f491_4f6c_dd1du64;
+    for seed in &seeds {
+        exercise(Surface::Record, seed);
+        for _ in 0..1000 {
+            let mut t = seed.clone();
+            let x = xorshift(&mut rng);
+            let i = (x as usize) % t.len();
+            t[i] = (x >> 32) as u8;
+            exercise(Surface::Record, &t);
+        }
+    }
+}
+
+#[test]
 fn the_device_state_seed_verifies_so_mutations_reach_the_mac_check() {
     let seed = passback_testkit::sample_device_state();
     let d = passback_vault::device::DeviceState::parse("seed.json".into(), &seed).unwrap();
@@ -56,6 +96,11 @@ fn the_device_state_seed_verifies_so_mutations_reach_the_mac_check() {
         .account(&passback_testkit::SEED_ACCOUNT, &passback_testkit::seed_account_key())
         .unwrap();
     assert!(state.is_some(), "seed must verify under the fixed key");
+}
+
+#[test]
+fn the_item_seed_is_a_valid_item_so_mutations_reach_validation() {
+    passback_vault::item::Item::from_json(&passback_testkit::sample_item()).unwrap();
 }
 
 /// Writes seed corpora for the fuzz targets into `fuzz/corpus/`. Run with `--ignored`.

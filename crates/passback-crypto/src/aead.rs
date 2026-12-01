@@ -9,8 +9,10 @@
 //! ```
 //!
 //! `commit` binds the ciphertext to exactly one key (Poly1305 alone does not), and
-//! deriving a fresh `k_enc` per message means a repeated nonce never reuses a
-//! ChaCha20 keystream under the long-term key. `purpose` is a fixed label such as
+//! the long-term key never encrypts directly: each nonce gets its own `k_enc`. That
+//! is no protection against reusing a nonce: the same key and nonce give the same
+//! `k_enc` and keystream, so nonces must be unique (they are random, 24 bytes).
+//! `purpose` is a fixed label such as
 //! `"item-key"`; `aad` carries the ids the object belongs to. Opening with the wrong
 //! purpose or ids fails the same way as a wrong key.
 
@@ -38,6 +40,14 @@ pub struct SealedBox {
     nonce: [u8; NONCE],
     commit: [u8; COMMIT],
     ct: Vec<u8>,
+}
+
+impl zeroize::Zeroize for SealedBox {
+    fn zeroize(&mut self) {
+        self.nonce.zeroize();
+        self.commit.zeroize();
+        self.ct.zeroize();
+    }
 }
 
 fn subkeys(key: &Key32, nonce: &[u8; NONCE]) -> (Zeroizing<[u8; 32]>, [u8; COMMIT]) {
@@ -123,6 +133,11 @@ impl SealedBox {
             .fixed(&self.nonce)
             .fixed(&self.commit)
             .bytes(&self.ct);
+    }
+
+    /// Length of [`SealedBox::encode`]'s output.
+    pub fn encoded_len(&self) -> usize {
+        1 + NONCE + COMMIT + 4 + self.ct.len()
     }
 
     /// Encode to a standalone byte vector.

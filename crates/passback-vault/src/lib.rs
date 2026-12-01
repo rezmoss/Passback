@@ -20,6 +20,8 @@
 
 pub mod device;
 mod fsutil;
+pub mod item;
+pub mod items;
 pub mod paths;
 
 use std::{collections::BTreeMap, fs::File, path::PathBuf};
@@ -71,6 +73,9 @@ pub enum VaultError {
     /// This vault needs a Secret Key and this device doesn't have it.
     #[error("this device doesn't know the vault's Secret Key; provide it (it's in your emergency kit)")]
     NeedSecretKey,
+    /// A Secret Key was given for a vault that doesn't use one.
+    #[error("this vault doesn't use a Secret Key; don't pass one")]
+    SecretKeyNotUsed,
     /// Wrong password, Secret Key or key file.
     #[error("wrong password, Secret Key or key file")]
     WrongFactors,
@@ -83,6 +88,24 @@ pub enum VaultError {
     /// No such vault.
     #[error("no such vault")]
     NoSuchVault,
+    /// No item matches.
+    #[error("no item matches {0:?}")]
+    NoSuchItem(String),
+    /// The item has no such version.
+    #[error("the item has no version {0}")]
+    NoSuchVersion(u64),
+    /// More than one item matches; the list holds `id  title` lines.
+    #[error("{} items match; use the id", .0.len())]
+    Ambiguous(Vec<String>),
+    /// The item changed since it was read; nothing was written.
+    #[error("the item changed since it was read; try again")]
+    Conflict,
+    /// The operation doesn't apply in the item's current state.
+    #[error("{0}")]
+    State(&'static str),
+    /// Item content is invalid or from a newer Passback.
+    #[error(transparent)]
+    Item(item::ItemError),
     /// Crypto error outside unlocking (e.g. RNG failure).
     #[error(transparent)]
     Crypto(#[from] passback_crypto::Error),
@@ -104,7 +127,10 @@ impl VaultError {
             | VaultError::Device(DeviceError::Tampered | DeviceError::Corrupt(_) | DeviceError::Stale) => {
                 ErrorKind::Integrity
             }
-            VaultError::NotInitialized(_) | VaultError::NoSuchVault => ErrorKind::NotFound,
+            VaultError::NotInitialized(_)
+            | VaultError::NoSuchVault
+            | VaultError::NoSuchItem(_)
+            | VaultError::NoSuchVersion(_) => ErrorKind::NotFound,
             _ => ErrorKind::Other,
         }
     }
@@ -177,6 +203,8 @@ fn factors<'a>(password: &'a str, sk: Option<&'a SecretKey>, key_file: Option<&'
 
 /// Take the vault's exclusive lock (`<vault>.lock`), failing fast if it's held.
 fn lock(paths: &Paths) -> Result<File> {
+    // `paths` are prepared (`Paths::prepare`): the real location, resolved once, so
+    // every spelling of the path takes this same lock.
     let mut name = paths.vault.clone().into_os_string();
     name.push(".lock");
     let f = passback_harden::fs::open_lock_private(&PathBuf::from(name))?;
@@ -198,7 +226,7 @@ impl Vault {
         kdf: KdfParams,
         now_ms: u64,
     ) -> Result<(Self, Option<SecretKey>)> {
-        paths.validate()?;
+        let paths = paths.prepare(true)?;
         let exists = |p: &Paths| {
             if p.vault.exists() {
                 Err(VaultError::AlreadyInitialized(p.vault.clone()))
@@ -207,9 +235,6 @@ impl Vault {
             }
         };
         exists(&paths)?;
-        if let Some(dir) = paths.vault.parent().filter(|d| !d.as_os_str().is_empty()) {
-            fsutil::create_private_dir(dir)?;
-        }
         let lock = lock(&paths)?;
         // Again under the lock, in case another process created it meanwhile.
         exists(&paths)?;
@@ -230,26 +255,30 @@ impl Vault {
             #[cfg(test)]
             crash_before_checkpoint: false,
         };
-        if let Err(e) = v.create_vault() {
-            // Don't leave behind a vault whose Secret Key the caller never received.
-            let _ = std::fs::remove_file(&v.paths.vault);
-            return Err(e);
+        v.file.add_vault()?;
+        // Device state (Secret Key, checkpoint) first, the vault file last: the vault
+        // appears only once its Secret Key is saved. Whatever stops init midway, even
+        // the process dying, leaves at most an unused device-state entry, never a
+        // vault nobody can open; there is nothing to undo.
+        v.save_checkpoints()?;
+        #[cfg(test)]
+        if tests::CRASH_IN_INIT.with(std::cell::Cell::get) {
+            let bytes = v.file.to_bytes()?;
+            tests::UNWRITTEN.with(|u| *u.borrow_mut() = Some(bytes));
+            return Err(VaultError::SimulatedCrash);
         }
+        fsutil::write_atomic(&v.paths.vault, &v.file.to_bytes()?)?;
         Ok((v, sk))
     }
 
     /// Unlock and fully verify the vault file. See the crate docs for what is checked.
     pub fn open(paths: Paths, unlock: Unlock<'_>) -> Result<(Self, Vec<Notice>)> {
-        paths.validate()?;
-        match std::fs::metadata(&paths.vault) {
-            Ok(m) if m.is_file() => {}
-            Ok(_) => return Err(VaultError::BadPaths("the vault path is not a regular file")),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                return Err(VaultError::NotInitialized(paths.vault.clone()));
-            }
-            Err(e) => return Err(e.into()),
-        }
+        // Checks the vault exists before creating anything (device-state directory).
+        let paths = paths.prepare(false)?;
         let lock = lock(&paths)?;
+        // Every writer holds this lock, so any temp copy left now is from a process
+        // that died mid-write; it may hold content purged since.
+        fsutil::remove_abandoned_temps(&paths.vault)?;
         let bytes = match fsutil::read_bounded(&paths.vault, MAX_VAULT_FILE) {
             Ok(Some(b)) => b,
             Ok(None) => return Err(VaultError::NotInitialized(paths.vault.clone())),
@@ -268,6 +297,9 @@ impl Vault {
             .secret_key
             .or_else(|| device.secret_key(&account_id))
             .filter(|_| needs_sk);
+        if provided && !needs_sk {
+            return Err(VaultError::SecretKeyNotUsed);
+        }
         if needs_sk && sk.is_none() {
             return Err(VaultError::NeedSecretKey);
         }
@@ -395,22 +427,35 @@ impl Vault {
     /// Write a new version of an item (creates it if absent). Returns the new version.
     pub fn put(&mut self, vault: &Id, item: &Id, plaintext: &[u8], now_ms: u64) -> Result<u64> {
         self.usable()?;
-        if self.state(vault).is_none() {
-            return Err(VaultError::NoSuchVault);
+        match self.state(vault) {
+            None => return Err(VaultError::NoSuchVault),
+            // Deletion is final; ids are never reused.
+            Some(s) if s.is_deleted(item) => return Err(VaultError::NoSuchItem(hex::encode(item))),
+            Some(_) => {}
         }
         let version = self.file.put(vault, item, plaintext, self.device.device_id(), now_ms)?;
         self.persist()?;
         Ok(version)
     }
 
-    /// Permanently delete an item (signed tombstone).
-    pub fn delete(&mut self, vault: &Id, item: &Id, now_ms: u64) -> Result<()> {
+    /// Permanently delete an item (signed tombstone). Returns the deletion's version.
+    pub fn delete(&mut self, vault: &Id, item: &Id, now_ms: u64) -> Result<u64> {
         self.usable()?;
-        if self.state(vault).and_then(|s| s.item(item)).is_none() {
-            return Err(VaultError::NoSuchVault);
+        match self.state(vault) {
+            None => return Err(VaultError::NoSuchVault),
+            Some(s) if s.item(item).is_none() || s.is_deleted(item) => {
+                return Err(VaultError::NoSuchItem(hex::encode(item)));
+            }
+            Some(_) => {}
         }
         self.file.delete(vault, item, self.device.device_id(), now_ms)?;
-        self.persist()
+        let version = self
+            .state(vault)
+            .and_then(|s| s.item(item))
+            .map(|(v, _)| v)
+            .ok_or_else(|| VaultError::NoSuchItem(hex::encode(item)))?;
+        self.persist()?;
+        Ok(version)
     }
 
     /// Current plaintext of an item; `None` if absent or deleted.
@@ -460,6 +505,116 @@ mod tests {
         let dev = DeviceState::load(paths.device.clone()).unwrap();
         let cp = dev.account(&account_id, v.account().account_key()).unwrap().unwrap();
         assert_eq!(cp.checkpoints[&vault].seq, 2, "checkpoint repaired on open");
+    }
+
+    /// Every spelling of the vault's path takes the one lock of its real location:
+    /// `..`, a symlinked directory, a symlink to the file, another case where the
+    /// file system ignores case.
+    #[test]
+    fn every_spelling_of_the_vault_path_takes_the_same_lock() {
+        let d = tempfile::tempdir().unwrap();
+        let paths = Paths::under(d.path(), false);
+        let (v, _) = Vault::init(paths.clone(), "pw", None, false, KdfParams::MIN, 1).unwrap();
+        let with = |vault: std::path::PathBuf| Paths { vault, ..paths.clone() };
+        let mut spellings = vec![d.path().join("vault").join("..").join("vault").join("vault.pbv")];
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(d.path().join("vault"), d.path().join("dirlink")).unwrap();
+            spellings.push(d.path().join("dirlink").join("vault.pbv"));
+            std::os::unix::fs::symlink(&paths.vault, d.path().join("filelink.pbv")).unwrap();
+            spellings.push(d.path().join("filelink.pbv"));
+        }
+        let upper = d.path().join("vault").join("VAULT.PBV");
+        if upper.exists() {
+            spellings.push(upper);
+        }
+        for s in spellings {
+            assert!(
+                matches!(Vault::open(with(s.clone()), unlock()).err(), Some(VaultError::Busy)),
+                "{s:?} took another lock"
+            );
+        }
+        drop(v);
+    }
+
+    /// Win32 drops a trailing dot or space, so `vault.pbv.` would be `vault.pbv`
+    /// under another lock name: such names are refused.
+    #[cfg(windows)]
+    #[test]
+    fn names_windows_would_change_are_refused() {
+        let d = tempfile::tempdir().unwrap();
+        let paths = Paths::under(d.path(), false);
+        Vault::init(paths.clone(), "pw", None, false, KdfParams::MIN, 1).unwrap();
+        for name in ["vault.pbv.", "vault.pbv "] {
+            let p = Paths {
+                vault: paths.vault.with_file_name(name),
+                ..paths.clone()
+            };
+            assert!(Vault::open(p.clone(), unlock()).is_err(), "{name:?}");
+            assert!(
+                Vault::init(p, "pw", None, false, KdfParams::MIN, 1).is_err(),
+                "{name:?}"
+            );
+        }
+    }
+
+    thread_local! {
+        /// Makes `Vault::init` stop (as if the process died: no code runs after)
+        /// between saving device state and writing the vault file.
+        pub(super) static CRASH_IN_INIT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+        /// The vault file init would have written when it was stopped.
+        pub(super) static UNWRITTEN: std::cell::RefCell<Option<Vec<u8>>> = const { std::cell::RefCell::new(None) };
+    }
+
+    #[test]
+    fn init_stopped_midway_leaves_no_vault_and_its_secret_key_saved() {
+        let d = tempfile::tempdir().unwrap();
+        let paths = Paths::under(d.path(), false);
+        CRASH_IN_INIT.with(|c| c.set(true));
+        let r = Vault::init(paths.clone(), "pw", None, true, KdfParams::MIN, 1);
+        CRASH_IN_INIT.with(|c| c.set(false));
+        assert!(matches!(r.err(), Some(VaultError::SimulatedCrash)));
+        assert!(
+            !paths.vault.exists(),
+            "the vault appears only after its Secret Key is saved"
+        );
+        // What was saved is complete: had the process stopped just after writing the
+        // vault instead, that vault opens with the saved Secret Key (none is given
+        // here) and its checkpoint verifies.
+        let unwritten = UNWRITTEN.with(|u| u.borrow_mut().take()).unwrap();
+        std::fs::write(&paths.vault, &unwritten).unwrap();
+        let (v, notices) = Vault::open(paths.clone(), unlock()).unwrap();
+        assert!(notices.is_empty(), "{notices:?}");
+        assert_eq!(v.vault_ids().len(), 1);
+        drop(v);
+        std::fs::remove_file(&paths.vault).unwrap();
+        // And init can simply run again.
+        Vault::init(paths.clone(), "pw", None, true, KdfParams::MIN, 1).unwrap();
+        Vault::open(paths, unlock()).unwrap();
+    }
+
+    /// The vault file is swapped for a symlink to device state while the vault is
+    /// open: the next save replaces the symlink and never writes through it.
+    #[cfg(unix)]
+    #[test]
+    fn a_save_never_follows_a_symlink_swapped_in_after_open() {
+        let d = tempfile::tempdir().unwrap();
+        let paths = Paths::under(d.path(), false);
+        Vault::init(paths.clone(), "pw", None, true, KdfParams::MIN, 1).unwrap();
+        let (mut v, _) = Vault::open(paths.clone(), unlock()).unwrap();
+        let real = v.paths().vault.clone();
+        std::fs::remove_file(&real).unwrap();
+        std::os::unix::fs::symlink(&paths.device, &real).unwrap();
+        let vault = v.vault_ids()[0];
+        v.put(&vault, &[9u8; 16], b"x", 5).unwrap();
+        drop(v);
+        assert!(
+            DeviceState::load(paths.device.clone()).is_ok(),
+            "device state was overwritten with vault bytes"
+        );
+        assert!(!std::fs::symlink_metadata(&real).unwrap().file_type().is_symlink());
+        let (v, _) = Vault::open(paths, unlock()).unwrap();
+        assert_eq!(&*v.get(&vault, &[9u8; 16]).unwrap().unwrap(), b"x");
     }
 
     const CHILD_VAULT: &str = "PASSBACK_TEST_LOCK_CHILD_VAULT";

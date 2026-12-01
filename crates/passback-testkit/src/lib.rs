@@ -54,11 +54,14 @@ pub enum Surface {
     VaultFile,
     /// `DeviceState::parse` (device.json), then verify each account entry's MAC.
     DeviceState,
+    /// `Item::from_json` (decrypted item content, possibly from a newer or another
+    /// client); an accepted item must re-serialize to an equal item.
+    Item,
 }
 
 impl Surface {
     /// All surfaces.
-    pub const ALL: [Surface; 12] = [
+    pub const ALL: [Surface; 13] = [
         Surface::SealedBox,
         Surface::SealedOpen,
         Surface::Record,
@@ -71,6 +74,7 @@ impl Surface {
         Surface::KemBox,
         Surface::VaultFile,
         Surface::DeviceState,
+        Surface::Item,
     ];
 
     /// Selector byte to surface.
@@ -138,6 +142,14 @@ pub fn exercise(surface: Surface, data: &[u8]) {
                 let _ = d.account(&SEED_ACCOUNT, &seed_account_key());
             }
         }
+        Surface::Item => {
+            use passback_vault::item::Item;
+            if let Ok(item) = Item::from_json(data) {
+                let again = Item::from_json(&item.to_json().expect("a parsed item serializes"))
+                    .expect("a serialized item parses");
+                assert!(again == item, "item JSON roundtrip changed the item");
+            }
+        }
         Surface::VaultFile => {
             if let Ok(h) = file::peek(data)
                 && h.unlock.kdf == KdfParams::MIN
@@ -190,6 +202,7 @@ pub fn seeds() -> Vec<(Surface, Vec<u8>)> {
         (Surface::KemBox, kbox_enc.finish()),
         (Surface::VaultFile, vault_file),
         (Surface::DeviceState, sample_device_state()),
+        (Surface::Item, sample_item()),
     ]
 }
 
@@ -236,4 +249,15 @@ pub fn sample_device_state() -> Vec<u8> {
     };
     d.set_account(&SEED_ACCOUNT, &seed_account_key(), &state);
     d.to_bytes().expect("serialize").to_vec()
+}
+
+/// A login item with every field kind, a URL, notes and keys from a newer Passback.
+pub fn sample_item() -> Vec<u8> {
+    br#"{"v":1,"type":"login","title":"Example","folder":"Work/Dev","tags":["dev"],"favorite":true,
+"notes":"line\nnext","fields":[{"id":"f1","label":"username","kind":"text","value":"user"},
+{"id":"f2","label":"password","kind":"secret","value":"pw"},{"id":"f3","label":"2FA","kind":"totp",
+"value":"otpauth://totp/x?secret=JBSWY3DPEHPK3PXP"},{"id":"f4","label":"born","kind":"date","value":"2000-01-01"}],
+"urls":[{"url":"https://example.com","match":"domain"}],"expires":"2030-01-31","archived":false,
+"sections":[{"id":"s1","label":"Recovery"}],"created":1,"updated":2}"#
+        .to_vec()
 }
