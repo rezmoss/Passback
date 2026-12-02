@@ -9,10 +9,11 @@ use passback_format::file::VersionInfo;
 
 use crate::{
     Result, Vault, VaultError,
-    item::{Item, ItemError},
+    item::{Item, ItemError, ItemType},
 };
 
 /// Reserved item id for each vault's own metadata (name, icon); never listed.
+/// Internal items (see [`crate::item::ItemType::is_hidden`]) are never listed either.
 pub const META_ITEM: Id = [0u8; 16];
 
 /// Shortest id prefix accepted when looking an item up by id.
@@ -53,7 +54,7 @@ impl Vault {
         self.vault_ids().first().copied().ok_or(VaultError::NoSuchVault)
     }
 
-    fn decode(&self, vault: &Id, id: &Id, version: u64) -> Result<Option<Item>> {
+    pub(crate) fn decode(&self, vault: &Id, id: &Id, version: u64) -> Result<Option<Item>> {
         match self.file.get_version(vault, id, version)? {
             Some(bytes) => Ok(Some(Item::from_json(&bytes)?)),
             None => Ok(None),
@@ -80,6 +81,7 @@ impl Vault {
                     continue;
                 }
                 match self.decode(v.id(), id, *version) {
+                    Ok(Some(item)) if item.kind.is_hidden() => {}
                     Ok(Some(item)) => out.push(Entry {
                         vault: *v.id(),
                         id: *id,
@@ -119,6 +121,11 @@ impl Vault {
                     }
                 }
             }
+            // Internal items (generator history) are never found; an item this version
+            // can't read stays a candidate, so it is reported rather than skipped.
+            hits.retain(
+                |(vault, id, version)| !matches!(self.decode(vault, id, *version), Ok(Some(i)) if i.kind.is_hidden()),
+            );
             match hits.as_slice() {
                 [] => {}
                 [(vault, id, version)] => {
@@ -161,6 +168,7 @@ impl Vault {
         self.usable()?;
         item.created = now_ms;
         item.updated = now_ms;
+        self.raise_hotp(&mut item)?;
         let json = item.to_json()?;
         let id = loop {
             let id = new_id()?;
@@ -187,6 +195,7 @@ impl Vault {
         }
         item.created = entry.item.created;
         item.updated = now_ms.max(entry.item.updated);
+        self.raise_hotp(&mut item)?;
         let json = item.to_json()?;
         let version = self.put(&entry.vault, &entry.id, &json, now_ms)?;
         Ok(Entry {
@@ -195,6 +204,72 @@ impl Vault {
             version,
             item,
         })
+    }
+
+    /// Take the next code of the HOTP seed in field `field_id` of `entry`. The counter
+    /// used is the highest stored for that seed in any field of any version of any
+    /// item, or recorded as used; the item and that record are saved past it
+    /// **before** the seed is returned, so a code is never shown twice, even if showing it fails.
+    /// Returns the saved entry, the seed at the counter to show, and that counter.
+    pub fn use_hotp(&mut self, entry: &Entry, field_id: &str, now_ms: u64) -> Result<(Entry, crate::otp::Otp, u64)> {
+        use crate::otp;
+        let field = entry
+            .item
+            .fields
+            .iter()
+            .find(|f| f.id == field_id)
+            .ok_or(VaultError::State("no such field"))?;
+        let (seed, _) = otp::parse_hotp(&field.value).ok_or(VaultError::State("the field is not an HOTP seed"))?;
+        let seen = self.every_version();
+        let counter = otp::highest_counter(&seed, seen.iter().chain([&entry.item]))
+            .max(self.used_hotp_counters()?.get(&seed.fingerprint()).copied())
+            .ok_or(VaultError::State("the field is not an HOTP seed"))?;
+        let next = counter
+            .checked_add(1)
+            .ok_or(VaultError::State("the HOTP counter is at its maximum"))?;
+        let bad = |_| VaultError::State("a one-time password counter could not be advanced");
+        let show = otp::hotp_at(&field.value, counter).map_err(bad)?;
+        let mut item = entry.item.clone();
+        if let Some(f) = item.fields.iter_mut().find(|f| f.id == field_id) {
+            f.value = otp::with_counter(&f.value, next).map_err(bad)?;
+        }
+        let saved = self.update_item(entry, item, now_ms)?;
+        // Recorded apart from the item: purging the item can't take the record of
+        // used counters with it while any copy of the seed remains.
+        self.record_hotp_counter(&seed, next, now_ms)?;
+        Ok((saved, show, counter))
+    }
+
+    /// Every readable version of every item in every vault (deleted items' versions
+    /// are erased and skipped).
+    pub(crate) fn every_version(&self) -> Vec<Item> {
+        let mut seen = Vec::new();
+        for v in self.file.vaults() {
+            for (id, _) in v.state().items() {
+                if *id == META_ITEM {
+                    continue;
+                }
+                for info in self.file.history(v.id(), id) {
+                    if let Ok(Some(item)) = self.decode(v.id(), id, info.version) {
+                        seen.push(item);
+                    }
+                }
+            }
+        }
+        seen
+    }
+
+    /// An HOTP counter never goes back and is shared by every copy of its seed: each
+    /// one in `item` is raised to the highest counter any version of any item stored
+    /// or used for that seed (a restore, a seed typed in again, a duplicate item), so a code
+    /// for a counter already used is never shown again.
+    fn raise_hotp(&self, item: &mut Item) -> Result<()> {
+        if crate::otp::has_hotp(item) {
+            let used = self.used_hotp_counters()?;
+            crate::otp::raise_hotp_counters(item, &self.every_version(), &|o| used.get(&o.fingerprint()).copied())
+                .map_err(|_| VaultError::State("a one-time password counter could not be advanced"))?;
+        }
+        Ok(())
     }
 
     /// Move an item to the trash (a new, restorable version).
@@ -236,7 +311,40 @@ impl Vault {
                 "only items in the trash can be purged; run `rm` first",
             ));
         }
-        self.delete(&entry.vault, &entry.id, now_ms)
+        let version = self.delete(&entry.vault, &entry.id, now_ms)?;
+        self.prune_hotp_counters(now_ms)?;
+        Ok(version)
+    }
+
+    /// Every live internal item of type `ty`, in any vault, oldest first. Normally
+    /// one; two after an interrupted replacement. Every vault is searched, not just
+    /// the default one, so a record is never stranded if another vault becomes the
+    /// default (new ones are written to the default vault, old ones deleted where
+    /// they are).
+    pub(crate) fn internal_items(&self, ty: &str) -> Result<Vec<Entry>> {
+        self.usable()?;
+        let mut out = Vec::new();
+        for v in self.file.vaults() {
+            let vault = *v.id();
+            for (id, (version, _)) in v.state().items() {
+                if *id == META_ITEM {
+                    continue;
+                }
+                match self.decode(&vault, id, *version) {
+                    Ok(Some(item)) if matches!(&item.kind, ItemType::Other(t) if t == ty) => out.push(Entry {
+                        vault,
+                        id: *id,
+                        version: *version,
+                        item,
+                    }),
+                    // Deleted, or an item a newer version wrote: not ours.
+                    Ok(_) | Err(VaultError::Item(_)) => {}
+                    Err(e) => return Err(e),
+                }
+            }
+        }
+        out.sort_by_key(|e| (e.item.created, e.vault, e.id));
+        Ok(out)
     }
 
     /// Every version of an item, oldest first.

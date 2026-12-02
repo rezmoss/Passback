@@ -20,9 +20,14 @@
 
 pub mod device;
 mod fsutil;
+pub mod generate;
+pub mod genhistory;
+mod hotpcounters;
 pub mod item;
 pub mod items;
+pub mod otp;
 pub mod paths;
+pub mod strength;
 
 use std::{collections::BTreeMap, fs::File, path::PathBuf};
 

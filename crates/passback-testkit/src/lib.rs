@@ -57,11 +57,14 @@ pub enum Surface {
     /// `Item::from_json` (decrypted item content, possibly from a newer or another
     /// client); an accepted item must re-serialize to an equal item.
     Item,
+    /// `Otp::parse` (a one-time password seed: typed, pasted or imported), then a code
+    /// at the extremes of time; an HOTP counter rewrite must parse back to it.
+    OtpSeed,
 }
 
 impl Surface {
     /// All surfaces.
-    pub const ALL: [Surface; 13] = [
+    pub const ALL: [Surface; 14] = [
         Surface::SealedBox,
         Surface::SealedOpen,
         Surface::Record,
@@ -75,6 +78,7 @@ impl Surface {
         Surface::VaultFile,
         Surface::DeviceState,
         Surface::Item,
+        Surface::OtpSeed,
     ];
 
     /// Selector byte to surface.
@@ -150,6 +154,26 @@ pub fn exercise(surface: Surface, data: &[u8]) {
                 assert!(again == item, "item JSON roundtrip changed the item");
             }
         }
+        Surface::OtpSeed => {
+            use passback_vault::otp::{Otp, OtpKind, with_counter};
+            if let Ok(text) = core::str::from_utf8(data)
+                && let Ok(otp) = Otp::parse(text)
+            {
+                let _ = otp.code(0);
+                let _ = otp.code(u64::MAX);
+                if let OtpKind::Hotp { counter } = otp.kind {
+                    let next = counter.wrapping_add(1);
+                    let uri = with_counter(text, next).expect("a parsed hotp URI takes a new counter");
+                    let again = Otp::parse(&uri).expect("rewritten URI parses");
+                    assert!(
+                        again.kind == OtpKind::Hotp { counter: next }
+                            && again.same_seed(&otp)
+                            && again.issuer == otp.issuer,
+                        "counter rewrite changed the seed"
+                    );
+                }
+            }
+        }
         Surface::VaultFile => {
             if let Ok(h) = file::peek(data)
                 && h.unlock.kdf == KdfParams::MIN
@@ -203,6 +227,10 @@ pub fn seeds() -> Vec<(Surface, Vec<u8>)> {
         (Surface::VaultFile, vault_file),
         (Surface::DeviceState, sample_device_state()),
         (Surface::Item, sample_item()),
+        (
+            Surface::OtpSeed,
+            b"otpauth://hotp/Ex%3Ame?secret=GEZDGNBVGY3TQOJQ&counter=7&algorithm=SHA256&digits=8&issuer=Ex#x".to_vec(),
+        ),
     ]
 }
 

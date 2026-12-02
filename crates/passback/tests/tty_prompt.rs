@@ -463,3 +463,37 @@ fn journeys_with_several_prompts_put_each_answer_in_its_place() {
     assert_eq!(code, 0, "{shown}");
     assert!(!shown.contains(&sk), "the Secret Key was echoed: {shown:?}");
 }
+
+#[test]
+fn strength_and_totp_seed_prompts_hide_what_is_typed() {
+    let h = Home::new();
+    let (code, shown) = journey(&h, &["strength"], &[("Check password: ", b"hidden-STRENGTH-input\n")]);
+    assert_eq!(code, 0, "{shown}");
+    assert!(!shown.contains("STRENGTH"), "{shown:?}");
+
+    h.init(&[]);
+    let pw_line = format!("{PW}\n");
+    let (code, shown) = journey(
+        &h,
+        &["add", "login", "--title", "T", "--secret", "pin", "--totp"],
+        &[
+            ("Master password: ", pw_line.as_bytes()),
+            ("pin: ", b"1234\n"),
+            (
+                "One-time password seed (otpauth:// URI or base32 secret): ",
+                b"GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ\n",
+            ),
+        ],
+    );
+    assert_eq!(code, 0, "{shown}");
+    assert!(!shown.contains("GEZDGNBV"), "the seed was echoed: {shown:?}");
+    let out = h
+        .cmd(&["get", "T", "--field", "one-time password", "--password-stdin"])
+        .write_stdin(format!("{PW}\n"))
+        .output()
+        .unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout).trim(),
+        "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"
+    );
+}

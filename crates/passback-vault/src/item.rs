@@ -172,7 +172,19 @@ impl FieldKind {
     }
 }
 
+/// Type of the internal item that keeps recently generated values (R065).
+pub const GENERATOR_HISTORY: &str = "generator-history";
+
+/// Type of the internal item that keeps the highest HOTP counter used per seed.
+pub const HOTP_COUNTERS: &str = "hotp-counters";
+
 impl ItemType {
+    /// Internal items: kept in the vault like any other, but never listed, found by
+    /// title or id, or accepted as a type for `add`.
+    pub fn is_hidden(&self) -> bool {
+        matches!(self, ItemType::Other(t) if t == GENERATOR_HISTORY || t == HOTP_COUNTERS)
+    }
+
     /// The fields a new item of this type starts with, in display order.
     pub fn template(&self) -> &'static [(&'static str, FieldKind)] {
         use FieldKind::*;
@@ -667,6 +679,29 @@ impl Item {
             return Ok(());
         }
         let kind = kind.or_else(|| self.kind_for(label)).unwrap_or(FieldKind::Text);
+        self.push_field(label, value, kind, Map::new())?;
+        // Keep template fields in template order, extra fields after them.
+        let order = |f: &Field| {
+            self.kind
+                .template()
+                .iter()
+                .position(|(l, _)| l.eq_ignore_ascii_case(&f.label))
+                .unwrap_or(usize::MAX)
+        };
+        let mut fields = std::mem::take(&mut self.fields);
+        fields.sort_by_key(order);
+        self.fields = fields;
+        Ok(())
+    }
+
+    /// Append a new field, even if another one has the same label, with a fresh id.
+    pub fn push_field(
+        &mut self,
+        label: &str,
+        value: Zeroizing<String>,
+        kind: FieldKind,
+        extra: Map<String, Value>,
+    ) -> Result<(), ItemError> {
         // Random ids: never reused after a removal, and two devices adding fields to
         // the same item can't collide when their edits are merged.
         let id = loop {
@@ -685,19 +720,8 @@ impl Item {
             label: label.to_owned(),
             kind,
             value,
-            extra: Map::new(),
+            extra,
         });
-        // Keep template fields in template order, extra fields after them.
-        let order = |f: &Field| {
-            self.kind
-                .template()
-                .iter()
-                .position(|(l, _)| l.eq_ignore_ascii_case(&f.label))
-                .unwrap_or(usize::MAX)
-        };
-        let mut fields = std::mem::take(&mut self.fields);
-        fields.sort_by_key(order);
-        self.fields = fields;
         Ok(())
     }
 

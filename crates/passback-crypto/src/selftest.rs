@@ -172,6 +172,25 @@ fn committing_aead() -> Result<()> {
     check(aead::open(&k, "other", b"aad", &b).is_err(), "aead wrong purpose")
 }
 
+/// RFC 4226 appendix D (count 1) and RFC 6238 appendix B (T = 59, SHA-256 and
+/// SHA-512): HMAC-SHA-1/256/512 and the OTP truncation.
+fn otp() -> Result<()> {
+    use crate::otp::{Algorithm, hotp};
+    let k = b"1234567890123456789012345678901234567890123456789012345678901234";
+    check(
+        hotp(Algorithm::Sha1, &k[..20], 1, 6)?.as_str() == "287082",
+        "hotp sha1 KAT",
+    )?;
+    check(
+        hotp(Algorithm::Sha256, &k[..32], 1, 8)?.as_str() == "46119246",
+        "totp sha256 KAT",
+    )?;
+    check(
+        hotp(Algorithm::Sha512, k, 1, 8)?.as_str() == "90693936",
+        "totp sha512 KAT",
+    )
+}
+
 /// Run every self-test. Takes a few milliseconds.
 pub fn run() -> Result<()> {
     argon2id()?;
@@ -181,6 +200,7 @@ pub fn run() -> Result<()> {
     xwing()?;
     composite_signature()?;
     committing_aead()?;
+    otp()?;
     Ok(())
 }
 

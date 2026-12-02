@@ -22,6 +22,8 @@ sha2 = "0.11"
 subtle = "2.6"
 thiserror = "2"
 zeroize = { version = "1.9", features = ["serde"] }
+# Strength estimation (no default features: the builder derive is not needed).
+zxcvbn = { version = "3.1", default-features = false }
 
 [dev-dependencies]
 tempfile = "3"
