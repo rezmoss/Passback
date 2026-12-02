@@ -1,17 +1,19 @@
-//! Vault commands: init, add, get, list, edit, rm, restore, purge, history.
+//! Vault commands: init, add, get, list, edit, rm, restore, purge, history, totp,
+//! plus generate and strength (which need the vault only to save or show history).
 //!
 //! Secrets never come from argv or the environment. The master password and secret
 //! field values are read from the terminal with echo off, or, with
 //! `--password-stdin`, from stdin in a fixed order that never depends on what this
 //! device already knows: one line for the master password, one line per
-//! `--secret`/`--set-secret` in the order given, then (with `--notes-file -`)
-//! everything left, byte for byte, is the notes. Any other input is refused before
-//! the vault is opened. A Secret Key for a new device comes from the terminal or
+//! `--secret`/`--set-secret` in the order given, one line for `--totp`, then (with
+//! `--notes-file -`) everything left, byte for byte, is the notes. `strength` reads
+//! one line: the password to check. Any other input is refused before the vault is
+//! opened. A Secret Key for a new device comes from the terminal or
 //! `--secret-key-file`, never from this stream.
 
 use std::{
     collections::VecDeque,
-    io::Read,
+    io::{IsTerminal, Read},
     path::{Path, PathBuf},
 };
 
@@ -20,9 +22,12 @@ use passback_crypto::{kdf::KdfParams, secret_key::SecretKey};
 use passback_vault::{
     ErrorKind, Notice, Unlock, Vault, VaultError,
     device::Move,
+    generate::{Classes, Generated, OsRng, PassphraseSpec, PasswordSpec, UsernameSpec},
     item::{FieldKind, Item, ItemType, ItemUrl, is_secret_label},
     items::Entry,
+    otp::{Otp, OtpKind},
     paths::{Env, Paths},
+    strength,
 };
 use serde_json::{Value, json};
 use zeroize::Zeroizing;
@@ -155,6 +160,141 @@ pub enum VaultCmd {
         #[arg(long, value_name = "N")]
         restore: Option<u64>,
     },
+    /// Show an item's current one-time code (TOTP, HOTP or Steam). An HOTP counter
+    /// is advanced and saved before the code is shown.
+    Totp {
+        /// Item id (or unique prefix) or exact title.
+        item: String,
+        /// The one-time password field (by label or id); default: the first one.
+        #[arg(long, value_name = "NAME")]
+        field: Option<String>,
+    },
+    /// Generate a password (default), passphrase or username. Works without a vault;
+    /// --save also keeps the value in the vault's encrypted generator history.
+    #[command(args_conflicts_with_subcommands = true)]
+    Generate {
+        #[command(subcommand)]
+        what: Option<GenCmd>,
+        #[command(flatten)]
+        password: PasswordArgs,
+        #[command(flatten)]
+        out: GenOut,
+    },
+    /// Estimate how hard a password is to guess, exactly as typed (no Unicode
+    /// normalization). The password is read from the terminal (or one line of stdin
+    /// with --password-stdin), never from arguments.
+    Strength,
+}
+
+/// What `generate` makes.
+#[derive(Subcommand, Debug)]
+pub enum GenCmd {
+    /// Random characters (the default).
+    Password {
+        #[command(flatten)]
+        opts: PasswordArgs,
+        #[command(flatten)]
+        out: GenOut,
+    },
+    /// Words from the EFF Large Wordlist (eff.org/dice, CC BY 3.0 US).
+    Passphrase {
+        /// Number of words (3 to 64).
+        #[arg(long, default_value_t = 6)]
+        words: usize,
+        /// Text between words.
+        #[arg(long, default_value = "-", value_name = "TEXT")]
+        separator: String,
+        /// Capitalize each word.
+        #[arg(long)]
+        capitalize: bool,
+        /// Append a random digit to one random word.
+        #[arg(long)]
+        number: bool,
+        #[command(flatten)]
+        out: GenOut,
+    },
+    /// A username: words and digits (default) or random characters.
+    Username {
+        /// Random lowercase letters and digits instead of words.
+        #[arg(long)]
+        random: bool,
+        /// Number of words (1 to 8).
+        #[arg(long, default_value_t = 2, conflicts_with = "random")]
+        words: usize,
+        /// Length with --random (4 to 64).
+        #[arg(long, default_value_t = 12, requires = "random")]
+        length: usize,
+        /// Text between words and before the number.
+        #[arg(long, default_value = "_", value_name = "TEXT", conflicts_with = "random")]
+        separator: String,
+        /// Leave out the four digits.
+        #[arg(long, conflicts_with = "random")]
+        no_number: bool,
+        #[command(flatten)]
+        out: GenOut,
+    },
+    /// List the generator history (values hidden unless --reveal). Unlocks the vault.
+    History {
+        /// Show the values.
+        #[arg(long)]
+        reveal: bool,
+    },
+    /// Erase the generator history from the vault. Unlocks the vault.
+    ClearHistory,
+}
+
+/// Password generator options.
+#[derive(Args, Debug, Default, Clone)]
+pub struct PasswordArgs {
+    /// Length (4 to 1024).
+    #[arg(long, default_value_t = 20)]
+    length: usize,
+    /// No lowercase letters.
+    #[arg(long)]
+    no_lower: bool,
+    /// No uppercase letters.
+    #[arg(long)]
+    no_upper: bool,
+    /// No digits.
+    #[arg(long)]
+    no_digits: bool,
+    /// No symbols.
+    #[arg(long)]
+    no_symbols: bool,
+    /// At least N lowercase letters (default 1).
+    #[arg(long, value_name = "N")]
+    min_lower: Option<usize>,
+    /// At least N uppercase letters (default 1).
+    #[arg(long, value_name = "N")]
+    min_upper: Option<usize>,
+    /// At least N digits (default 1).
+    #[arg(long, value_name = "N")]
+    min_digits: Option<usize>,
+    /// At least N symbols (default 1).
+    #[arg(long, value_name = "N")]
+    min_symbols: Option<usize>,
+    /// Leave out look-alike characters (I l 1 | O 0).
+    #[arg(long)]
+    avoid_ambiguous: bool,
+    /// Leave out these characters.
+    #[arg(long, value_name = "CHARS", default_value = "")]
+    exclude: String,
+    /// Use exactly these characters instead of the classes above.
+    #[arg(
+        long,
+        value_name = "CHARS",
+        conflicts_with_all = ["no_lower", "no_upper", "no_digits", "no_symbols", "min_lower",
+            "min_upper", "min_digits", "min_symbols", "avoid_ambiguous", "exclude"]
+    )]
+    charset: Option<String>,
+}
+
+/// Where a generated value goes besides stdout.
+#[derive(Args, Debug, Default, Clone)]
+pub struct GenOut {
+    /// Also keep it in the vault's encrypted generator history (unlocks the vault).
+    #[arg(long)]
+    save: bool,
 }
 
 /// Item content options shared by `add` and `edit`.
@@ -188,6 +328,14 @@ pub struct ItemArgs {
     /// Expiry date (YYYY-MM-DD).
     #[arg(long, value_name = "DATE")]
     expires: Option<String>,
+    /// Fill a secret field (`--generate`: password; `--generate=LABEL`) with a generated 20-character
+    /// password; it is also kept in the generator history.
+    #[arg(long, value_name = "LABEL", num_args = 0..=1, require_equals = true, default_missing_value = "password")]
+    generate: Option<String>,
+    /// Set the one-time password seed (otpauth:// URI or base32 secret); the value is
+    /// read from the terminal (or stdin) after any --secret values.
+    #[arg(long)]
+    totp: bool,
 }
 
 /// A failure with its exit code.
@@ -586,7 +734,48 @@ fn check_args(a: &ItemArgs) -> Res<()> {
     if a.secrets.iter().any(|l| l.chars().any(char::is_control)) {
         return Err(Failure::usage("--secret label has control characters"));
     }
+    if let Some(g) = &a.generate {
+        let g = g.trim();
+        if g.is_empty() || g.chars().any(char::is_control) {
+            return Err(Failure::usage("--generate label is empty or has control characters"));
+        }
+        let named = |l: &str| l.trim().eq_ignore_ascii_case(g);
+        if a.secrets.iter().any(|l| named(l))
+            || a.fields
+                .iter()
+                .any(|f| f.split_once('=').is_some_and(|(l, _)| named(l)))
+        {
+            return Err(Failure::usage(format!("{g:?} is both generated and given a value")));
+        }
+    }
     Ok(())
+}
+
+fn gen_err(e: passback_vault::generate::GenError) -> Failure {
+    match e {
+        passback_vault::generate::GenError::Invalid(m) => Failure::usage(m),
+        e => Failure::other(e.to_string()),
+    }
+}
+
+fn password_spec(a: &PasswordArgs) -> Res<PasswordSpec> {
+    if let Some(cs) = &a.charset {
+        return PasswordSpec::custom(a.length, cs).map_err(gen_err);
+    }
+    let class = |off: bool, min: Option<usize>, name: &str| -> Res<Option<usize>> {
+        match (off, min) {
+            (true, Some(m)) if m > 0 => Err(Failure::usage(format!("--no-{name} and --min-{name} {m} contradict"))),
+            (true, _) => Ok(None),
+            (false, m) => Ok(Some(m.unwrap_or(1))),
+        }
+    };
+    let classes = Classes {
+        lower: class(a.no_lower, a.min_lower, "lower")?,
+        upper: class(a.no_upper, a.min_upper, "upper")?,
+        digits: class(a.no_digits, a.min_digits, "digits")?,
+        symbols: class(a.no_symbols, a.min_symbols, "symbols")?,
+    };
+    PasswordSpec::new(a.length, classes, a.avoid_ambiguous, &a.exclude).map_err(gen_err)
 }
 
 fn rng(e: passback_vault::item::ItemError) -> Failure {
@@ -649,6 +838,18 @@ fn apply_secrets(item: &mut Item, a: &ItemArgs, input: &mut Input) -> Res<()> {
         let kind = (!keep).then_some(FieldKind::Secret);
         item.set_field(label, value, kind).map_err(rng)?;
     }
+    if a.totp {
+        let value = input.secret("One-time password seed (otpauth:// URI or base32 secret): ")?;
+        // The error never quotes the value: it is the seed.
+        Otp::parse(&value).map_err(|e| Failure::usage(e.to_string()))?;
+        // Replaces the item's one-time password if it has one.
+        let label = item
+            .fields
+            .iter()
+            .find(|f| f.kind == FieldKind::Totp)
+            .map_or_else(|| "one-time password".to_owned(), |f| f.id.clone());
+        item.set_field(&label, value, Some(FieldKind::Totp)).map_err(rng)?;
+    }
     if let Some(p) = &a.notes_file {
         let notes = if p.as_os_str() == "-" {
             input.rest()?
@@ -657,6 +858,37 @@ fn apply_secrets(item: &mut Item, a: &ItemArgs, input: &mut Input) -> Res<()> {
             utf8(read_bounded(f, MAX_STDIN, "the notes file")?, "the notes file")?
         };
         item.notes = (!notes.is_empty()).then_some(notes);
+    }
+    Ok(())
+}
+
+/// `--generate`: a new password for the field, kept in the generator history first,
+/// so it isn't lost if saving the item then fails.
+fn apply_generated(item: &mut Item, a: &ItemArgs, v: &mut Vault) -> Res<()> {
+    let Some(label) = &a.generate else { return Ok(()) };
+    let label = label.trim();
+    let g = PasswordSpec::default().generate(&mut OsRng).map_err(gen_err)?;
+    v.record_generated("password", &g.value, now_ms())?;
+    let keep = item.kind_for(label).is_some_and(|k| k.is_concealed());
+    item.set_field(label, g.value, (!keep).then_some(FieldKind::Secret))
+        .map_err(rng)
+}
+
+/// Print a generated value: alone on stdout (so it pipes), details on stderr.
+fn print_generated(json_out: bool, kind: &str, g: &Generated, saved: bool) -> Res<()> {
+    if json_out {
+        let mut o = json!({"type": kind, "entropy_bits": (g.entropy_bits * 100.0).round() / 100.0, "saved": saved});
+        o.as_object_mut()
+            .expect("object")
+            .insert("value".into(), Value::String(g.value.to_string()));
+        return print_json(o);
+    }
+    say!("{}", g.value.as_str());
+    if std::io::stderr().is_terminal() {
+        note!("passback: {:.1} bits of entropy", g.entropy_bits);
+    }
+    if saved {
+        note!("passback: kept in the generator history");
     }
     Ok(())
 }
@@ -774,18 +1006,41 @@ fn changed(json_out: bool, e: &Entry, status: &str) -> Res<()> {
 
 /// Run a vault command.
 pub fn run(cmd: VaultCmd, args: &VaultArgs, json_out: bool) -> Res<()> {
-    let (secrets, notes) = match &cmd {
-        VaultCmd::Add { edit, .. } | VaultCmd::Edit { edit, .. } => {
-            (edit.secrets.len(), edit.notes_file.as_deref() == Some(Path::new("-")))
-        }
-        _ => (0, false),
+    // Lines `--password-stdin` must hold, whether the notes follow; `None` for a
+    // command that reads no secret at all.
+    let stdin = match &cmd {
+        VaultCmd::Add { edit, .. } | VaultCmd::Edit { edit, .. } => Some((
+            1 + edit.secrets.len() + usize::from(edit.totp),
+            edit.notes_file.as_deref() == Some(Path::new("-")),
+        )),
+        VaultCmd::Generate { what, out, .. } => match what {
+            None => out.save.then_some((1, false)),
+            Some(GenCmd::Password { out, .. } | GenCmd::Passphrase { out, .. } | GenCmd::Username { out, .. }) => {
+                out.save.then_some((1, false))
+            }
+            Some(GenCmd::History { .. } | GenCmd::ClearHistory) => Some((1, false)),
+        },
+        _ => Some((1, false)),
     };
     if matches!(cmd, VaultCmd::Init { .. }) && args.secret_key_file.is_some() {
         return Err(Failure::usage(
             "init creates a new Secret Key; --secret-key-file is for opening",
         ));
     }
-    let mut input = Input::new(args.password_stdin, 1 + secrets, notes)?;
+    let Some((lines, notes)) = stdin else {
+        if args.password_stdin {
+            return Err(Failure::usage(
+                "--password-stdin: this command reads nothing (add --save to keep the value in the vault)",
+            ));
+        }
+        let mut input = Input { stdin: None };
+        return run_cmd(cmd, args, json_out, &mut input);
+    };
+    let mut input = Input::new(args.password_stdin, lines, notes)?;
+    run_cmd(cmd, args, json_out, &mut input)
+}
+
+fn run_cmd(cmd: VaultCmd, args: &VaultArgs, json_out: bool, input: &mut Input) -> Res<()> {
     match cmd {
         VaultCmd::Init {
             no_secret_key,
@@ -815,6 +1070,18 @@ pub fn run(cmd: VaultCmd, args: &VaultArgs, json_out: bool) -> Res<()> {
                 if *again != *password {
                     return Err(Failure::usage("the passwords don't match"));
                 }
+            }
+            // Judge what unlocking uses: the NFKC form (full-width "ｐａｓｓ" is "pass").
+            let normalized = passback_crypto::kdf::normalize_password(&password);
+            let st = strength::estimate(std::str::from_utf8(&normalized).unwrap_or_default(), &[]);
+            if st.is_weak() {
+                note!(
+                    "passback: warning: this master password is {} (strength {} of 4){}. It is the main \
+                     protection if the vault file is stolen; `passback generate passphrase` makes a strong one",
+                    st.label(),
+                    st.score,
+                    st.warning.as_deref().map(|w| format!(": {w}")).unwrap_or_default()
+                );
             }
             let (vault, sk) = Vault::init(
                 paths,
@@ -857,15 +1124,16 @@ pub fn run(cmd: VaultCmd, args: &VaultArgs, json_out: bool) -> Res<()> {
             let mut item = Item::new(kind, &title, 0);
             apply_plain(&mut item, &edit)?;
             validate(&item)?;
-            let mut v = open(args, &mut input)?;
-            apply_secrets(&mut item, &edit, &mut input)?;
+            let mut v = open(args, input)?;
+            apply_secrets(&mut item, &edit, input)?;
+            apply_generated(&mut item, &edit, &mut v)?;
             validate(&item)?;
             let vault = v.default_vault()?;
             let e = v.add_item(&vault, item, now_ms())?;
             changed(json_out, &e, "added")?;
         }
         VaultCmd::Get { item, field, reveal } => {
-            let v = open(args, &mut input)?;
+            let v = open(args, input)?;
             let e = v.find(&item)?;
             match field {
                 Some(name) if e.item.field(&name).is_none() && name.eq_ignore_ascii_case("notes") => {
@@ -904,7 +1172,7 @@ pub fn run(cmd: VaultCmd, args: &VaultArgs, json_out: bool) -> Res<()> {
             archived,
         } => {
             let kind = kind.as_deref().map(parse_type).transpose()?;
-            let v = open(args, &mut input)?;
+            let v = open(args, input)?;
             let folder = folder.map(|f| f.trim_matches('/').to_lowercase());
             let (all, unreadable) = v.items_and_unreadable()?;
             if !unreadable.is_empty() {
@@ -960,7 +1228,7 @@ pub fn run(cmd: VaultCmd, args: &VaultArgs, json_out: bool) -> Res<()> {
             unarchive,
         } => {
             check_args(&edit)?;
-            let mut v = open(args, &mut input)?;
+            let mut v = open(args, input)?;
             let e = v.find(&item)?;
             let mut it = e.item.clone();
             // Judge `--field` targets on the item as stored, before any `--unset`: removing
@@ -972,7 +1240,8 @@ pub fn run(cmd: VaultCmd, args: &VaultArgs, json_out: bool) -> Res<()> {
                 }
             }
             apply_plain(&mut it, &edit)?;
-            apply_secrets(&mut it, &edit, &mut input)?;
+            apply_secrets(&mut it, &edit, input)?;
+            apply_generated(&mut it, &edit, &mut v)?;
             it.tags.retain(|t| !untag.contains(t));
             it.urls.retain(|u| !remove_url.contains(&u.url));
             if unfavorite {
@@ -992,25 +1261,25 @@ pub fn run(cmd: VaultCmd, args: &VaultArgs, json_out: bool) -> Res<()> {
             changed(json_out, &e, "updated")?;
         }
         VaultCmd::Rm { item } => {
-            let mut v = open(args, &mut input)?;
+            let mut v = open(args, input)?;
             let e = v.find(&item)?;
             let e = v.trash(&e, now_ms())?;
             changed(json_out, &e, "trashed")?;
         }
         VaultCmd::Restore { item } => {
-            let mut v = open(args, &mut input)?;
+            let mut v = open(args, input)?;
             let e = v.find(&item)?;
             let e = v.untrash(&e, now_ms())?;
             changed(json_out, &e, "restored")?;
         }
         VaultCmd::Purge { item } => {
-            let mut v = open(args, &mut input)?;
+            let mut v = open(args, input)?;
             let e = v.find(&item)?;
             let version = v.purge(&e, now_ms())?;
             changed(json_out, &Entry { version, ..e }, "purged")?;
         }
         VaultCmd::History { item, restore } => {
-            let mut v = open(args, &mut input)?;
+            let mut v = open(args, input)?;
             let e = v.find(&item)?;
             if let Some(n) = restore {
                 let new = v.restore_version(&e, n, now_ms())?;
@@ -1051,6 +1320,166 @@ pub fn run(cmd: VaultCmd, args: &VaultArgs, json_out: bool) -> Res<()> {
                         Some(i) => line(&i.title).to_string(),
                     };
                     say!("v{:<4} {}  {what}", info.version, utc(info.time_ms));
+                }
+            }
+        }
+        VaultCmd::Totp { item, field } => {
+            let mut v = open(args, input)?;
+            let e = v.find(&item)?;
+            let f = match &field {
+                Some(name) => e.item.field(name),
+                None => e.item.fields.iter().find(|f| f.kind == FieldKind::Totp),
+            }
+            .ok_or_else(|| {
+                VaultError::NoSuchItem(format!(
+                    "{} / {}",
+                    e.item.title,
+                    field.as_deref().unwrap_or("one-time password")
+                ))
+            })?;
+            let (fid, label) = (f.id.clone(), f.label.clone());
+            let otp = Otp::parse(&f.value).map_err(|err| Failure::other(format!("field {label}: {err}")))?;
+            let (otp, counter) = match otp.kind {
+                // Saved before the code is shown (see `use_hotp`).
+                OtpKind::Hotp { .. } => {
+                    let (_, at, counter) = v.use_hotp(&e, &fid, now_ms())?;
+                    (at, Some(counter))
+                }
+                _ => (otp, None),
+            };
+            let code = otp.code(now_ms() / 1000);
+            if json_out {
+                let mut o = json!({
+                    "id": e.id_hex(), "field": fid, "type": otp.kind_name(),
+                    "remaining": code.remaining, "counter": counter,
+                    "period": match otp.kind { OtpKind::Totp { period } => Some(period), OtpKind::Steam => Some(30), OtpKind::Hotp { .. } => None },
+                });
+                o.as_object_mut()
+                    .expect("object")
+                    .insert("code".into(), Value::String(code.code.to_string()));
+                print_json(o)?;
+            } else {
+                say!("{}", code.code.as_str());
+                if let Some(left) = code.remaining
+                    && std::io::stderr().is_terminal()
+                {
+                    note!("passback: valid for {left} more second(s)");
+                }
+            }
+        }
+        VaultCmd::Generate { what, password, out } => {
+            let (kind, g, out) = match what {
+                None => ("password", password_spec(&password)?.generate(&mut OsRng), out),
+                Some(GenCmd::Password { opts, out }) => ("password", password_spec(&opts)?.generate(&mut OsRng), out),
+                Some(GenCmd::Passphrase {
+                    words,
+                    separator,
+                    capitalize,
+                    number,
+                    out,
+                }) => {
+                    let spec = PassphraseSpec {
+                        words,
+                        separator,
+                        capitalize,
+                        number,
+                    };
+                    ("passphrase", spec.generate(&mut OsRng), out)
+                }
+                Some(GenCmd::Username {
+                    random,
+                    words,
+                    length,
+                    separator,
+                    no_number,
+                    out,
+                }) => {
+                    let spec = if random {
+                        UsernameSpec::Random { length }
+                    } else {
+                        UsernameSpec::Words {
+                            words,
+                            separator,
+                            number: !no_number,
+                        }
+                    };
+                    ("username", spec.generate(&mut OsRng), out)
+                }
+                Some(GenCmd::History { reveal }) => {
+                    let v = open(args, input)?;
+                    let h = v.generator_history()?;
+                    if json_out {
+                        let list: Vec<Value> = h
+                            .iter()
+                            .map(|e| {
+                                let mut o = json!({"type": e.kind, "time_ms": e.time_ms});
+                                let value = if reveal {
+                                    Value::String(e.value.to_string())
+                                } else {
+                                    Value::Null
+                                };
+                                o.as_object_mut().expect("object").insert("value".into(), value);
+                                o
+                            })
+                            .collect();
+                        print_json(Value::Array(list))?;
+                    } else {
+                        for e in &h {
+                            let shown = if reveal {
+                                e.value.as_str()
+                            } else {
+                                "******** (hidden; use --reveal)"
+                            };
+                            say!("{}  {:<10} {}", utc(e.time_ms), line(&e.kind).to_string(), line(shown));
+                        }
+                    }
+                    return Ok(());
+                }
+                Some(GenCmd::ClearHistory) => {
+                    let mut v = open(args, input)?;
+                    let n = v.clear_generator_history(now_ms())?;
+                    if json_out {
+                        print_json(json!({"erased": n}))?;
+                    } else {
+                        say!("erased {n} value(s) from the generator history");
+                    }
+                    return Ok(());
+                }
+            };
+            // Generated (and its settings checked) before the slow unlock.
+            let g = g.map_err(gen_err)?;
+            if out.save {
+                let mut v = open(args, input)?;
+                v.record_generated(kind, &g.value, now_ms())?;
+            }
+            print_generated(json_out, kind, &g, out.save)?;
+        }
+        VaultCmd::Strength => {
+            let pw = input.secret("Check password: ")?;
+            let st = strength::estimate(&pw, &[]);
+            if json_out {
+                print_json(json!({
+                    "score": st.score,
+                    "label": st.label(),
+                    "weak": st.is_weak(),
+                    "guesses_log10": (st.guesses_log10 * 100.0).round() / 100.0,
+                    "crack_time_offline_slow": st.crack_time_offline_slow,
+                    "warning": st.warning,
+                    "suggestions": st.suggestions,
+                }))?;
+            } else {
+                say!(
+                    "{} ({} of 4): about 10^{:.1} guesses; offline against a slow hash: {}",
+                    st.label(),
+                    st.score,
+                    st.guesses_log10,
+                    st.crack_time_offline_slow
+                );
+                if let Some(w) = &st.warning {
+                    say!("warning: {w}");
+                }
+                for x in &st.suggestions {
+                    say!("suggestion: {x}");
                 }
             }
         }

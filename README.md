@@ -105,7 +105,7 @@ Add `--json` to any command for machine-readable output.
 |---|---|
 | `passback-crypto` | KDF, unlock keys, committing AEAD, X-Wing, composite signatures, key hierarchy, self-tests |
 | `passback-format` | The `.pbv` vault file: account header, records, signed commits, Merkle state, rollback/fork checkpoints |
-| `passback-vault` | The unlocked vault: one `.pbv` file, device state and rollback checkpoints |
+| `passback-vault` | The unlocked vault: one `.pbv` file, device state and rollback checkpoints, items, generators, one-time codes |
 | `passback-harden` | Process hardening and locked secret memory |
 | `passback` | The binary |
 
@@ -130,7 +130,7 @@ installed binary.
 ## Assurance
 
 `cargo test` runs published known-answer vectors (RFC 9106, RFC 5869, RFC 8032,
-XChaCha20-Poly1305, X-Wing), pinned vectors, property and tamper tests.
+XChaCha20-Poly1305, X-Wing, RFC 4226, RFC 6238), pinned vectors, property and tamper tests.
 `fuzz/` holds libFuzzer targets for every decoder. `formal/verify.sh` runs ProVerif
 models of two-secret unlock, hybrid sharing and composite signatures, each with a
 broken twin that must show an attack.
@@ -152,3 +152,6 @@ Passback is dual-licensed under either of
 - [MIT License](LICENSE-MIT)
 
 at your option.
+
+The passphrase generator uses the [EFF Large Wordlist](https://www.eff.org/dice)
+(CC BY 3.0 US); see [NOTICE](NOTICE).

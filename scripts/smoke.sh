@@ -3,7 +3,7 @@
 #   scripts/smoke.sh <path-to-binary> <rust-target> <expected-version>
 # Fails (non-zero) if the binary doesn't start, its self-tests fail, it reports the
 # wrong version/target/features, network code is present, required hardening is
-# missing, or a basic vault journey (init, add, get, wrong password) fails. All comparisons run inside jq so Windows CRLF output can't break them.
+# missing, or a basic vault journey (init, add, get, generate, one-time code, wrong password) fails. All comparisons run inside jq so Windows CRLF output can't break them.
 set -euo pipefail
 bin=$1 target=$2 version=$3
 chmod +x "$bin" 2>/dev/null || true
@@ -51,6 +51,13 @@ got=$(printf 'smoke-pw\n' | pb get Smoke --field password | tr -d '\r')
 [ "$got" = "PB-SMOKE-secret" ] || { echo "FAIL: get returned the wrong value"; exit 1; }
 masked=$(printf 'smoke-pw\n' | pb get Smoke --json)
 check "$masked" '.fields[] | select(.label == "password") | .value == null' "secret not masked by default"
+# Generators (OS random source) and a one-time code from the RFC 4226 test key.
+gen=$("$bin" generate --json)
+check "$gen" '.value | length == 20' "generated password has the wrong length"
+printf 'smoke-pw\notpauth://hotp/x?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ&counter=0\n' \
+  | pb add login --title Otp --totp --json >/dev/null || { echo "FAIL: add --totp"; exit 1; }
+otp=$(printf 'smoke-pw\n' | pb totp Otp --json)
+check "$otp" '.code == "755224"' "HOTP code does not match RFC 4226"
 set +e
 printf 'wrong-pw\n' | pb list >/dev/null 2>&1
 rc=$?

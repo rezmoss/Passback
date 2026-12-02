@@ -1,0 +1,9 @@
+Passback
+Copyright (c) Rez Moss and Passback contributors.
+Licensed under MIT OR Apache-2.0 (see LICENSE-MIT and LICENSE-APACHE).
+
+This product includes the EFF Large Wordlist for passphrases
+(crates/passback-vault/data/eff_large_wordlist.txt, unmodified), by the
+Electronic Frontier Foundation, https://www.eff.org/dice, licensed under the
+Creative Commons Attribution 3.0 United States License,
+https://creativecommons.org/licenses/by/3.0/us/.

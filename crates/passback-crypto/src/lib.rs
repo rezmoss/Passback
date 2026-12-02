@@ -13,6 +13,7 @@ pub mod hash;
 pub mod kdf;
 pub mod kem;
 pub mod keys;
+pub mod otp;
 pub mod rand;
 pub mod secret;
 pub mod secret_key;
