@@ -418,6 +418,54 @@ impl VaultFile {
         Ok(())
     }
 
+    /// Several changes to one vault in **one** signed commit: a new version of each
+    /// item in `puts` and a deletion of each item in `deletes` (whose earlier versions
+    /// are then erased). Every id must appear once. Either all of it applies or
+    /// nothing does. Returns the new versions of `puts`, in order.
+    pub fn apply_batch(
+        &mut self,
+        vault: &Id,
+        puts: &[(Id, &[u8])],
+        deletes: &[Id],
+        device: Id,
+        now_ms: u64,
+    ) -> Result<Vec<u64>> {
+        // The reader refuses a commit with more changes; never write one.
+        if puts.len() + deletes.len() > crate::commit::MAX_CHANGES {
+            return Err(FormatError::Limit("changes per commit"));
+        }
+        let mut ids: Vec<&Id> = puts.iter().map(|(id, _)| id).chain(deletes).collect();
+        ids.sort();
+        if ids.is_empty() || ids.windows(2).any(|w| w[0] == w[1]) {
+            return Err(FormatError::RecordMismatch);
+        }
+        let v = self.vault_mut(vault)?;
+        let mut recs = Vec::with_capacity(ids.len());
+        let mut versions = Vec::with_capacity(puts.len());
+        for (item, plaintext) in puts {
+            let version = next_version(&v.state, item)?.unwrap_or(1);
+            recs.push(Record::seal(
+                &v.key,
+                *vault,
+                *item,
+                version,
+                &ItemKey::generate()?,
+                plaintext,
+            )?);
+            versions.push(version);
+        }
+        for item in deletes {
+            let version = next_version(&v.state, item)?.ok_or(FormatError::RecordMismatch)?;
+            recs.push(Record::tombstone(&v.key, *vault, *item, version)?);
+        }
+        self.commit_records(vault, recs, device, now_ms)?;
+        let v = self.vault_mut(vault)?;
+        for r in v.records.iter_mut().filter(|r| deletes.contains(&r.item_id)) {
+            r.erase();
+        }
+        Ok(versions)
+    }
+
     /// Current plaintext of an item; `None` if absent or deleted.
     pub fn get(&self, vault: &Id, item: &Id) -> Result<Option<Zeroizing<Vec<u8>>>> {
         let Some(v) = self.vaults.iter().find(|v| &v.id == vault) else {
@@ -763,6 +811,52 @@ mod tests {
         vf.vaults[0].records[0].erase();
         let bytes = vf.to_bytes().unwrap();
         assert_eq!(open(&bytes, &f).err(), Some(FormatError::ErasedLive));
+    }
+
+    #[test]
+    fn a_batch_is_one_commit_that_applies_whole_or_not_at_all() {
+        let f = [Factor::Password("pw")];
+        let (mut vf, v) = small_file();
+        let dev = new_id().unwrap();
+        let (a, b, c, gone) = (
+            new_id().unwrap(),
+            new_id().unwrap(),
+            new_id().unwrap(),
+            new_id().unwrap(),
+        );
+        vf.put(&v, &gone, b"old", dev, 2).unwrap();
+        vf.put(&v, &a, b"a1", dev, 2).unwrap();
+        let seq = vf.vaults[0].state.seq();
+        let versions = vf
+            .apply_batch(&v, &[(a, b"a2"), (b, b"b1"), (c, b"c1")], &[gone], dev, 3)
+            .unwrap();
+        assert_eq!(versions, [2, 1, 1]);
+        assert_eq!(vf.vaults[0].state.seq(), seq + 1, "one commit");
+        let re = open(&vf.to_bytes().unwrap(), &f).unwrap();
+        assert_eq!(&*re.get(&v, &a).unwrap().unwrap(), b"a2");
+        assert_eq!(&*re.get(&v, &c).unwrap().unwrap(), b"c1");
+        assert!(re.get(&v, &gone).unwrap().is_none());
+        assert!(re.get_version(&v, &gone, 1).unwrap().is_none(), "erased");
+
+        // Duplicate ids, nothing to do, or a deleted id: refused, nothing changed.
+        let before = vf.vaults[0].state.clone();
+        let records = vf.vaults[0].records.len();
+        let seq = vf.vaults[0].state.seq();
+        assert!(vf.apply_batch(&v, &[(a, b"x"), (a, b"y")], &[], dev, 4).is_err());
+        assert!(vf.apply_batch(&v, &[(a, b"x")], &[a], dev, 4).is_err());
+        assert!(vf.apply_batch(&v, &[], &[], dev, 4).is_err());
+        assert!(vf.apply_batch(&v, &[(b, b"x"), (gone, b"back")], &[], dev, 4).is_err());
+        assert!(vf.apply_batch(&v, &[(b, b"x")], &[new_id().unwrap()], dev, 4).is_err());
+        assert_eq!(vf.vaults[0].state.seq(), seq);
+        assert_eq!(&*vf.get(&v, &b).unwrap().unwrap(), b"b1");
+        // More changes than a reader accepts in one commit: refused before any work.
+        let many: Vec<Id> = (0..=crate::commit::MAX_CHANGES).map(|_| new_id().unwrap()).collect();
+        assert_eq!(
+            vf.apply_batch(&v, &[], &many, dev, 4).err(),
+            Some(FormatError::Limit("changes per commit"))
+        );
+        assert_eq!(vf.vaults[0].state, before);
+        assert_eq!(vf.vaults[0].records.len(), records);
     }
 
     #[test]

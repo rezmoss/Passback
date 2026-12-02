@@ -261,6 +261,9 @@ impl VaultState {
 
     /// Build and sign the next commit for `records` (one per changed item).
     pub fn prepare(&self, records: &[&Record], device: Id, key: &SigningKey, time_ms: u64) -> Result<Commit> {
+        if records.is_empty() || records.len() > MAX_CHANGES {
+            return Err(FormatError::Limit("changes per commit"));
+        }
         let mut changes: Vec<Change> = records
             .iter()
             .map(|r| {

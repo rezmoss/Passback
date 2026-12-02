@@ -135,6 +135,9 @@ string_enum!(
         SoftwareLicense = "software-license",
         /// Document.
         Document = "document",
+        /// A custom template (R049): its fields (labels and kinds) are what items made
+        /// from it start with.
+        Template = "template",
     }
 );
 
@@ -211,7 +214,7 @@ impl ItemType {
             ItemType::Server => &[("host", Text), ("username", Text), ("password", Secret)],
             ItemType::Wifi => &[("ssid", Text), ("password", Secret), ("security", Text)],
             ItemType::SoftwareLicense => &[("product", Text), ("license key", Secret), ("email", Email)],
-            ItemType::Note | ItemType::Document | ItemType::Other(_) => &[],
+            ItemType::Note | ItemType::Document | ItemType::Template | ItemType::Other(_) => &[],
         }
     }
 }
@@ -260,6 +263,45 @@ pub struct Field {
     pub kind: FieldKind,
     /// The value.
     pub value: Zeroizing<String>,
+    /// Id of the section it is shown under, if any.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub section: Option<String>,
+    /// Keys from a newer Passback, kept unchanged.
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
+/// A named group of fields (R050), shown in order.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+pub struct Section {
+    /// Stable id within the item.
+    pub id: String,
+    /// Display name.
+    pub label: String,
+    /// Keys from a newer Passback, kept unchanged.
+    #[serde(flatten)]
+    pub extra: Map<String, Value>,
+}
+
+/// Bytes per stored chunk of an attachment.
+pub const ATTACHMENT_CHUNK: u64 = 1 << 20;
+
+/// A file attached to an item (R051). The content is in separate records of the
+/// same vault (one per [`ATTACHMENT_CHUNK`] bytes), listed in order in `chunks`;
+/// `digest` (`H("passback/v1/attachment", content)`) covers the whole content and is
+/// checked when it is read back.
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
+pub struct Attachment {
+    /// Stable id (32 hex characters).
+    pub id: String,
+    /// File name, as given (never used as a path by Passback).
+    pub name: String,
+    /// Size in bytes.
+    pub size: u64,
+    /// Labelled SHA-256 of the content (hex).
+    pub digest: String,
+    /// Ids of the records holding the content, in order (hex).
+    pub chunks: Vec<String>,
     /// Keys from a newer Passback, kept unchanged.
     #[serde(flatten)]
     pub extra: Map<String, Value>,
@@ -310,6 +352,12 @@ pub struct Item {
     /// URLs.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub urls: Vec<ItemUrl>,
+    /// Sections fields can be grouped under.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sections: Vec<Section>,
+    /// Attached files (content stored apart, see [`Attachment`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<Attachment>,
     /// Expiry date (YYYY-MM-DD).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expires: Option<String>,
@@ -331,6 +379,37 @@ pub struct Item {
 impl Drop for Field {
     fn drop(&mut self) {
         wipe_map(&mut self.extra);
+    }
+}
+
+impl Drop for Section {
+    fn drop(&mut self) {
+        wipe_map(&mut self.extra);
+    }
+}
+
+impl Drop for Attachment {
+    fn drop(&mut self) {
+        wipe_map(&mut self.extra);
+    }
+}
+
+impl fmt::Debug for Section {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Section")
+            .field("id", &self.id)
+            .field("label", &self.label)
+            .finish()
+    }
+}
+
+impl fmt::Debug for Attachment {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Attachment")
+            .field("id", &self.id)
+            .field("name", &self.name)
+            .field("size", &self.size)
+            .finish_non_exhaustive()
     }
 }
 
@@ -459,13 +538,17 @@ const ITEM_KEYS: &[&str] = &[
     "notes",
     "fields",
     "urls",
+    "sections",
+    "attachments",
     "expires",
     "trashed_at",
     "archived",
     "created",
     "updated",
 ];
-const FIELD_KEYS: &[&str] = &["id", "label", "kind", "value"];
+const FIELD_KEYS: &[&str] = &["id", "label", "kind", "value", "section"];
+const SECTION_KEYS: &[&str] = &["id", "label"];
+const ATTACHMENT_KEYS: &[&str] = &["id", "name", "size", "digest", "chunks"];
 const URL_KEYS: &[&str] = &["url", "match"];
 
 /// The object key `serde_json` (with `arbitrary_precision`, which keeps unknown
@@ -523,6 +606,8 @@ impl Item {
             notes: None,
             fields: vec![],
             urls: vec![],
+            sections: vec![],
+            attachments: vec![],
             expires: None,
             trashed_at: None,
             archived: false,
@@ -595,6 +680,44 @@ impl Item {
         }
         for u in &self.urls {
             check_extra(&u.extra, URL_KEYS)?;
+        }
+        let mut section_ids = std::collections::BTreeSet::new();
+        for sec in &self.sections {
+            check_name(&sec.id, "section ids must be non-empty")?;
+            check_name(
+                &sec.label,
+                "section labels must be non-empty, without control characters",
+            )?;
+            if !section_ids.insert(sec.id.as_str()) {
+                return Err(ItemError::Invalid("duplicate section id"));
+            }
+            check_extra(&sec.extra, SECTION_KEYS)?;
+        }
+        if self
+            .fields
+            .iter()
+            .any(|f| f.section.as_ref().is_some_and(|s| !section_ids.contains(s.as_str())))
+        {
+            return Err(ItemError::Invalid("a field names a section the item doesn't have"));
+        }
+        let hex_of = |s: &str, len: usize| s.len() == len && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+        let mut attachment_ids = std::collections::BTreeSet::new();
+        for a in &self.attachments {
+            check_name(
+                &a.name,
+                "attachment names must be non-empty, without control characters",
+            )?;
+            if !hex_of(&a.id, 32) || !attachment_ids.insert(a.id.as_str()) {
+                return Err(ItemError::Invalid("attachment ids must be unique 32-character hex"));
+            }
+            if !hex_of(&a.digest, 64) || !a.chunks.iter().all(|c| hex_of(c, 32)) {
+                return Err(ItemError::Invalid("invalid attachment digest or chunk id"));
+            }
+            // At least one chunk: an empty file is one empty chunk.
+            if a.chunks.len() as u64 != a.size.div_ceil(ATTACHMENT_CHUNK).max(1) {
+                return Err(ItemError::Invalid("attachment size and chunk count disagree"));
+            }
+            check_extra(&a.extra, ATTACHMENT_KEYS)?;
         }
         if let Some(e) = &self.expires
             && !is_date(e)
@@ -720,9 +843,37 @@ impl Item {
             label: label.to_owned(),
             kind,
             value,
+            section: None,
             extra,
         });
         Ok(())
+    }
+
+    /// The id of the section labelled `label` (case-insensitive), created if absent.
+    pub fn section_named(&mut self, label: &str) -> Result<String, ItemError> {
+        let label = label.trim();
+        if let Some(s) = self.sections.iter().find(|s| s.label.eq_ignore_ascii_case(label)) {
+            return Ok(s.id.clone());
+        }
+        check_name(label, "section labels must be non-empty, without control characters")?;
+        let id = loop {
+            let r: [u8; 6] = passback_crypto::rand::array().map_err(|_| ItemError::Rng)?;
+            let id = format!("s{}", hex::encode(r));
+            if self.sections.iter().all(|s| s.id != id) {
+                break id;
+            }
+        };
+        self.sections.push(Section {
+            id: id.clone(),
+            label: label.to_owned(),
+            extra: Map::new(),
+        });
+        Ok(id)
+    }
+
+    /// The label of section `id`.
+    pub fn section_label(&self, id: &str) -> Option<&str> {
+        self.sections.iter().find(|s| s.id == id).map(|s| s.label.as_str())
     }
 
     /// Remove a field by id or label. Returns false if there was none.
@@ -833,9 +984,19 @@ mod tests {
         it.trashed_at = Some(1);
         it.archived = true;
         it.set_field("u", z("x"), None).unwrap();
+        let sec = it.section_named("S").unwrap();
+        it.fields[0].section = Some(sec);
         it.urls.push(ItemUrl {
             url: "https://a.example".into(),
             match_rule: Some("domain".into()),
+            extra: Map::new(),
+        });
+        it.attachments.push(Attachment {
+            id: "ab".repeat(16),
+            name: "a.txt".into(),
+            size: 1,
+            digest: "cd".repeat(32),
+            chunks: vec!["ef".repeat(16)],
             extra: Map::new(),
         });
         let j: Value = serde_json::from_slice(&it.to_json().unwrap()).unwrap();
@@ -852,6 +1013,8 @@ mod tests {
         assert_eq!(keys(&j), sorted(ITEM_KEYS));
         assert_eq!(keys(&j["fields"][0]), sorted(FIELD_KEYS));
         assert_eq!(keys(&j["urls"][0]), sorted(URL_KEYS));
+        assert_eq!(keys(&j["sections"][0]), sorted(SECTION_KEYS));
+        assert_eq!(keys(&j["attachments"][0]), sorted(ATTACHMENT_KEYS));
 
         let mut bad = it.clone();
         bad.extra.insert("v".into(), Value::from(1));
@@ -861,6 +1024,12 @@ mod tests {
         assert!(bad.to_json().is_err());
         let mut bad = it.clone();
         bad.urls[0].extra.insert("match".into(), Value::from("y"));
+        assert!(bad.to_json().is_err());
+        let mut bad = it.clone();
+        bad.sections[0].extra.insert("label".into(), Value::from("y"));
+        assert!(bad.to_json().is_err());
+        let mut bad = it.clone();
+        bad.attachments[0].extra.insert("chunks".into(), Value::from("y"));
         assert!(bad.to_json().is_err());
         // Unknown names are fine.
         let mut good = it;

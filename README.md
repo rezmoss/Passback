@@ -5,9 +5,9 @@ every platform that works as a CLI, as a local service with a web UI, or as a
 self-hosted sync server.
 
 > Status: early development. The cryptographic core, vault format, release pipeline
-> and the basic vault commands (`init`, `add`, `get`, `list`, `edit`, `rm`, `restore`,
-> `history`) are in place; generators, TOTP, search and import come next. Not ready
-> for real secrets yet.
+> and the vault commands (items, history, generators, one-time codes, search,
+> cross-references, named vaults, templates, attachments) are in place; reports and
+> import come next. Not ready for real secrets yet.
 
 ## Why I'm building this
 
@@ -91,6 +91,14 @@ cargo build --release -p passback
 
 | Command | Purpose |
 |---|---|
+| `passback init` | Create a vault (shows the Secret Key once) |
+| `passback add` / `get` / `edit` / `rm` / `restore` / `purge` | Work with items; secrets are read from the terminal or stdin, never from arguments |
+| `passback list` / `search` | Find items; secret values are never searched |
+| `passback folders` / `tags` / `vault` / `mv` | Organize items; several named vaults in one file |
+| `passback attach` / `attachment` / `detach` | Encrypted file attachments (up to 25 MiB each) |
+| `passback history` | Past versions of an item; restore one |
+| `passback generate` / `strength` | Passwords, passphrases, usernames; strength estimate |
+| `passback totp` | Current one-time code (TOTP, HOTP, Steam) |
 | `passback version` | Version, target, compiled-in features |
 | `passback selftest` | Run the cryptographic self-tests |
 | `passback security` | Hardening, network and crypto posture |

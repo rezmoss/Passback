@@ -6,6 +6,11 @@
 //! security descriptor passed to `CreateFileW`/`CreateDirectoryW`, granting access
 //! to the current user only, with no inherited entries. There is no window in which
 //! a freshly created file carries its parent's (possibly permissive) permissions.
+//!
+//! One exception, macOS: a directory's *inheritable* ACL entries are copied onto a
+//! new file whatever its mode, and are only removed (by these helpers) just after
+//! creation. Inside directories Passback created itself there are none; to write a
+//! secret into a directory someone else controls, use [`write_new_private`].
 
 use std::{fs::File, io, path::Path};
 
@@ -18,6 +23,72 @@ pub fn create_dir_private(path: &Path) -> io::Result<()> {
 /// exists at `path`), owner-only from creation, opened for writing.
 pub fn create_file_private(path: &Path) -> io::Result<File> {
     imp::create_file_private(path)
+}
+
+/// Write `data` to a **new** file at `path` (never replacing anything) that only the
+/// current user can read, with no moment at which anyone else could open it, even in
+/// a directory with inheritable ACL entries (macOS): the file is created and written
+/// inside a fresh owner-only directory next to `path`, checked, then hard-linked into
+/// place. Fails without writing any data if the file system can't keep it owner-only
+/// (FAT, exFAT, some network shares).
+pub fn write_new_private(path: &Path, data: &[u8]) -> io::Result<()> {
+    use std::io::Write;
+    let name = path
+        .file_name()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "no file name"))?;
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    if std::fs::symlink_metadata(path).is_ok() {
+        return Err(io::Error::from(io::ErrorKind::AlreadyExists));
+    }
+    // A fresh staging directory (never one that already exists).
+    let mut n: u64 = std::process::id() as u64;
+    let stage = loop {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.subsec_nanos() as u64);
+        n = n.wrapping_mul(6364136223846793005).wrapping_add(nanos | 1);
+        let candidate = parent.join(format!(".passback-stage-{n:016x}"));
+        match create_dir_private(&candidate) {
+            Ok(()) => break candidate,
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    };
+    let staged = stage.join(name);
+    let result = (|| {
+        if !is_owner_only(&stage)? {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "can't be made owner-only here",
+            ));
+        }
+        let mut f = create_file_private(&staged)?;
+        if !is_owner_only(&staged)? {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "can't be made owner-only here",
+            ));
+        }
+        f.write_all(data)?;
+        f.sync_all()?;
+        drop(f);
+        // Never replaces: fails if anything appeared at `path` meanwhile.
+        std::fs::hard_link(&staged, path)?;
+        if !is_owner_only(path)? {
+            let _ = std::fs::remove_file(path);
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "can't be made owner-only here",
+            ));
+        }
+        Ok(())
+    })();
+    let _ = std::fs::remove_file(&staged);
+    let _ = std::fs::remove_dir(&stage);
+    result
 }
 
 /// Open or create a lock file, owner-only. Refuses symlinks and reparse points, and
@@ -67,16 +138,32 @@ mod imp {
     };
 
     pub fn create_dir_private(path: &Path) -> io::Result<()> {
-        fs::DirBuilder::new().mode(0o700).create(path)
+        fs::DirBuilder::new().mode(0o700).create(path)?;
+        #[cfg(target_os = "macos")]
+        if let Err(e) = super::acl::strip_path(path) {
+            let _ = fs::remove_dir(path);
+            return Err(e);
+        }
+        Ok(())
     }
 
     pub fn create_file_private(path: &Path) -> io::Result<File> {
-        fs::OpenOptions::new()
+        let f = fs::OpenOptions::new()
             .write(true)
             .create_new(true)
             .mode(0o600)
             .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
-            .open(path)
+            .open(path)?;
+        // macOS gives a new file the inheritable ACL entries of its directory, which
+        // can grant others access whatever the mode bits say: remove them before
+        // anything is written.
+        #[cfg(target_os = "macos")]
+        if let Err(e) = super::acl::strip_fd(&f) {
+            drop(f);
+            let _ = fs::remove_file(path);
+            return Err(e);
+        }
+        Ok(f)
     }
 
     pub fn open_lock_private(path: &Path) -> io::Result<File> {
@@ -98,6 +185,8 @@ mod imp {
             ));
         }
         f.set_permissions(fs::Permissions::from_mode(0o600))?;
+        #[cfg(target_os = "macos")]
+        super::acl::strip_fd(&f)?;
         Ok(f)
     }
 
@@ -127,7 +216,196 @@ mod imp {
     pub fn is_owner_only(path: &Path) -> io::Result<bool> {
         let m = fs::symlink_metadata(path)?;
         // SAFETY: geteuid has no preconditions.
-        Ok(m.permissions().mode() & 0o077 == 0 && m.uid() == unsafe { libc::geteuid() })
+        let bits = m.permissions().mode() & 0o077 == 0 && m.uid() == unsafe { libc::geteuid() };
+        // On macOS an ACL entry can grant access the mode bits don't show.
+        #[cfg(target_os = "macos")]
+        if bits && super::acl::has_entries(path)? {
+            return Ok(false);
+        }
+        Ok(bits)
+    }
+}
+
+/// macOS extended ACLs (`chmod +a`): removed from what we create, and counted as
+/// "not owner-only" when present.
+#[cfg(test)]
+mod write_new_private_tests {
+    #[test]
+    fn failures_leave_nothing_behind() {
+        let d = tempfile::tempdir().unwrap();
+        // The parent is a file: the staging folder can't be made.
+        let file = d.path().join("f");
+        std::fs::write(&file, b"x").unwrap();
+        assert!(super::write_new_private(&file.join("out"), b"data").is_err());
+        // The target is a dangling symlink: refused, the link's target never created.
+        #[cfg(unix)]
+        {
+            let link = d.path().join("link");
+            std::os::unix::fs::symlink(d.path().join("elsewhere"), &link).unwrap();
+            assert!(super::write_new_private(&link, b"data").is_err());
+            assert!(!d.path().join("elsewhere").exists());
+        }
+        let names: Vec<String> = std::fs::read_dir(d.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(!names.iter().any(|n| n.starts_with(".passback-stage-")), "{names:?}");
+        // Success leaves exactly the file.
+        let out = d.path().join("out.bin");
+        super::write_new_private(&out, b"data").unwrap();
+        assert_eq!(std::fs::read(&out).unwrap(), b"data");
+        assert!(super::is_owner_only(&out).unwrap());
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod acl {
+    use std::{
+        ffi::{CString, c_char, c_int, c_void},
+        io,
+        os::unix::{ffi::OsStrExt, io::AsRawFd},
+        path::Path,
+    };
+
+    type Acl = *mut c_void;
+    type AclEntry = *mut c_void;
+    const ACL_TYPE_EXTENDED: c_int = 0x0000_0100;
+    const ACL_FIRST_ENTRY: c_int = 0;
+
+    unsafe extern "C" {
+        fn acl_init(count: c_int) -> Acl;
+        fn acl_free(obj: *mut c_void) -> c_int;
+        fn acl_set_fd_np(fd: c_int, acl: Acl, kind: c_int) -> c_int;
+        fn acl_set_link_np(path: *const c_char, kind: c_int, acl: Acl) -> c_int;
+        fn acl_get_link_np(path: *const c_char, kind: c_int) -> Acl;
+        fn acl_get_entry(acl: Acl, entry_id: c_int, entry: *mut AclEntry) -> c_int;
+    }
+
+    fn cpath(path: &Path) -> io::Result<CString> {
+        CString::new(path.as_os_str().as_bytes()).map_err(|_| io::Error::from(io::ErrorKind::InvalidInput))
+    }
+
+    /// An empty ACL, freed on drop.
+    struct Empty(Acl);
+
+    impl Empty {
+        fn new() -> io::Result<Self> {
+            // SAFETY: acl_init has no preconditions; NULL means failure (checked).
+            let a = unsafe { acl_init(0) };
+            if a.is_null() {
+                Err(io::Error::last_os_error())
+            } else {
+                Ok(Self(a))
+            }
+        }
+    }
+
+    impl Drop for Empty {
+        fn drop(&mut self) {
+            // SAFETY: self.0 came from acl_init and is freed exactly once.
+            unsafe { acl_free(self.0) };
+        }
+    }
+
+    pub fn strip_fd(f: &std::fs::File) -> io::Result<()> {
+        let empty = Empty::new()?;
+        // SAFETY: the fd is open for the life of `f`; `empty` is a valid ACL.
+        if unsafe { acl_set_fd_np(f.as_raw_fd(), empty.0, ACL_TYPE_EXTENDED) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    pub fn strip_path(path: &Path) -> io::Result<()> {
+        let empty = Empty::new()?;
+        let c = cpath(path)?;
+        // SAFETY: `c` is a NUL-terminated path; `empty` is a valid ACL. The _link_
+        // variant never follows a final symlink.
+        if unsafe { acl_set_link_np(c.as_ptr(), ACL_TYPE_EXTENDED, empty.0) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    pub fn has_entries(path: &Path) -> io::Result<bool> {
+        let c = cpath(path)?;
+        // SAFETY: `c` is a NUL-terminated path; the result is NULL or an ACL we free.
+        let acl = unsafe { acl_get_link_np(c.as_ptr(), ACL_TYPE_EXTENDED) };
+        if acl.is_null() {
+            let e = io::Error::last_os_error();
+            // No ACL at all.
+            return if e.raw_os_error() == Some(libc::ENOENT) {
+                Ok(false)
+            } else {
+                Err(e)
+            };
+        }
+        let mut entry: AclEntry = std::ptr::null_mut();
+        // SAFETY: `acl` is valid; `entry` is a valid out-pointer; then freed once.
+        let any = unsafe { acl_get_entry(acl, ACL_FIRST_ENTRY, &mut entry) } == 0;
+        // SAFETY: `acl` came from acl_get_link_np and is freed exactly once.
+        unsafe { acl_free(acl) };
+        Ok(any)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::process::Command;
+
+        fn add_acl(path: &Path, rule: &str) {
+            let ok = Command::new("/bin/chmod")
+                .arg("+a")
+                .arg(rule)
+                .arg(path)
+                .status()
+                .unwrap()
+                .success();
+            assert!(ok, "chmod +a {rule}");
+        }
+
+        #[test]
+        fn inherited_acl_entries_are_removed_and_any_left_counts_as_shared() {
+            let d = tempfile::tempdir().unwrap();
+            add_acl(d.path(), "everyone allow read,write,file_inherit,directory_inherit");
+            // Control: a file created the ordinary way does inherit the entry.
+            let plain = d.path().join("plain");
+            std::fs::write(&plain, b"x").unwrap();
+            assert!(has_entries(&plain).unwrap(), "the directory's entry is inherited");
+            assert!(!crate::fs::is_owner_only(&plain).unwrap());
+            let file = d.path().join("f");
+            let f = crate::fs::create_file_private(&file).unwrap();
+            drop(f);
+            assert!(!has_entries(&file).unwrap(), "inherited entries stripped");
+            assert!(crate::fs::is_owner_only(&file).unwrap());
+            let dir = d.path().join("sub");
+            crate::fs::create_dir_private(&dir).unwrap();
+            assert!(crate::fs::is_owner_only(&dir).unwrap());
+            let lock = d.path().join("l.lock");
+            drop(crate::fs::open_lock_private(&lock).unwrap());
+            assert!(crate::fs::is_owner_only(&lock).unwrap());
+
+            // Writing a secret into that directory never passes through an inherited
+            // entry, and leaves no staging directory behind.
+            let secret = d.path().join("secret.bin");
+            crate::fs::write_new_private(&secret, b"PB-CANARY").unwrap();
+            assert_eq!(std::fs::read(&secret).unwrap(), b"PB-CANARY");
+            assert!(!has_entries(&secret).unwrap() && crate::fs::is_owner_only(&secret).unwrap());
+            assert!(matches!(
+                crate::fs::write_new_private(&secret, b"x").map_err(|e| e.kind()),
+                Err(io::ErrorKind::AlreadyExists)
+            ));
+            let names: Vec<String> = std::fs::read_dir(d.path())
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            assert!(!names.iter().any(|n| n.starts_with(".passback-stage-")), "{names:?}");
+
+            // An entry added afterwards means "not owner-only", whatever the mode.
+            add_acl(&file, "everyone allow read");
+            assert!(has_entries(&file).unwrap());
+            assert!(!crate::fs::is_owner_only(&file).unwrap());
+        }
     }
 }
 
