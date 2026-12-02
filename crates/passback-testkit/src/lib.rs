@@ -60,11 +60,22 @@ pub enum Surface {
     /// `Otp::parse` (a one-time password seed: typed, pasted or imported), then a code
     /// at the extremes of time; an HOTP counter rewrite must parse back to it.
     OtpSeed,
+    /// `search::Query::parse` (a search typed by the user or an agent), then matched
+    /// against a sample item: changing only its secret values must never change the
+    /// result (secrets are never searched).
+    SearchQuery,
+    /// `refs::tokens` (cross-references inside a field value): the pieces must put
+    /// the value back together exactly, and every reference must name a referable
+    /// field id.
+    RefTokens,
+    /// `attachments::chunk_parts` (an attachment chunk's plaintext): whatever parses
+    /// must encode back to the same bytes.
+    ChunkHeader,
 }
 
 impl Surface {
     /// All surfaces.
-    pub const ALL: [Surface; 14] = [
+    pub const ALL: [Surface; 17] = [
         Surface::SealedBox,
         Surface::SealedOpen,
         Surface::Record,
@@ -79,6 +90,9 @@ impl Surface {
         Surface::DeviceState,
         Surface::Item,
         Surface::OtpSeed,
+        Surface::SearchQuery,
+        Surface::RefTokens,
+        Surface::ChunkHeader,
     ];
 
     /// Selector byte to surface.
@@ -174,6 +188,61 @@ pub fn exercise(surface: Surface, data: &[u8]) {
                 }
             }
         }
+        Surface::SearchQuery => {
+            use passback_vault::{
+                item::Item,
+                search::{Context, Query},
+            };
+            if let Ok(text) = core::str::from_utf8(data)
+                && let Ok(q) = Query::parse(text)
+            {
+                let item = Item::from_json(&sample_item()).expect("sample item");
+                let mut other = item.clone();
+                for f in other.fields.iter_mut() {
+                    if item.is_secret(f) {
+                        f.value.clear();
+                        f.value.push_str("changed secret");
+                    }
+                }
+                let cx = Context {
+                    today: "2026-01-01",
+                    vault_name: "personal",
+                    notes: false,
+                };
+                assert_eq!(
+                    q.matches(&item, &cx),
+                    q.matches(&other, &cx),
+                    "a secret value was searched"
+                );
+            }
+        }
+        Surface::ChunkHeader => {
+            use passback_vault::attachments::{chunk_bytes, chunk_parts};
+            if let Some(p) = chunk_parts(data) {
+                assert_eq!(
+                    chunk_bytes(&p.owner, &p.attachment, p.index, p.total, p.body),
+                    data,
+                    "chunk header doesn't round-trip"
+                );
+            }
+        }
+        Surface::RefTokens => {
+            use passback_vault::refs::{Token, referable, reference, tokens};
+            if let Ok(text) = core::str::from_utf8(data) {
+                let mut back = String::new();
+                for t in tokens(text) {
+                    match t {
+                        Token::Text(s) => back.push_str(s),
+                        Token::Ref(id, field, raw) => {
+                            assert!(referable(field), "unreferable field id accepted");
+                            assert_eq!(raw.to_ascii_lowercase(), reference(&id, field).to_ascii_lowercase());
+                            back.push_str(raw);
+                        }
+                    }
+                }
+                assert_eq!(back, text, "tokens don't rebuild the value");
+            }
+        }
         Surface::VaultFile => {
             if let Ok(h) = file::peek(data)
                 && h.unlock.kdf == KdfParams::MIN
@@ -231,6 +300,18 @@ pub fn seeds() -> Vec<(Surface, Vec<u8>)> {
             Surface::OtpSeed,
             b"otpauth://hotp/Ex%3Ame?secret=GEZDGNBVGY3TQOJQ&counter=7&algorithm=SHA256&digits=8&issuer=Ex#x".to_vec(),
         ),
+        (
+            Surface::ChunkHeader,
+            passback_vault::attachments::chunk_bytes(&[1; 16], &[2; 16], 0, 1, b"content"),
+        ),
+        (
+            Surface::RefTokens,
+            b"a {REF:00112233445566778899aabbccddeeff:f0a1b2c3d4e5f} b {REF:x} {REF:00112233445566778899AABBCCDDEEFF:title".to_vec(),
+        ),
+        (
+            Surface::SearchQuery,
+            br#"exam "a b" /ex.*le/ -type:note tag:dev folder:Work url:example field:username=us is:favorite"#.to_vec(),
+        ),
     ]
 }
 
@@ -286,6 +367,8 @@ pub fn sample_item() -> Vec<u8> {
 {"id":"f2","label":"password","kind":"secret","value":"pw"},{"id":"f3","label":"2FA","kind":"totp",
 "value":"otpauth://totp/x?secret=JBSWY3DPEHPK3PXP"},{"id":"f4","label":"born","kind":"date","value":"2000-01-01"}],
 "urls":[{"url":"https://example.com","match":"domain"}],"expires":"2030-01-31","archived":false,
-"sections":[{"id":"s1","label":"Recovery"}],"created":1,"updated":2}"#
+"sections":[{"id":"s1","label":"Recovery"}],"attachments":[{"id":"00112233445566778899aabbccddeeff",
+"name":"codes.pdf","size":3,"digest":"0000000000000000000000000000000000000000000000000000000000000000",
+"chunks":["ffeeddccbbaa99887766554433221100"]}],"created":1,"updated":2}"#
         .to_vec()
 }

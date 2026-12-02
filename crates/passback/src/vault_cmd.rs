@@ -1,5 +1,5 @@
-//! Vault commands: init, add, get, list, edit, rm, restore, purge, history, totp,
-//! plus generate and strength (which need the vault only to save or show history).
+//! Vault commands: init, add, get, list, search, folders, tags, vault, edit, rm,
+//! restore, purge, history, totp, plus generate and strength (which need the vault only to save or show history).
 //!
 //! Secrets never come from argv or the environment. The master password and secret
 //! field values are read from the terminal with echo off, or, with
@@ -27,6 +27,7 @@ use passback_vault::{
     items::Entry,
     otp::{Otp, OtpKind},
     paths::{Env, Paths},
+    search::{Context as SearchContext, Query},
     strength,
 };
 use serde_json::{Value, json};
@@ -72,11 +73,17 @@ pub enum VaultCmd {
     /// Add an item.
     Add {
         /// Item type: login, note, card, identity, ssh-key, api-credential, database,
-        /// server, wifi, software-license, document.
+        /// server, wifi, software-license, document, template.
         #[arg(value_name = "TYPE")]
         kind: String,
         #[command(flatten)]
         edit: ItemArgs,
+        /// Start with the fields of this template (a `template` item).
+        #[arg(long, value_name = "TEMPLATE")]
+        from_template: Option<String>,
+        /// Vault to add it to, by name (default: the default vault).
+        #[arg(long = "in", value_name = "VAULT")]
+        in_vault: Option<String>,
     },
     /// Show an item. Secret fields are masked unless --reveal or --field is given.
     Get {
@@ -88,6 +95,9 @@ pub enum VaultCmd {
         /// Show secret field values.
         #[arg(long)]
         reveal: bool,
+        /// Show cross-references as stored ({REF:...}) instead of resolving them.
+        #[arg(long)]
+        raw: bool,
     },
     /// List items (no secret values).
     List {
@@ -109,6 +119,66 @@ pub enum VaultCmd {
         /// Include archived items.
         #[arg(long)]
         archived: bool,
+        /// Only this vault (by name).
+        #[arg(long = "in", value_name = "VAULT")]
+        in_vault: Option<String>,
+    },
+    /// Search items. Terms (all must match): words, "quoted phrases", /regex/,
+    /// type:T, tag:T, folder:F (and subfolders), url:TEXT, field:LABEL[=TEXT],
+    /// vault:NAME, is:favorite|archived|trash|expired|template; -TERM excludes (quote
+    /// the query or put it after `--`, e.g. `search -- git -tag:old`).
+    /// Secret values are never searched; notes only with --notes. Trashed and
+    /// archived items are left out unless asked for with is:trash / is:archived.
+    Search {
+        /// The query (several arguments are joined with spaces).
+        #[arg(value_name = "QUERY", num_args = 0..)]
+        query: Vec<String>,
+        /// Also search the notes (they are secret, so this is off by default).
+        #[arg(long)]
+        notes: bool,
+    },
+    /// List folders with how many items each holds (subfolders included).
+    Folders,
+    /// List tags with how many items have each.
+    Tags,
+    /// Manage vaults: list, create, rename, delete, choose the default.
+    #[command(name = "vault", subcommand)]
+    Vaults(VaultsCmd),
+    /// Move an item to another vault (its history stays behind and is erased).
+    #[command(name = "mv")]
+    Move {
+        /// Item id (or unique prefix) or exact title.
+        item: String,
+        /// Target vault (name or id prefix).
+        #[arg(long, value_name = "VAULT")]
+        to: String,
+    },
+    /// Attach a file to an item (at most 25 MiB; encrypted in the vault file).
+    Attach {
+        /// Item id (or unique prefix) or exact title.
+        item: String,
+        /// The file to attach.
+        file: PathBuf,
+        /// Name to store it under (default: the file's name).
+        #[arg(long)]
+        name: Option<String>,
+    },
+    /// Remove an attachment from an item; its content is erased from the vault file.
+    Detach {
+        /// Item id (or unique prefix) or exact title.
+        item: String,
+        /// Attachment name or id.
+        attachment: String,
+    },
+    /// Write an attachment's content to a new file (owner-only) or stdout.
+    Attachment {
+        /// Item id (or unique prefix) or exact title.
+        item: String,
+        /// Attachment name or id.
+        attachment: String,
+        /// Where to write it: a new file (never overwritten) or `-` for stdout.
+        #[arg(long, value_name = "FILE")]
+        out: PathBuf,
     },
     /// Change an item.
     Edit {
@@ -184,6 +254,38 @@ pub enum VaultCmd {
     /// normalization). The password is read from the terminal (or one line of stdin
     /// with --password-stdin), never from arguments.
     Strength,
+}
+
+/// `vault` subcommands.
+#[derive(Subcommand, Debug)]
+pub enum VaultsCmd {
+    /// List vaults (the default one first).
+    List,
+    /// Create a vault.
+    Create {
+        /// Its name.
+        name: String,
+    },
+    /// Rename a vault.
+    Rename {
+        /// The vault (name or id prefix).
+        #[arg(value_name = "VAULT")]
+        target: String,
+        /// Its new name.
+        name: String,
+    },
+    /// Delete an empty vault (move or purge its items first).
+    Delete {
+        /// The vault (name or id prefix).
+        #[arg(value_name = "VAULT")]
+        target: String,
+    },
+    /// Make a vault the one new items go into.
+    Default {
+        /// The vault (name or id prefix).
+        #[arg(value_name = "VAULT")]
+        target: String,
+    },
 }
 
 /// What `generate` makes.
@@ -336,6 +438,19 @@ pub struct ItemArgs {
     /// read from the terminal (or stdin) after any --secret values.
     #[arg(long)]
     totp: bool,
+    /// Make field LABEL a reference to another item's field, resolved when read:
+    /// LABEL=ITEM:FIELD (ITEM: id, id prefix or title; FIELD: label, id, title, notes
+    /// or url). Repeatable.
+    #[arg(long = "ref", value_name = "LABEL=ITEM:FIELD")]
+    refs: Vec<String>,
+    /// For a template: a field items made from it start with, LABEL or LABEL:KIND
+    /// (text, secret, url, email, phone, date, month-year, totp, multiline). Repeatable.
+    #[arg(long = "template-field", value_name = "LABEL[:KIND]")]
+    template_fields: Vec<String>,
+    /// Put the fields this command sets (--field, --secret, --ref, --generate,
+    /// --totp, --template-field) in this section (created if new).
+    #[arg(long, value_name = "LABEL")]
+    section: Option<String>,
 }
 
 /// A failure with its exit code.
@@ -722,10 +837,56 @@ fn split_field(arg: &str) -> Res<(&str, &str)> {
     Ok((label, value))
 }
 
+fn split_ref(arg: &str) -> Res<(&str, &str, &str)> {
+    let (label, target) = arg
+        .split_once('=')
+        .ok_or_else(|| Failure::usage("--ref wants LABEL=ITEM:FIELD"))?;
+    let (item, field) = target
+        .rsplit_once(':')
+        .ok_or_else(|| Failure::usage("--ref wants LABEL=ITEM:FIELD"))?;
+    let (label, item, field) = (label.trim(), item.trim(), field.trim());
+    if label.is_empty() || item.is_empty() || field.is_empty() {
+        return Err(Failure::usage("--ref wants LABEL=ITEM:FIELD, none of them empty"));
+    }
+    Ok((label, item, field))
+}
+
+/// LABEL and the kind given, if any.
+fn split_template_field(arg: &str) -> Res<(&str, Option<FieldKind>)> {
+    let (label, kind) = match arg.rsplit_once(':') {
+        Some((l, k)) => (
+            l.trim(),
+            Some(
+                FieldKind::parse_known(k.trim())
+                    .filter(|k| *k != FieldKind::Reference)
+                    .ok_or_else(|| Failure::usage(format!("--template-field: unknown kind {:?}", k.trim())))?,
+            ),
+        ),
+        None => (arg.trim(), None),
+    };
+    if label.is_empty() || label.chars().any(char::is_control) {
+        return Err(Failure::usage(
+            "--template-field label is empty or has control characters",
+        ));
+    }
+    Ok((label, kind))
+}
+
 /// Argument checks that need no vault: run before the (slow) unlock.
 fn check_args(a: &ItemArgs) -> Res<()> {
     for f in &a.fields {
         split_field(f)?;
+    }
+    for r in &a.refs {
+        split_ref(r)?;
+    }
+    for t in &a.template_fields {
+        split_template_field(t)?;
+    }
+    if let Some(sec) = &a.section
+        && (sec.trim().is_empty() || sec.chars().any(char::is_control))
+    {
+        return Err(Failure::usage("--section label is empty or has control characters"));
     }
     if a.secrets.iter().any(|l| l.trim().is_empty()) {
         return Err(Failure::usage("--secret label is empty"));
@@ -862,6 +1023,149 @@ fn apply_secrets(item: &mut Item, a: &ItemArgs, input: &mut Input) -> Res<()> {
     Ok(())
 }
 
+/// `--field` on a stored field that is a reference: refused if the reference leads
+/// to a secret, or can't be resolved (it might): the new value would then be a
+/// secret typed on the command line.
+fn refuse_secret_refs(v: &Vault, e: &Entry, a: &ItemArgs) -> Res<()> {
+    for f in &a.fields {
+        let (label, _) = split_field(f)?;
+        let Some(field) = e.item.field(label) else { continue };
+        if !passback_vault::refs::has_refs(&field.value) {
+            continue;
+        }
+        if v.resolve(&e.id, &e.item, field).is_ok_and(|r| !r.secret) {
+            continue;
+        }
+        return Err(Failure::usage(format!(
+            "{label:?} refers to a secret field; command-line arguments are visible to other programs. \
+             Use --secret {label:?} instead"
+        )));
+    }
+    Ok(())
+}
+
+/// `--section`: the fields this command set go in the section.
+fn apply_section(item: &mut Item, a: &ItemArgs) -> Res<()> {
+    let Some(label) = &a.section else { return Ok(()) };
+    let mut names: Vec<String> = a
+        .fields
+        .iter()
+        .filter_map(|f| f.split_once('=').map(|(l, _)| l.trim().to_owned()))
+        .collect();
+    names.extend(a.secrets.iter().map(|l| l.trim().to_owned()));
+    names.extend(
+        a.refs
+            .iter()
+            .filter_map(|r| r.split_once('=').map(|(l, _)| l.trim().to_owned())),
+    );
+    names.extend(a.generate.iter().map(|g| g.trim().to_owned()));
+    names.extend(
+        a.template_fields
+            .iter()
+            .filter_map(|t| split_template_field(t).ok().map(|(l, _)| l.to_owned())),
+    );
+    if a.totp
+        && let Some(f) = item.fields.iter().find(|f| f.kind == FieldKind::Totp)
+    {
+        names.push(f.id.clone());
+    }
+    if names.is_empty() {
+        return Err(Failure::usage(
+            "--section needs fields to put in it (--field, --secret, ...)",
+        ));
+    }
+    let id = item.section_named(label).map_err(|e| Failure::usage(e.to_string()))?;
+    // The same id-first resolution every edit uses, so the field set is the one moved.
+    let targets: Vec<String> = names
+        .iter()
+        .filter_map(|name| item.field(name).map(|f| f.id.clone()))
+        .collect();
+    for f in item.fields.iter_mut().filter(|f| targets.contains(&f.id)) {
+        f.section = Some(id.clone());
+    }
+    Ok(())
+}
+
+/// `--template-field`: fields of a template (values empty). Only templates have them.
+fn apply_template_fields(item: &mut Item, a: &ItemArgs) -> Res<()> {
+    if a.template_fields.is_empty() {
+        return Ok(());
+    }
+    if item.kind != ItemType::Template {
+        return Err(Failure::usage("--template-field is only for template items"));
+    }
+    for t in &a.template_fields {
+        let (label, kind) = split_template_field(t)?;
+        let Some(pos) = item.fields.iter().position(|f| f.label.eq_ignore_ascii_case(label)) else {
+            let kind = kind.unwrap_or(FieldKind::Text);
+            item.push_field(label, Zeroizing::new(String::new()), kind, Default::default())
+                .map_err(rng)?;
+            continue;
+        };
+        // Declaring a field again keeps its kind unless one is given; a kind that would
+        // show a stored secret value in the clear is refused.
+        let Some(kind) = kind else { continue };
+        let f = &item.fields[pos];
+        if item.is_secret(f) && !kind.is_concealed() && !f.value.is_empty() {
+            return Err(Failure::usage(format!(
+                "{label:?} holds a secret value; it can't become a {kind} field (clear it with --unset first)"
+            )));
+        }
+        item.fields[pos].kind = kind;
+    }
+    Ok(())
+}
+
+/// `--from-template`: the template's fields (labels and kinds, empty values) for the
+/// fields the item doesn't have yet.
+fn apply_from_template(item: &mut Item, template: &Entry) -> Res<()> {
+    if template.item.kind != ItemType::Template {
+        return Err(Failure::usage(format!(
+            "{:?} is not a template (add one with `add template`)",
+            template.item.title
+        )));
+    }
+    for f in &template.item.fields {
+        if item.field(&f.label).is_none() {
+            item.push_field(
+                &f.label,
+                Zeroizing::new(String::new()),
+                f.kind.clone(),
+                Default::default(),
+            )
+            .map_err(rng)?;
+        }
+    }
+    item.extra.insert("template".into(), Value::String(template.id_hex()));
+    Ok(())
+}
+
+/// `--ref`: fields that point at another item's field.
+fn apply_refs(item: &mut Item, a: &ItemArgs, v: &Vault) -> Res<()> {
+    for r in &a.refs {
+        let (label, target, field) = split_ref(r)?;
+        let t = v.find(target)?;
+        let fid = match t.item.field(field) {
+            Some(f) => f.id.clone(),
+            None => match field.to_ascii_lowercase().as_str() {
+                part @ ("title" | "notes" | "url") => part.to_owned(),
+                _ => {
+                    return Err(VaultError::NoSuchItem(format!("{} / field {}", t.item.title, field)).into());
+                }
+            },
+        };
+        if !passback_vault::refs::referable(&fid) {
+            return Err(Failure::usage(format!(
+                "field {field:?} has an id references can't name (imported?); copy its value instead"
+            )));
+        }
+        let value = passback_vault::refs::reference(&t.id, &fid);
+        item.set_field(label, Zeroizing::new(value), Some(FieldKind::Reference))
+            .map_err(rng)?;
+    }
+    Ok(())
+}
+
 /// `--generate`: a new password for the field, kept in the generator history first,
 /// so it isn't lost if saving the item then fails.
 fn apply_generated(item: &mut Item, a: &ItemArgs, v: &mut Vault) -> Res<()> {
@@ -898,7 +1202,21 @@ fn validate(item: &Item) -> Res<()> {
     item.validate().map_err(|e| Failure::usage(e.to_string()))
 }
 
-fn summary(e: &Entry) -> Value {
+/// The username shown in lists: a reference is resolved, and left out if it
+/// resolves through a secret or can't be resolved.
+fn list_username(v: &Vault, e: &Entry) -> Option<String> {
+    let name = e.item.username()?;
+    if !passback_vault::refs::has_refs(name) {
+        return Some(name.to_owned());
+    }
+    let f = e.item.fields.iter().find(|f| f.value.as_str() == name)?;
+    v.resolve(&e.id, &e.item, f)
+        .ok()
+        .filter(|r| !r.secret)
+        .map(|r| r.value.to_string())
+}
+
+fn summary(v: &Vault, e: &Entry) -> Value {
     let it = &e.item;
     json!({
         "id": e.id_hex(),
@@ -907,43 +1225,102 @@ fn summary(e: &Entry) -> Value {
         "folder": it.folder,
         "tags": it.tags,
         "favorite": it.favorite,
-        "username": it.username(),
+        "username": list_username(v, e),
         "url": it.urls.first().map(|u| &u.url),
         "trashed": it.trashed_at.is_some(),
         "archived": it.archived,
+        "expires": it.expires,
         "version": e.version,
         "updated": it.updated,
     })
 }
 
-fn full(e: &Entry, reveal: bool) -> Value {
+/// A field's value as shown: references resolved (unless `raw`), and whether it is
+/// secret (its own rule, or anything it resolved through). An unresolvable reference
+/// shows the stored text and the reason.
+struct ShownField {
+    value: Zeroizing<String>,
+    secret: bool,
+    ref_error: Option<String>,
+}
+
+fn shown_fields(v: &Vault, e: &Entry, raw: bool) -> Vec<ShownField> {
+    e.item
+        .fields
+        .iter()
+        .map(|f| {
+            let own = e.item.is_secret(f);
+            // `--raw` changes what is shown, never whether it is concealed: that is
+            // still decided by where the reference leads (or concealed if it leads
+            // nowhere).
+            if raw && passback_vault::refs::has_refs(&f.value) {
+                let secret = v.resolve(&e.id, &e.item, f).map_or(true, |r| r.secret);
+                return ShownField {
+                    value: f.value.clone(),
+                    secret,
+                    ref_error: None,
+                };
+            }
+            if !passback_vault::refs::has_refs(&f.value) {
+                return ShownField {
+                    value: f.value.clone(),
+                    secret: own,
+                    ref_error: None,
+                };
+            }
+            match v.resolve(&e.id, &e.item, f) {
+                Ok(r) => ShownField {
+                    value: r.value,
+                    secret: r.secret,
+                    ref_error: None,
+                },
+                // Unresolved, it might have led to a secret: hidden unless revealed.
+                Err(err) => ShownField {
+                    value: f.value.clone(),
+                    secret: true,
+                    ref_error: Some(err.to_string()),
+                },
+            }
+        })
+        .collect()
+}
+
+fn full(v: &Vault, e: &Entry, shown: &[ShownField], reveal: bool) -> Value {
     let it = &e.item;
     let fields: Vec<Value> = it
         .fields
         .iter()
-        .map(|f| {
-            // The same rule that keeps it off the command line (`Item::is_secret`).
-            let secret = it.is_secret(f);
-            let hide = secret && !reveal;
+        .zip(shown)
+        .map(|(f, s)| {
+            // The same rule that keeps it off the command line (`Item::is_secret`),
+            // plus anything a reference resolved through.
+            let hide = s.secret && !reveal;
             let mut o = json!({
                 "id": f.id,
                 "label": f.label,
                 "kind": f.kind.as_str(),
-                "concealed": secret,
+                "concealed": s.secret,
             });
+            let o_map = o.as_object_mut().expect("object");
+            if let Some(sec) = f.section.as_deref().and_then(|id| it.section_label(id)) {
+                o_map.insert("section".into(), sec.into());
+            }
+            if let Some(err) = &s.ref_error {
+                o_map.insert("ref_error".into(), err.clone().into());
+            }
             // Inserted directly (not through `json!`, which would clone it into a
             // temporary that is freed unwiped); `print_json` wipes this one copy.
             let value = if hide {
                 Value::Null
             } else {
-                Value::String(f.value.to_string())
+                Value::String(s.value.to_string())
             };
-            o.as_object_mut().expect("object").insert("value".into(), value);
+            o_map.insert("value".into(), value);
             o
         })
         .collect();
-    let mut v = summary(e);
-    let o = v.as_object_mut().expect("object");
+    let mut out = summary(v, e);
+    let o = out.as_object_mut().expect("object");
     o.insert("vault".into(), hex::encode(e.vault).into());
     o.insert("fields".into(), fields.into());
     o.insert(
@@ -955,12 +1332,19 @@ fn full(e: &Entry, reveal: bool) -> Value {
         it.notes.as_ref().filter(|_| reveal).map(|n| n.to_string()).into(),
     );
     o.insert("has_notes".into(), it.notes.is_some().into());
-    o.insert("expires".into(), it.expires.clone().into());
+    o.insert(
+        "attachments".into(),
+        it.attachments
+            .iter()
+            .map(|a| json!({"id": a.id, "name": a.name, "size": a.size, "present": v.attachment_present(e, a)}))
+            .collect::<Vec<_>>()
+            .into(),
+    );
     o.insert("created".into(), it.created.into());
-    v
+    out
 }
 
-fn print_item(e: &Entry, reveal: bool) -> Res<()> {
+fn print_item(e: &Entry, shown: &[ShownField], reveal: bool) -> Res<()> {
     let it = &e.item;
     say!("{}  ({})", line(&it.title), line(it.kind.as_str()));
     say!("id:       {}", e.id_hex());
@@ -973,13 +1357,35 @@ fn print_item(e: &Entry, reveal: bool) -> Res<()> {
     for u in &it.urls {
         say!("url:      {}", line(&u.url));
     }
-    for f in &it.fields {
-        let shown = if it.is_secret(f) && !reveal {
-            "******** (hidden; use --reveal or --field)"
-        } else {
-            f.value.as_str()
-        };
-        say!("{}: {}", line(&f.label), line(shown));
+    // Fields without a section first, then each section's, in section order.
+    let groups = std::iter::once(None).chain(it.sections.iter().map(Some));
+    for group in groups {
+        let in_group: Vec<(&passback_vault::item::Field, &ShownField)> = it
+            .fields
+            .iter()
+            .zip(shown)
+            .filter(|(f, _)| match group {
+                None => f.section.as_deref().and_then(|id| it.section_label(id)).is_none(),
+                Some(sec) => f.section.as_deref() == Some(sec.id.as_str()),
+            })
+            .collect();
+        if in_group.is_empty() {
+            continue;
+        }
+        if let Some(sec) = group {
+            say!("[{}]", line(&sec.label));
+        }
+        for (f, s) in in_group {
+            let value = if s.secret && !reveal {
+                "******** (hidden; use --reveal or --field)"
+            } else {
+                s.value.as_str()
+            };
+            say!("{}: {}", line(&f.label), line(value));
+            if let Some(err) = &s.ref_error {
+                say!("  (unresolved: {})", line(err));
+            }
+        }
     }
     if let Some(x) = &it.expires {
         say!("expires:  {}", line(x));
@@ -987,12 +1393,42 @@ fn print_item(e: &Entry, reveal: bool) -> Res<()> {
     if it.trashed_at.is_some() {
         say!("(in the trash)");
     }
+    for a in &it.attachments {
+        say!("attachment: {}  ({} bytes)", line(&a.name), a.size);
+    }
     match &it.notes {
         Some(n) if reveal => say!("notes:\n{}", Shown(n.as_str(), true)),
         Some(_) => say!("notes:    (hidden; use --reveal or --field notes)"),
         None => {}
     }
     Ok(())
+}
+
+fn print_list(v: &Vault, json_out: bool, shown: &[Entry]) -> Res<()> {
+    if json_out {
+        return print_json(Value::Array(shown.iter().map(|e| summary(v, e)).collect()));
+    }
+    for e in shown {
+        let user = list_username(v, e)
+            .map(|u| format!("  {}", line(&u)))
+            .unwrap_or_default();
+        say!(
+            "{}  {:<16} {}{user}",
+            &e.id_hex()[..8],
+            line(e.item.kind.as_str()).to_string(),
+            line(&e.item.title)
+        );
+    }
+    Ok(())
+}
+
+fn vault_changed(json_out: bool, id: &passback_crypto::keys::Id, name: &str, status: &str) -> Res<()> {
+    if json_out {
+        print_json(json!({"id": hex::encode(id), "name": name.trim(), "status": status}))
+    } else {
+        say!("{status}: vault {} ({})", line(name.trim()), hex::encode(id));
+        Ok(())
+    }
 }
 
 fn changed(json_out: bool, e: &Entry, status: &str) -> Res<()> {
@@ -1116,23 +1552,46 @@ fn run_cmd(cmd: VaultCmd, args: &VaultArgs, json_out: bool, input: &mut Input) -
                 note!("passback: warning: KDF parameters are below the default; unlocking is cheaper to attack");
             }
         }
-        VaultCmd::Add { kind, edit } => {
+        VaultCmd::Add {
+            kind,
+            edit,
+            from_template,
+            in_vault,
+        } => {
             let kind = parse_type(&kind)?;
             let title = edit.title.clone().ok_or_else(|| Failure::usage("add needs --title"))?;
             // Everything that needs no vault is checked before the (slow) unlock.
             check_args(&edit)?;
-            let mut item = Item::new(kind, &title, 0);
-            apply_plain(&mut item, &edit)?;
-            validate(&item)?;
+            let mut scratch = Item::new(kind.clone(), &title, 0);
+            apply_template_fields(&mut scratch, &edit)?;
+            apply_plain(&mut scratch, &edit)?;
+            validate(&scratch)?;
             let mut v = open(args, input)?;
+            let vault = match &in_vault {
+                Some(name) => v.vault_named(name)?,
+                None => v.default_vault()?,
+            };
+            let mut item = Item::new(kind, &title, 0);
+            if let Some(t) = &from_template {
+                let t = v.find(t)?;
+                apply_from_template(&mut item, &t)?;
+            }
+            apply_template_fields(&mut item, &edit)?;
+            apply_plain(&mut item, &edit)?;
             apply_secrets(&mut item, &edit, input)?;
+            apply_refs(&mut item, &edit, &v)?;
             apply_generated(&mut item, &edit, &mut v)?;
+            apply_section(&mut item, &edit)?;
             validate(&item)?;
-            let vault = v.default_vault()?;
             let e = v.add_item(&vault, item, now_ms())?;
             changed(json_out, &e, "added")?;
         }
-        VaultCmd::Get { item, field, reveal } => {
+        VaultCmd::Get {
+            item,
+            field,
+            reveal,
+            raw,
+        } => {
             let v = open(args, input)?;
             let e = v.find(&item)?;
             match field {
@@ -1150,17 +1609,33 @@ fn run_cmd(cmd: VaultCmd, args: &VaultArgs, json_out: bool, input: &mut Input) -
                         .item
                         .field(&name)
                         .ok_or_else(|| VaultError::NoSuchItem(format!("{} / field {name}", e.item.title)))?;
-                    if json_out {
-                        print_json(json!({
-                            "id": e.id_hex(), "field": f.id, "label": f.label,
-                            "kind": f.kind.as_str(), "value": f.value.as_str(),
-                        }))?;
+                    // A reference that can't be resolved fails: a script must never
+                    // get the stored `{REF:...}` text as if it were the value.
+                    let value = if raw {
+                        f.value.clone()
                     } else {
-                        say!("{}", f.value.as_str());
+                        v.resolve(&e.id, &e.item, f)?.value
+                    };
+                    if json_out {
+                        let mut o = json!({
+                            "id": e.id_hex(), "field": f.id, "label": f.label, "kind": f.kind.as_str(),
+                        });
+                        o.as_object_mut()
+                            .expect("object")
+                            .insert("value".into(), Value::String(value.to_string()));
+                        print_json(o)?;
+                    } else {
+                        say!("{}", value.as_str());
                     }
                 }
-                None if json_out => print_json(full(&e, reveal))?,
-                None => print_item(&e, reveal)?,
+                None => {
+                    let shown = shown_fields(&v, &e, raw);
+                    if json_out {
+                        print_json(full(&v, &e, &shown, reveal))?;
+                    } else {
+                        print_item(&e, &shown, reveal)?;
+                    }
+                }
             }
         }
         VaultCmd::List {
@@ -1170,9 +1645,11 @@ fn run_cmd(cmd: VaultCmd, args: &VaultArgs, json_out: bool, input: &mut Input) -
             favorite,
             trash,
             archived,
+            in_vault,
         } => {
             let kind = kind.as_deref().map(parse_type).transpose()?;
             let v = open(args, input)?;
+            let only = in_vault.as_deref().map(|n| v.vault_named(n)).transpose()?;
             let folder = folder.map(|f| f.trim_matches('/').to_lowercase());
             let (all, unreadable) = v.items_and_unreadable()?;
             if !unreadable.is_empty() {
@@ -1186,6 +1663,7 @@ fn run_cmd(cmd: VaultCmd, args: &VaultArgs, json_out: bool, input: &mut Input) -
             }
             let shown: Vec<Entry> = all
                 .into_iter()
+                .filter(|e| only.is_none_or(|o| e.vault == o))
                 .filter(|e| e.item.trashed_at.is_some() == trash)
                 .filter(|e| archived || trash || !e.item.archived)
                 .filter(|e| kind.as_ref().is_none_or(|k| &e.item.kind == k))
@@ -1203,17 +1681,234 @@ fn run_cmd(cmd: VaultCmd, args: &VaultArgs, json_out: bool, input: &mut Input) -
                     })
                 })
                 .collect();
+            print_list(&v, json_out, &shown)?;
+        }
+        VaultCmd::Search { query, notes } => {
+            let q = query.join(" ");
+            let parsed = Query::parse(&q).map_err(|e| Failure::usage(e.to_string()))?;
+            let v = open(args, input)?;
+            let names: Vec<(passback_crypto::keys::Id, String)> =
+                v.vaults()?.into_iter().map(|x| (x.id, x.name.to_lowercase())).collect();
+            let today = utc(now_ms())[..10].to_owned();
+            let (all, unreadable) = v.items_and_unreadable()?;
+            if !unreadable.is_empty() {
+                note!(
+                    "passback: {} item(s) can't be read by this version of Passback and weren't searched",
+                    unreadable.len()
+                );
+            }
+            let shown: Vec<Entry> = all
+                .into_iter()
+                .filter(|e| {
+                    let vault_name = names.iter().find(|(id, _)| *id == e.vault).map_or("", |(_, n)| n);
+                    let cx = SearchContext {
+                        today: &today,
+                        vault_name,
+                        notes,
+                    };
+                    parsed.matches(&e.item, &cx)
+                })
+                .collect();
+            print_list(&v, json_out, &shown)?;
+        }
+        VaultCmd::Folders => {
+            let v = open(args, input)?;
+            let mut counts: std::collections::BTreeMap<String, (String, usize)> = Default::default();
+            for e in v.items()?.iter().filter(|e| e.item.trashed_at.is_none()) {
+                let Some(folder) = &e.item.folder else { continue };
+                // Each item counts in its folder and every parent folder.
+                let mut path = String::new();
+                for seg in folder.split('/') {
+                    if !path.is_empty() {
+                        path.push('/');
+                    }
+                    path.push_str(seg);
+                    let slot = counts.entry(path.to_lowercase()).or_insert_with(|| (path.clone(), 0));
+                    slot.1 += 1;
+                }
+            }
             if json_out {
-                print_json(Value::Array(shown.iter().map(summary).collect()))?;
+                print_json(Value::Array(
+                    counts.values().map(|(f, n)| json!({"folder": f, "items": n})).collect(),
+                ))?;
             } else {
-                for e in &shown {
-                    let user = e.item.username().map(|u| format!("  {}", line(u))).unwrap_or_default();
-                    say!(
-                        "{}  {:<16} {}{user}",
-                        &e.id_hex()[..8],
-                        line(e.item.kind.as_str()).to_string(),
-                        line(&e.item.title)
-                    );
+                for (f, n) in counts.values() {
+                    say!("{n:>5}  {}", line(f));
+                }
+            }
+        }
+        VaultCmd::Tags => {
+            let v = open(args, input)?;
+            let mut counts: std::collections::BTreeMap<String, (String, usize)> = Default::default();
+            for e in v.items()?.iter().filter(|e| e.item.trashed_at.is_none()) {
+                let mut seen = std::collections::BTreeSet::new();
+                for t in &e.item.tags {
+                    if seen.insert(t.to_lowercase()) {
+                        counts.entry(t.to_lowercase()).or_insert_with(|| (t.clone(), 0)).1 += 1;
+                    }
+                }
+            }
+            if json_out {
+                print_json(Value::Array(
+                    counts.values().map(|(t, n)| json!({"tag": t, "items": n})).collect(),
+                ))?;
+            } else {
+                for (t, n) in counts.values() {
+                    say!("{n:>5}  {}", line(t));
+                }
+            }
+        }
+        VaultCmd::Vaults(cmd) => {
+            // Names are checked before the (slow) unlock.
+            if let VaultsCmd::Create { name } | VaultsCmd::Rename { name, .. } = &cmd
+                && (name.trim().is_empty()
+                    || name.len() > passback_vault::item::MAX_NAME
+                    || name.chars().any(char::is_control))
+            {
+                return Err(Failure::usage(
+                    "a vault name must be non-empty, at most 1024 bytes, without control characters",
+                ));
+            }
+            let mut v = open(args, input)?;
+            match cmd {
+                VaultsCmd::List => {
+                    let all = v.vaults()?;
+                    if json_out {
+                        print_json(Value::Array(
+                            all.iter()
+                                .map(|x| {
+                                    json!({"id": hex::encode(x.id), "name": x.name, "default": x.default, "items": x.items})
+                                })
+                                .collect(),
+                        ))?;
+                    } else {
+                        for x in &all {
+                            let mark = if x.default { "  (default)" } else { "" };
+                            say!("{}  {:>5}  {}{mark}", &hex::encode(x.id)[..8], x.items, line(&x.name));
+                        }
+                    }
+                }
+                VaultsCmd::Create { name } => {
+                    let id = v.create_named_vault(&name, now_ms())?;
+                    vault_changed(json_out, &id, &name, "created")?;
+                }
+                VaultsCmd::Rename { target, name } => {
+                    let id = v.vault_named(&target)?;
+                    v.rename_vault(&id, &name, now_ms())?;
+                    vault_changed(json_out, &id, &name, "renamed")?;
+                }
+                VaultsCmd::Delete { target } => {
+                    let id = v.vault_named(&target)?;
+                    let name = v
+                        .vaults()?
+                        .into_iter()
+                        .find(|x| x.id == id)
+                        .map(|x| x.name)
+                        .unwrap_or_default();
+                    v.delete_vault(&id, now_ms())?;
+                    vault_changed(json_out, &id, &name, "deleted")?;
+                }
+                VaultsCmd::Default { target } => {
+                    let id = v.vault_named(&target)?;
+                    v.set_default_vault(&id, now_ms())?;
+                    let name = v
+                        .vaults()?
+                        .into_iter()
+                        .find(|x| x.id == id)
+                        .map(|x| x.name)
+                        .unwrap_or_default();
+                    vault_changed(json_out, &id, &name, "default")?;
+                }
+            }
+        }
+        VaultCmd::Move { item, to } => {
+            let mut v = open(args, input)?;
+            let e = v.find(&item)?;
+            let target = v.vault_named(&to)?;
+            let (moved, kept) = v.move_item(&e, &target, now_ms())?;
+            if !kept {
+                note!(
+                    "passback: the item has a new id {} (the target vault used its old id before); references to it must be redone",
+                    moved.id_hex()
+                );
+            }
+            changed(json_out, &moved, "moved")?;
+        }
+        VaultCmd::Attach { item, file, name } => {
+            let name = match name {
+                Some(n) => n,
+                None => file
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .ok_or_else(|| Failure::usage("give --name: the path has no file name"))?,
+            };
+            if name.trim().is_empty() || name.chars().any(char::is_control) {
+                return Err(Failure::usage("the attachment name is empty or has control characters"));
+            }
+            if name.len() > passback_vault::item::MAX_NAME {
+                return Err(Failure::usage("the attachment name is too long"));
+            }
+            if file.as_os_str() == "-" {
+                return Err(Failure::usage("attach reads a file, not stdin"));
+            }
+            let f = std::fs::File::open(&file).map_err(|e| Failure::other(format!("cannot read the file: {e}")))?;
+            let data = read_bounded(
+                f,
+                passback_vault::attachments::MAX_ATTACHMENT,
+                "the file (25 MiB at most)",
+            )?;
+            let mut v = open(args, input)?;
+            let e = v.find(&item)?;
+            let e = v.attach(&e, &name, &data, now_ms())?;
+            changed(json_out, &e, "attached")?;
+        }
+        VaultCmd::Detach { item, attachment } => {
+            let mut v = open(args, input)?;
+            let e = v.find(&item)?;
+            let e = v.detach(&e, &attachment, now_ms())?;
+            changed(json_out, &e, "detached")?;
+        }
+        VaultCmd::Attachment { item, attachment, out } => {
+            let to_stdout = out.as_os_str() == "-";
+            if !to_stdout && std::fs::symlink_metadata(&out).is_ok() {
+                return Err(Failure::usage(
+                    "--out exists; give a new file name (it is never overwritten)",
+                ));
+            }
+            if to_stdout && json_out {
+                return Err(Failure::usage(
+                    "--out - writes raw bytes; it can't be combined with --json",
+                ));
+            }
+            let v = open(args, input)?;
+            let e = v.find(&item)?;
+            let a = passback_vault::attachments::find_attachment(&e.item, &attachment)?;
+            let data = v.read_attachment(&e, a)?;
+            if to_stdout {
+                use std::io::Write;
+                let mut so = std::io::stdout().lock();
+                so.write_all(&data)
+                    .and_then(|()| so.flush())
+                    .map_err(|err| Failure::other(format!("cannot write to stdout: {err}")))?;
+            } else {
+                // Written in a private staging folder and linked into place: never
+                // readable by anyone else, not even for a moment, and never replacing
+                // a file; refused where owner-only can't be kept (FAT, exFAT...).
+                passback_harden::fs::write_new_private(&out, &data).map_err(|err| match err.kind() {
+                    std::io::ErrorKind::AlreadyExists => {
+                        Failure::usage("--out exists; give a new file name (it is never overwritten)")
+                    }
+                    std::io::ErrorKind::PermissionDenied => Failure::other(
+                        "the file couldn't be made readable by you only (this file system may not support it); choose another location",
+                    ),
+                    _ => Failure::other(format!("cannot write the file: {err}")),
+                })?;
+                if json_out {
+                    print_json(
+                        json!({"id": e.id_hex(), "attachment": a.id, "name": a.name, "size": a.size, "status": "written"}),
+                    )?;
+                } else {
+                    note!("passback: wrote {} ({} bytes)", line(&a.name), a.size);
                 }
             }
         }
@@ -1234,14 +1929,18 @@ fn run_cmd(cmd: VaultCmd, args: &VaultArgs, json_out: bool, input: &mut Input) -
             // Judge `--field` targets on the item as stored, before any `--unset`: removing
             // a secret field and re-adding it from argv must not turn it into plain text.
             apply_plain(&mut e.item.clone(), &edit)?;
+            refuse_secret_refs(&v, &e, &edit)?;
             for name in &unset {
                 if !it.remove_field(name) {
                     return Err(Failure::usage(format!("the item has no field {name:?}")));
                 }
             }
+            apply_template_fields(&mut it, &edit)?;
             apply_plain(&mut it, &edit)?;
             apply_secrets(&mut it, &edit, input)?;
+            apply_refs(&mut it, &edit, &v)?;
             apply_generated(&mut it, &edit, &mut v)?;
+            apply_section(&mut it, &edit)?;
             it.tags.retain(|t| !untag.contains(t));
             it.urls.retain(|u| !remove_url.contains(&u.url));
             if unfavorite {
@@ -1338,7 +2037,19 @@ fn run_cmd(cmd: VaultCmd, args: &VaultArgs, json_out: bool, input: &mut Input) -
                 ))
             })?;
             let (fid, label) = (f.id.clone(), f.label.clone());
-            let otp = Otp::parse(&f.value).map_err(|err| Failure::other(format!("field {label}: {err}")))?;
+            // A reference to another item's seed is followed; an HOTP seed must be used
+            // from the item that holds it (that is where its counter is saved).
+            let seed = if passback_vault::refs::has_refs(&f.value) {
+                v.resolve(&e.id, &e.item, f)?.value
+            } else {
+                f.value.clone()
+            };
+            let otp = Otp::parse(&seed).map_err(|err| Failure::other(format!("field {label}: {err}")))?;
+            if matches!(otp.kind, OtpKind::Hotp { .. }) && passback_vault::refs::has_refs(&f.value) {
+                return Err(Failure::other(
+                    "this field refers to an HOTP seed in another item; get the code from that item",
+                ));
+            }
             let (otp, counter) = match otp.kind {
                 // Saved before the code is shown (see `use_hotp`).
                 OtpKind::Hotp { .. } => {
@@ -1499,6 +2210,31 @@ mod tests {
             let over = vec![b'a'; limit as usize + 1];
             assert_eq!(read_bounded(&over[..], limit, "x").err().unwrap().code, 2, "{limit}");
         }
+    }
+
+    #[test]
+    fn a_section_goes_to_the_field_an_edit_resolves_id_first() {
+        let mut item = Item::new(ItemType::Login, "T", 1);
+        item.push_field("a", Zeroizing::new("1".into()), FieldKind::Text, Default::default())
+            .unwrap();
+        item.push_field("b", Zeroizing::new("2".into()), FieldKind::Text, Default::default())
+            .unwrap();
+        // The first field's label is the second field's id.
+        let second = item.fields[1].id.clone();
+        item.fields[0].label = second.clone();
+        let args = ItemArgs {
+            fields: vec![format!("{second}=new")],
+            section: Some("S".into()),
+            ..Default::default()
+        };
+        apply_plain(&mut item, &args).ok().unwrap();
+        apply_section(&mut item, &args).ok().unwrap();
+        assert_eq!(item.fields[1].value.as_str(), "new");
+        assert!(item.fields[1].section.is_some());
+        assert!(
+            item.fields[0].section.is_none(),
+            "the field only named by label isn't moved"
+        );
     }
 
     #[test]

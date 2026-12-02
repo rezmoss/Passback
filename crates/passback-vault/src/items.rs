@@ -49,13 +49,11 @@ impl From<ItemError> for VaultError {
 }
 
 impl Vault {
-    /// The vault new items go into (the first one; multiple vaults come later).
-    pub fn default_vault(&self) -> Result<Id> {
-        self.vault_ids().first().copied().ok_or(VaultError::NoSuchVault)
-    }
-
+    /// An item version's content; `None` if deleted, erased, or not an item at all
+    /// (a stored attachment chunk).
     pub(crate) fn decode(&self, vault: &Id, id: &Id, version: u64) -> Result<Option<Item>> {
         match self.file.get_version(vault, id, version)? {
+            Some(bytes) if crate::attachments::is_chunk(&bytes) => Ok(None),
             Some(bytes) => Ok(Some(Item::from_json(&bytes)?)),
             None => Ok(None),
         }
@@ -123,9 +121,11 @@ impl Vault {
             }
             // Internal items (generator history) are never found; an item this version
             // can't read stays a candidate, so it is reported rather than skipped.
-            hits.retain(
-                |(vault, id, version)| !matches!(self.decode(vault, id, *version), Ok(Some(i)) if i.kind.is_hidden()),
-            );
+            // Attachment chunks aren't items either.
+            hits.retain(|(vault, id, version)| {
+                !matches!(self.decode(vault, id, *version), Ok(Some(i)) if i.kind.is_hidden())
+                    && !matches!(self.decode(vault, id, *version), Ok(None))
+            });
             match hits.as_slice() {
                 [] => {}
                 [(vault, id, version)] => {
@@ -166,6 +166,15 @@ impl Vault {
     /// Store a new item in `vault`. Sets `created`/`updated` to `now_ms`.
     pub fn add_item(&mut self, vault: &Id, mut item: Item, now_ms: u64) -> Result<Entry> {
         self.usable()?;
+        if !self.live_vault_ids()?.contains(vault) {
+            return Err(VaultError::NoSuchVault);
+        }
+        // Attachments come only from `attach`, which writes their content with them.
+        if !item.attachments.is_empty() {
+            return Err(VaultError::Attachment(
+                "a new item starts without attachments; add them with attach",
+            ));
+        }
         item.created = now_ms;
         item.updated = now_ms;
         self.raise_hotp(&mut item)?;
@@ -187,16 +196,8 @@ impl Vault {
 
     /// Write a new version of an existing item. `entry.version` is the version the
     /// edit was based on; if the item changed meanwhile, nothing is written.
-    pub fn update_item(&mut self, entry: &Entry, mut item: Item, now_ms: u64) -> Result<Entry> {
-        self.usable()?;
-        let current = self.state(&entry.vault).and_then(|s| s.item(&entry.id)).map(|(v, _)| v);
-        if current != Some(entry.version) || self.file.get(&entry.vault, &entry.id)?.is_none() {
-            return Err(VaultError::Conflict);
-        }
-        item.created = entry.item.created;
-        item.updated = now_ms.max(entry.item.updated);
-        self.raise_hotp(&mut item)?;
-        let json = item.to_json()?;
+    pub fn update_item(&mut self, entry: &Entry, item: Item, now_ms: u64) -> Result<Entry> {
+        let (item, json) = self.prepare_update(entry, item, now_ms)?;
         let version = self.put(&entry.vault, &entry.id, &json, now_ms)?;
         Ok(Entry {
             vault: entry.vault,
@@ -204,6 +205,61 @@ impl Vault {
             version,
             item,
         })
+    }
+
+    /// Everything [`Vault::update_item`] checks and fills in before writing: the
+    /// stale-edit check, timestamps, HOTP counters; returns the item and its JSON.
+    pub(crate) fn prepare_update(
+        &self,
+        entry: &Entry,
+        item: Item,
+        now_ms: u64,
+    ) -> Result<(Item, zeroize::Zeroizing<Vec<u8>>)> {
+        self.prepare_update_adding(entry, item, None, now_ms)
+    }
+
+    /// [`Vault::prepare_update`], allowing one new attachment (`attach` writes its
+    /// chunks in the same commit). Any other attachment the item lists must be exactly
+    /// (id, size, digest, chunk list) as some version of the item recorded it: an
+    /// edit can keep, drop, rename or restore attachments, never invent or alter
+    /// one. So an attachment's id and chunks never change, and erasure can rely on
+    /// them.
+    pub(crate) fn prepare_update_adding(
+        &self,
+        entry: &Entry,
+        mut item: Item,
+        new_attachment: Option<&str>,
+        now_ms: u64,
+    ) -> Result<(Item, zeroize::Zeroizing<Vec<u8>>)> {
+        self.usable()?;
+        let current = self.state(&entry.vault).and_then(|s| s.item(&entry.id)).map(|(v, _)| v);
+        if current != Some(entry.version) || self.decode(&entry.vault, &entry.id, entry.version)?.is_none() {
+            return Err(VaultError::Conflict);
+        }
+        if !item.attachments.is_empty() {
+            let known: Vec<crate::item::Attachment> = self
+                .file
+                .history(&entry.vault, &entry.id)
+                .iter()
+                .filter_map(|info| self.decode(&entry.vault, &entry.id, info.version).ok().flatten())
+                .flat_map(|i| i.attachments.clone())
+                .collect();
+            for a in &item.attachments {
+                let recorded = known
+                    .iter()
+                    .any(|k| k.id == a.id && k.size == a.size && k.digest == a.digest && k.chunks == a.chunks);
+                if !recorded && new_attachment != Some(a.id.as_str()) {
+                    return Err(VaultError::Attachment(
+                        "attachments are added with attach and their content never changes; this edit alters one",
+                    ));
+                }
+            }
+        }
+        item.created = entry.item.created;
+        item.updated = now_ms.max(entry.item.updated);
+        self.raise_hotp(&mut item)?;
+        let json = item.to_json()?;
+        Ok((item, json))
     }
 
     /// Take the next code of the HOTP seed in field `field_id` of `entry`. The counter
@@ -263,7 +319,7 @@ impl Vault {
     /// one in `item` is raised to the highest counter any version of any item stored
     /// or used for that seed (a restore, a seed typed in again, a duplicate item), so a code
     /// for a counter already used is never shown again.
-    fn raise_hotp(&self, item: &mut Item) -> Result<()> {
+    pub(crate) fn raise_hotp(&self, item: &mut Item) -> Result<()> {
         if crate::otp::has_hotp(item) {
             let used = self.used_hotp_counters()?;
             crate::otp::raise_hotp_counters(item, &self.every_version(), &|o| used.get(&o.fingerprint()).copied())
@@ -311,7 +367,15 @@ impl Vault {
                 "only items in the trash can be purged; run `rm` first",
             ));
         }
-        let version = self.delete(&entry.vault, &entry.id, now_ms)?;
+        // The item and every attachment chunk it ever listed go in one commit.
+        let mut gone = vec![entry.id];
+        gone.extend(self.chunks_of_item(&entry.vault, &entry.id));
+        self.apply_batch(&entry.vault, &[], &gone, now_ms)?;
+        let version = self
+            .state(&entry.vault)
+            .and_then(|s| s.item(&entry.id))
+            .map(|(v, _)| v)
+            .ok_or_else(|| VaultError::NoSuchItem(entry.id_hex()))?;
         self.prune_hotp_counters(now_ms)?;
         Ok(version)
     }
@@ -363,9 +427,11 @@ impl Vault {
     /// Write a new version whose content is that of old version `version`. History
     /// is never rewritten: the restore is itself a new version.
     pub fn restore_version(&mut self, entry: &Entry, version: u64, now_ms: u64) -> Result<Entry> {
-        let old = self
+        let mut old = self
             .decode(&entry.vault, &entry.id, version)?
             .ok_or(VaultError::NoSuchVersion(version))?;
+        // Attachments removed since then had their content erased: not brought back.
+        old.attachments.retain(|a| !self.attachment_erased(entry, a));
         self.update_item(entry, old, now_ms)
     }
 }

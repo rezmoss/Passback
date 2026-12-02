@@ -18,6 +18,7 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+pub mod attachments;
 pub mod device;
 mod fsutil;
 pub mod generate;
@@ -27,7 +28,10 @@ pub mod item;
 pub mod items;
 pub mod otp;
 pub mod paths;
+pub mod refs;
+pub mod search;
 pub mod strength;
+pub mod vaults;
 
 use std::{collections::BTreeMap, fs::File, path::PathBuf};
 
@@ -111,6 +115,15 @@ pub enum VaultError {
     /// Item content is invalid or from a newer Passback.
     #[error(transparent)]
     Item(item::ItemError),
+    /// An attachment can't be added or read (too large, erased...).
+    #[error("{0}")]
+    Attachment(&'static str),
+    /// An attachment's stored content doesn't match what the item records.
+    #[error("the attachment's stored content doesn't match its record")]
+    AttachmentCorrupt,
+    /// A cross-reference can't be resolved.
+    #[error(transparent)]
+    Ref(refs::RefError),
     /// Crypto error outside unlocking (e.g. RNG failure).
     #[error(transparent)]
     Crypto(#[from] passback_crypto::Error),
@@ -129,6 +142,7 @@ impl VaultError {
         match self {
             VaultError::NeedSecretKey | VaultError::WrongFactors => ErrorKind::Auth,
             VaultError::Integrity(_)
+            | VaultError::AttachmentCorrupt
             | VaultError::Device(DeviceError::Tampered | DeviceError::Corrupt(_) | DeviceError::Stale) => {
                 ErrorKind::Integrity
             }
@@ -430,6 +444,10 @@ impl Vault {
     }
 
     /// Write a new version of an item (creates it if absent). Returns the new version.
+    ///
+    /// Low level: writes raw record content, bypassing the item rules (stale-edit
+    /// check, HOTP counters, attachment immutability). Use the item API
+    /// ([`Vault::add_item`], [`Vault::update_item`], ...) for items.
     pub fn put(&mut self, vault: &Id, item: &Id, plaintext: &[u8], now_ms: u64) -> Result<u64> {
         self.usable()?;
         match self.state(vault) {
@@ -461,6 +479,56 @@ impl Vault {
             .ok_or_else(|| VaultError::NoSuchItem(hex::encode(item)))?;
         self.persist()?;
         Ok(version)
+    }
+
+    /// Several changes to one vault in one signed commit and one file write: new
+    /// versions of `puts`, deletions (erasing earlier versions) of `deletes`. All of it
+    /// is saved or none. Low level, like [`Vault::put`]: no item rules are applied.
+    pub fn apply_batch(&mut self, vault: &Id, puts: &[(Id, &[u8])], deletes: &[Id], now_ms: u64) -> Result<Vec<u64>> {
+        let mut versions = self.apply_batches(&[(*vault, puts, deletes)], now_ms)?;
+        Ok(versions.remove(0))
+    }
+
+    /// One batch per vault (see [`Vault::apply_batch`]), all saved in **one** file
+    /// write: either every vault changes or none does. Returns each batch's versions.
+    #[allow(clippy::type_complexity)]
+    pub fn apply_batches(&mut self, batches: &[(Id, &[(Id, &[u8])], &[Id])], now_ms: u64) -> Result<Vec<Vec<u64>>> {
+        self.usable()?;
+        // Everything that can be checked is checked before anything is staged.
+        for (vault, puts, deletes) in batches {
+            let Some(state) = self.state(vault) else {
+                return Err(VaultError::NoSuchVault);
+            };
+            for id in puts.iter().map(|(id, _)| id) {
+                if state.is_deleted(id) {
+                    return Err(VaultError::NoSuchItem(hex::encode(id)));
+                }
+            }
+            for id in *deletes {
+                if state.item(id).is_none() || state.is_deleted(id) {
+                    return Err(VaultError::NoSuchItem(hex::encode(id)));
+                }
+            }
+        }
+        let mut all = Vec::with_capacity(batches.len());
+        for (i, (vault, puts, deletes)) in batches.iter().enumerate() {
+            match self
+                .file
+                .apply_batch(vault, puts, deletes, self.device.device_id(), now_ms)
+            {
+                Ok(v) => all.push(v),
+                Err(e) => {
+                    // A failed first batch changed nothing; after that, earlier batches
+                    // are staged in memory and must never be saved half-done.
+                    if i > 0 {
+                        self.poisoned = true;
+                    }
+                    return Err(e.into());
+                }
+            }
+        }
+        self.persist()?;
+        Ok(all)
     }
 
     /// Current plaintext of an item; `None` if absent or deleted.
@@ -510,6 +578,61 @@ mod tests {
         let dev = DeviceState::load(paths.device.clone()).unwrap();
         let cp = dev.account(&account_id, v.account().account_key()).unwrap().unwrap();
         assert_eq!(cp.checkpoints[&vault].seq, 2, "checkpoint repaired on open");
+    }
+
+    #[test]
+    fn a_move_cut_short_before_the_checkpoint_leaves_the_item_in_exactly_one_vault() {
+        use crate::item::{Item, ItemType};
+        let d = tempfile::tempdir().unwrap();
+        let paths = Paths::under(d.path(), false);
+        let (mut v, _) = Vault::init(paths.clone(), "pw", None, true, KdfParams::MIN, 1).unwrap();
+        let first = v.default_vault().unwrap();
+        let work = v.create_named_vault("Work", 2).unwrap();
+        let e = v.add_item(&first, Item::new(ItemType::Note, "N", 3), 3).unwrap();
+        let e = v.attach(&e, "doc", b"PB-CANARY-move", 4).unwrap();
+        v.crash_before_checkpoint = true;
+        assert!(matches!(v.move_item(&e, &work, 5), Err(VaultError::SimulatedCrash)));
+        drop(v);
+        let (v, notices) = Vault::open(paths.clone(), unlock()).unwrap();
+        assert!(notices.is_empty(), "no false alarm: {notices:?}");
+        let found = v.find("N").unwrap();
+        assert_eq!(found.vault, work, "moved: the file write happened");
+        assert!(v.state(&first).unwrap().is_deleted(&e.id), "and the source is gone");
+        let a = found.item.attachments[0].clone();
+        assert_eq!(&*v.read_attachment(&found, &a).unwrap(), b"PB-CANARY-move");
+        assert_eq!(v.items().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_detach_cut_short_before_the_checkpoint_is_whole() {
+        use crate::item::{Item, ItemType};
+        let d = tempfile::tempdir().unwrap();
+        let paths = Paths::under(d.path(), false);
+        let (mut v, _) = Vault::init(paths.clone(), "pw", None, true, KdfParams::MIN, 1).unwrap();
+        let vault = v.default_vault().unwrap();
+        let e = v.add_item(&vault, Item::new(ItemType::Note, "N", 2), 2).unwrap();
+        let e = v.attach(&e, "doc", b"PB-CANARY-detach", 3).unwrap();
+        let chunk: [u8; 16] = hex::decode(&e.item.attachments[0].chunks[0])
+            .unwrap()
+            .try_into()
+            .unwrap();
+        v.crash_before_checkpoint = true;
+        assert!(matches!(v.detach(&e, "doc", 4), Err(VaultError::SimulatedCrash)));
+        drop(v);
+        let (v, notices) = Vault::open(paths.clone(), unlock()).unwrap();
+        assert!(notices.is_empty(), "{notices:?}");
+        let found = v.find("N").unwrap();
+        assert!(found.item.attachments.is_empty(), "the item changed...");
+        assert!(v.state(&vault).unwrap().is_deleted(&chunk), "...with its chunk deleted");
+        assert!(v.get(&vault, &chunk).unwrap().is_none());
+        let h: Vec<(bool, bool)> = v
+            .file
+            .history(&vault, &chunk)
+            .iter()
+            .map(|i| (i.erased, i.deleted))
+            .collect();
+        assert_eq!(h, [(true, false), (false, true)], "its content erased");
+        assert!(v.file.get_version(&vault, &chunk, 1).unwrap().is_none());
     }
 
     /// Every spelling of the vault's path takes the one lock of its real location:

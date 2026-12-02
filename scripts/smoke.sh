@@ -3,7 +3,7 @@
 #   scripts/smoke.sh <path-to-binary> <rust-target> <expected-version>
 # Fails (non-zero) if the binary doesn't start, its self-tests fail, it reports the
 # wrong version/target/features, network code is present, required hardening is
-# missing, or a basic vault journey (init, add, get, generate, one-time code, wrong password) fails. All comparisons run inside jq so Windows CRLF output can't break them.
+# missing, or a basic vault journey (init, add, get, generate, one-time code, search, reference, attachment, wrong password) fails. All comparisons run inside jq so Windows CRLF output can't break them.
 set -euo pipefail
 bin=$1 target=$2 version=$3
 chmod +x "$bin" 2>/dev/null || true
@@ -58,6 +58,21 @@ printf 'smoke-pw\notpauth://hotp/x?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ&count
   | pb add login --title Otp --totp --json >/dev/null || { echo "FAIL: add --totp"; exit 1; }
 otp=$(printf 'smoke-pw\n' | pb totp Otp --json)
 check "$otp" '.code == "755224"' "HOTP code does not match RFC 4226"
+# Search (regex engine) never matches a secret; a reference resolves to its target.
+found=$(printf 'smoke-pw\n' | pb search '/^smo+ke$/ -type:note' --json)
+check "$found" 'length == 1 and .[0].title == "Smoke"' "search did not find the item"
+none=$(printf 'smoke-pw\n' | pb search PB-SMOKE --json)
+check "$none" 'length == 0' "search matched a secret value"
+printf 'smoke-pw\n' | pb add login --title Alias --ref password=Smoke:password --json >/dev/null \
+  || { echo "FAIL: add --ref"; exit 1; }
+got=$(printf 'smoke-pw\n' | pb get Alias --field password | tr -d '\r')
+[ "$got" = "PB-SMOKE-secret" ] || { echo "FAIL: reference did not resolve"; exit 1; }
+# An attachment round-trips through the vault file byte for byte.
+printf 'PB-SMOKE-attachment\001\377' > "$work/att.bin"
+printf 'smoke-pw\n' | pb attach Smoke "$w/att.bin" --json >/dev/null || { echo "FAIL: attach"; exit 1; }
+printf 'smoke-pw\n' | pb attachment Smoke att.bin --out "$w/att.out" >/dev/null 2>&1 \
+  || { echo "FAIL: attachment"; exit 1; }
+cmp -s "$work/att.bin" "$work/att.out" || { echo "FAIL: attachment content differs"; exit 1; }
 set +e
 printf 'wrong-pw\n' | pb list >/dev/null 2>&1
 rc=$?
