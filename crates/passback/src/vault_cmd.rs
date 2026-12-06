@@ -204,6 +204,10 @@ pub enum VaultCmd {
         /// Unarchive.
         #[arg(long, conflicts_with = "archive")]
         unarchive: bool,
+        /// Put the item back into a security report check it was excluded from (or
+        /// `all`: every check) (repeatable).
+        #[arg(long = "include", value_name = "CHECK")]
+        include: Vec<String>,
     },
     /// Move an item to the trash (restorable).
     Rm {
@@ -254,6 +258,12 @@ pub enum VaultCmd {
     /// normalization). The password is read from the terminal (or one line of stdin
     /// with --password-stdin), never from arguments.
     Strength,
+    /// Security reports; never shows secret values. `health`: weak, reused and old
+    /// passwords. `expiry`: items and card expiry dates due soon or past. `breach`:
+    /// passwords found in a Pwned Passwords file you downloaded (nothing leaves this
+    /// machine). Items opt out of a check with `edit --exclude CHECK`.
+    #[command(subcommand)]
+    Report(report::ReportCmd),
 }
 
 /// `vault` subcommands.
@@ -451,6 +461,10 @@ pub struct ItemArgs {
     /// --totp, --template-field) in this section (created if new).
     #[arg(long, value_name = "LABEL")]
     section: Option<String>,
+    /// Leave the item out of a security report check: weak, reused, old, breach,
+    /// expiry, or all (repeatable).
+    #[arg(long = "exclude", value_name = "CHECK")]
+    exclude: Vec<String>,
 }
 
 /// A failure with its exit code.
@@ -798,6 +812,9 @@ macro_rules! say {
     ($($t:tt)*) => { write_out(format_args!($($t)*))? };
 }
 
+// After `say!`, which it uses.
+mod report;
+
 /// Print JSON and wipe it (output may hold revealed secrets). A failed write is an
 /// error: a script must never get exit 0 without the data.
 fn print_json(mut v: Value) -> Res<()> {
@@ -888,6 +905,7 @@ fn check_args(a: &ItemArgs) -> Res<()> {
     {
         return Err(Failure::usage("--section label is empty or has control characters"));
     }
+    report::check_names(&a.exclude, "--exclude")?;
     if a.secrets.iter().any(|l| l.trim().is_empty()) {
         return Err(Failure::usage("--secret label is empty"));
     }
@@ -984,6 +1002,12 @@ fn apply_plain(item: &mut Item, a: &ItemArgs) -> Res<()> {
     }
     if let Some(e) = &a.expires {
         item.expires = (!e.is_empty()).then(|| e.clone());
+    }
+    for x in &a.exclude {
+        let x = x.trim().to_ascii_lowercase();
+        if !item.exclude.contains(&x) {
+            item.exclude.push(x);
+        }
     }
     Ok(())
 }
@@ -1332,6 +1356,7 @@ fn full(v: &Vault, e: &Entry, shown: &[ShownField], reveal: bool) -> Value {
         it.notes.as_ref().filter(|_| reveal).map(|n| n.to_string()).into(),
     );
     o.insert("has_notes".into(), it.notes.is_some().into());
+    o.insert("exclude".into(), it.exclude.clone().into());
     o.insert(
         "attachments".into(),
         it.attachments
@@ -1389,6 +1414,9 @@ fn print_item(e: &Entry, shown: &[ShownField], reveal: bool) -> Res<()> {
     }
     if let Some(x) = &it.expires {
         say!("expires:  {}", line(x));
+    }
+    if !it.exclude.is_empty() {
+        say!("reports:  excluded from {}", line(&it.exclude.join(", ")));
     }
     if it.trashed_at.is_some() {
         say!("(in the trash)");
@@ -1921,8 +1949,10 @@ fn run_cmd(cmd: VaultCmd, args: &VaultArgs, json_out: bool, input: &mut Input) -
             unfavorite,
             archive,
             unarchive,
+            include,
         } => {
             check_args(&edit)?;
+            report::check_names(&include, "--include")?;
             let mut v = open(args, input)?;
             let e = v.find(&item)?;
             let mut it = e.item.clone();
@@ -1952,6 +1982,23 @@ fn run_cmd(cmd: VaultCmd, args: &VaultArgs, json_out: bool, input: &mut Input) -
             if unarchive {
                 it.archived = false;
             }
+            for x in &include {
+                let x = x.trim().to_ascii_lowercase();
+                if x == passback_vault::reports::ALL_CHECKS {
+                    it.exclude.clear();
+                    continue;
+                }
+                // `all` stands for every check: spell it out, then drop this one.
+                if it.exclude.iter().any(|e| e == passback_vault::reports::ALL_CHECKS) {
+                    it.exclude.retain(|e| e != passback_vault::reports::ALL_CHECKS);
+                    for c in passback_vault::reports::CHECKS {
+                        if !it.exclude.iter().any(|e| e == c) {
+                            it.exclude.push(c.to_owned());
+                        }
+                    }
+                }
+                it.exclude.retain(|e| *e != x);
+            }
             if it == e.item {
                 return Err(Failure::usage("nothing to change"));
             }
@@ -1959,6 +2006,7 @@ fn run_cmd(cmd: VaultCmd, args: &VaultArgs, json_out: bool, input: &mut Input) -
             let e = v.update_item(&e, it, now_ms())?;
             changed(json_out, &e, "updated")?;
         }
+        VaultCmd::Report(r) => report::run(r, args, json_out, input)?,
         VaultCmd::Rm { item } => {
             let mut v = open(args, input)?;
             let e = v.find(&item)?;

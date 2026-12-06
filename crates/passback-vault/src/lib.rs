@@ -29,6 +29,7 @@ pub mod items;
 pub mod otp;
 pub mod paths;
 pub mod refs;
+pub mod reports;
 pub mod search;
 pub mod strength;
 pub mod vaults;
@@ -124,6 +125,9 @@ pub enum VaultError {
     /// A cross-reference can't be resolved.
     #[error(transparent)]
     Ref(refs::RefError),
+    /// The Pwned Passwords file can't be searched.
+    #[error(transparent)]
+    Pwned(#[from] reports::PwnedError),
     /// Crypto error outside unlocking (e.g. RNG failure).
     #[error(transparent)]
     Crypto(#[from] passback_crypto::Error),

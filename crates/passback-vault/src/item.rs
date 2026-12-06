@@ -367,6 +367,10 @@ pub struct Item {
     /// Archived: hidden from default lists.
     #[serde(default, skip_serializing_if = "is_false")]
     pub archived: bool,
+    /// Security-report checks this item is left out of (`weak`, `reused`, `old`,
+    /// `breach`, `expiry`, or `all`). Names this build doesn't know are kept.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub exclude: Vec<String>,
     /// Created (ms since the epoch, author's clock).
     pub created: u64,
     /// Last updated (ms since the epoch, author's clock).
@@ -543,6 +547,7 @@ const ITEM_KEYS: &[&str] = &[
     "expires",
     "trashed_at",
     "archived",
+    "exclude",
     "created",
     "updated",
 ];
@@ -611,6 +616,7 @@ impl Item {
             expires: None,
             trashed_at: None,
             archived: false,
+            exclude: vec![],
             created: now_ms,
             updated: now_ms,
             extra: Map::new(),
@@ -665,6 +671,9 @@ impl Item {
         }
         for t in &self.tags {
             check_name(t, "tags must be non-empty, without control characters")?;
+        }
+        for x in &self.exclude {
+            check_name(x, "report exclusions must be non-empty, without control characters")?;
         }
         let mut ids = std::collections::BTreeSet::new();
         for f in &self.fields {
@@ -983,6 +992,7 @@ mod tests {
         it.expires = Some("2027-01-01".into());
         it.trashed_at = Some(1);
         it.archived = true;
+        it.exclude = vec!["weak".into()];
         it.set_field("u", z("x"), None).unwrap();
         let sec = it.section_named("S").unwrap();
         it.fields[0].section = Some(sec);
