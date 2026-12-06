@@ -19,6 +19,8 @@ serde = { version = "1", features = ["derive"] }
 # rounded through f64/u64 when an item is edited and saved again.
 serde_json = { version = "1", features = ["arbitrary_precision"] }
 sha2 = "0.11"
+# Pwned Passwords files are keyed by plain SHA-1 (their format, offline only).
+sha1 = { version = "0.11", default-features = false, features = ["zeroize"] }
 subtle = "2.6"
 thiserror = "2"
 zeroize = { version = "1.9", features = ["serde"] }

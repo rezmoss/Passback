@@ -113,6 +113,28 @@ pub struct VersionInfo {
     pub erased: bool,
 }
 
+/// One item's records by version (see [`VaultFile::item_versions`]).
+pub struct ItemVersions<'a> {
+    key: Option<&'a VaultKey>,
+    records: BTreeMap<u64, &'a Record>,
+}
+
+impl ItemVersions<'_> {
+    /// The stored versions, oldest first (reverse it for newest first).
+    pub fn versions(&self) -> impl DoubleEndedIterator<Item = u64> + '_ {
+        self.records.keys().copied()
+    }
+
+    /// A version's plaintext, as [`VaultFile::get_version`]: `None` if there is no
+    /// such version, or it is a deletion or was erased.
+    pub fn open(&self, version: u64) -> Result<Option<Zeroizing<Vec<u8>>>> {
+        match (self.key, self.records.get(&version)) {
+            (Some(key), Some(rec)) if !rec.tombstone && !rec.is_erased() => Ok(Some(rec.open(key)?)),
+            _ => Ok(None),
+        }
+    }
+}
+
 /// An unlocked, fully verified vault file.
 pub struct VaultFile {
     account: Account,
@@ -492,29 +514,49 @@ impl VaultFile {
         Ok(Some(rec.open(&v.key)?))
     }
 
-    /// Every version of an item, oldest first, from the signed commit chain.
+    /// Every version of an item, oldest first, from the signed commit chain. The
+    /// item's records are indexed once, so this is linear in the vault's size.
     pub fn history(&self, vault: &Id, item: &Id) -> Vec<VersionInfo> {
         let Some(v) = self.vaults.iter().find(|v| &v.id == vault) else {
             return vec![];
         };
+        let records = self.item_versions(vault, item).records;
         v.commits
             .iter()
             .flat_map(|c| c.changes.iter().map(move |ch| (c, ch)))
             .filter(|(_, ch)| &ch.item_id == item)
-            .map(|(c, ch)| VersionInfo {
-                version: ch.version,
-                time_ms: c.time_ms,
-                device: c.device,
-                deleted: v
-                    .records
-                    .iter()
-                    .any(|r| &r.item_id == item && r.version == ch.version && r.tombstone),
-                erased: v
-                    .records
-                    .iter()
-                    .any(|r| &r.item_id == item && r.version == ch.version && r.is_erased()),
+            .map(|(c, ch)| {
+                let rec = records.get(&ch.version);
+                VersionInfo {
+                    version: ch.version,
+                    time_ms: c.time_ms,
+                    device: c.device,
+                    deleted: rec.is_some_and(|r| r.tombstone),
+                    erased: rec.is_some_and(|r| r.is_erased()),
+                }
             })
             .collect()
+    }
+
+    /// One item's stored versions, indexed in one pass over the vault's records, for
+    /// callers that read many versions of an item (each [`VaultFile::get_version`]
+    /// call scans the records again).
+    pub fn item_versions(&self, vault: &Id, item: &Id) -> ItemVersions<'_> {
+        let Some(v) = self.vaults.iter().find(|v| &v.id == vault) else {
+            return ItemVersions {
+                key: None,
+                records: BTreeMap::new(),
+            };
+        };
+        ItemVersions {
+            key: Some(&v.key),
+            records: v
+                .records
+                .iter()
+                .filter(|r| &r.item_id == item)
+                .map(|r| (r.version, r))
+                .collect(),
+        }
     }
 }
 

@@ -6,8 +6,8 @@ self-hosted sync server.
 
 > Status: early development. The cryptographic core, vault format, release pipeline
 > and the vault commands (items, history, generators, one-time codes, search,
-> cross-references, named vaults, templates, attachments) are in place; reports and
-> import come next. Not ready for real secrets yet.
+> cross-references, named vaults, templates, attachments, security reports) are in
+> place; import and export come next. Not ready for real secrets yet.
 
 ## Why I'm building this
 
@@ -99,6 +99,7 @@ cargo build --release -p passback
 | `passback history` | Past versions of an item; restore one |
 | `passback generate` / `strength` | Passwords, passphrases, usernames; strength estimate |
 | `passback totp` | Current one-time code (TOTP, HOTP, Steam) |
+| `passback report health` / `expiry` / `breach` | Weak, reused and old passwords; expiring items; passwords in a downloaded Pwned Passwords file (checked offline) |
 | `passback version` | Version, target, compiled-in features |
 | `passback selftest` | Run the cryptographic self-tests |
 | `passback security` | Hardening, network and crypto posture |

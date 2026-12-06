@@ -126,3 +126,14 @@ fn write_fuzz_seed() {
     }
     std::fs::write(format!("{vf}/seed.pbv"), sample_vault_file()).unwrap();
 }
+
+#[test]
+fn pwned_file_oracle_respects_the_line_limit() {
+    // A sorted file whose second line is longer than the decoder accepts (its count
+    // still fits a u64): the decoder refuses it, and the oracle must not call that
+    // a wrong answer.
+    let mut data = vec![0xff; 20];
+    data.extend_from_slice(format!("{}:1\n", "0".repeat(40)).as_bytes());
+    data.extend_from_slice(format!("{}:{}1\n", "F".repeat(40), "0".repeat(30)).as_bytes());
+    exercise(Surface::PwnedFile, &data);
+}

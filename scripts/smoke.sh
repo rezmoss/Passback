@@ -3,7 +3,7 @@
 #   scripts/smoke.sh <path-to-binary> <rust-target> <expected-version>
 # Fails (non-zero) if the binary doesn't start, its self-tests fail, it reports the
 # wrong version/target/features, network code is present, required hardening is
-# missing, or a basic vault journey (init, add, get, generate, one-time code, search, reference, attachment, wrong password) fails. All comparisons run inside jq so Windows CRLF output can't break them.
+# missing, or a basic vault journey (init, add, get, generate, one-time code, search, reference, attachment, reports, wrong password) fails. All comparisons run inside jq so Windows CRLF output can't break them.
 set -euo pipefail
 bin=$1 target=$2 version=$3
 chmod +x "$bin" 2>/dev/null || true
@@ -73,6 +73,15 @@ printf 'smoke-pw\n' | pb attach Smoke "$w/att.bin" --json >/dev/null || { echo "
 printf 'smoke-pw\n' | pb attachment Smoke att.bin --out "$w/att.out" >/dev/null 2>&1 \
   || { echo "FAIL: attachment"; exit 1; }
 cmp -s "$work/att.bin" "$work/att.out" || { echo "FAIL: attachment content differs"; exit 1; }
+# Reports: a weak password is found by health and in a Pwned Passwords file
+# (SHA-1 of "password"), and the report never shows it.
+printf 'smoke-pw\npassword\n' | pb add login --title Weak --secret password --json >/dev/null \
+  || { echo "FAIL: add weak"; exit 1; }
+health=$(printf 'smoke-pw\n' | pb report health --json)
+check "$health" '[.findings[] | select(.check == "weak") | .title] == ["Weak"]' "health did not flag the weak password"
+printf '5BAA61E4C9B93F3F0682250B6CF8331B7EE68FD8:9545824\r\n' > "$work/pwned.txt"
+breach=$(printf 'smoke-pw\n' | pb report breach --hibp-file "$w/pwned.txt" --json)
+check "$breach" '[.findings[] | .title] == ["Weak"] and .findings[0].count == 9545824' "breach check failed"
 set +e
 printf 'wrong-pw\n' | pb list >/dev/null 2>&1
 rc=$?

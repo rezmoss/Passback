@@ -71,11 +71,15 @@ pub enum Surface {
     /// `attachments::chunk_parts` (an attachment chunk's plaintext): whatever parses
     /// must encode back to the same bytes.
     ChunkHeader,
+    /// `reports::PwnedFile` (a downloaded Pwned Passwords file): the first 20 bytes
+    /// pick the hash looked up, the rest is the file. A hit must be a line of the
+    /// file; on a sorted, well-formed file the answer must match a linear scan.
+    PwnedFile,
 }
 
 impl Surface {
     /// All surfaces.
-    pub const ALL: [Surface; 17] = [
+    pub const ALL: [Surface; 18] = [
         Surface::SealedBox,
         Surface::SealedOpen,
         Surface::Record,
@@ -93,6 +97,7 @@ impl Surface {
         Surface::SearchQuery,
         Surface::RefTokens,
         Surface::ChunkHeader,
+        Surface::PwnedFile,
     ];
 
     /// Selector byte to surface.
@@ -186,6 +191,59 @@ pub fn exercise(surface: Surface, data: &[u8]) {
                         "counter rewrite changed the seed"
                     );
                 }
+            }
+        }
+        Surface::PwnedFile => {
+            if data.len() < 20 {
+                return;
+            }
+            let (key, file) = data.split_at(20);
+            let mut want = [0u8; 40];
+            for (i, b) in key.iter().enumerate() {
+                want[2 * i] = b"0123456789ABCDEF"[usize::from(b >> 4)];
+                want[2 * i + 1] = b"0123456789ABCDEF"[usize::from(b & 0xf)];
+            }
+            let Ok(mut f) = passback_vault::reports::PwnedFile::new(std::io::Cursor::new(file)) else {
+                return;
+            };
+            let got = f.lookup(&want);
+            // What a linear scan of a well-formed file says, if it is well formed and sorted.
+            // Well formed includes the decoder's line limit: a line plus its `\n` fits in
+            // MAX_LINE bytes (so does a last line without one).
+            let text = String::from_utf8_lossy(file);
+            let raw: Vec<&str> = text.split('\n').collect();
+            let raw = raw.strip_suffix(&[""]).unwrap_or(&raw);
+            let short = raw.iter().all(|l| l.len() < passback_vault::reports::MAX_LINE);
+            let lines: Vec<&str> = raw.iter().map(|l| l.strip_suffix('\r').unwrap_or(l)).collect();
+            let parsed: Option<Vec<(String, u64)>> = lines
+                .iter()
+                .map(|l| {
+                    let (h, c) = l.split_once(':')?;
+                    let hash_ok = h.len() == 40 && h.bytes().all(|b| b.is_ascii_hexdigit());
+                    let count_ok = !c.is_empty() && c.bytes().all(|b| b.is_ascii_digit());
+                    if !(hash_ok && count_ok) {
+                        return None;
+                    }
+                    Some((h.to_ascii_uppercase(), c.parse().ok()?))
+                })
+                .collect();
+            if let Ok(Some(n)) = got {
+                let w = std::str::from_utf8(&want).expect("hex");
+                assert!(
+                    lines.iter().any(|l| l
+                        .split_once(':')
+                        .is_some_and(|(h, c)| h.eq_ignore_ascii_case(w) && c.parse::<u64>() == Ok(n))),
+                    "a hit that isn't in the file"
+                );
+            }
+            if let Some(p) = parsed
+                && short
+                && p.windows(2).all(|w| w[0].0 < w[1].0)
+                && std::str::from_utf8(file).is_ok()
+            {
+                let w = std::str::from_utf8(&want).expect("hex");
+                let expect = p.iter().find(|(h, _)| h == w).map(|(_, c)| *c);
+                assert_eq!(got, Ok(expect), "binary search disagrees with a scan of a sorted file");
             }
         }
         Surface::SearchQuery => {
@@ -307,6 +365,17 @@ pub fn seeds() -> Vec<(Surface, Vec<u8>)> {
         (
             Surface::RefTokens,
             b"a {REF:00112233445566778899aabbccddeeff:f0a1b2c3d4e5f} b {REF:x} {REF:00112233445566778899AABBCCDDEEFF:title".to_vec(),
+        ),
+        (
+            Surface::PwnedFile,
+            [
+                &[0x5b, 0xaa, 0x61, 0xe4, 0xc9, 0xb9, 0x3f, 0x3f, 0x06, 0x82, 0x25, 0x0b, 0x6c, 0xf8, 0x33, 0x1b, 0x7e,
+                    0xe6, 0x8f, 0xd8][..],
+                b"0000000000000000000000000000000000000000:1\r\n\
+                  5BAA61E4C9B93F3F0682250B6CF8331B7EE68FD8:9545824\r\n\
+                  FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF:2\r\n",
+            ]
+            .concat(),
         ),
         (
             Surface::SearchQuery,
