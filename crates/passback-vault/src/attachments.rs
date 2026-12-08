@@ -19,6 +19,7 @@
 //! a crash leaves either the old state or the new one, never orphan chunks.
 
 use passback_crypto::keys::{Id, new_id};
+use passback_format::file::VaultFile;
 use zeroize::Zeroizing;
 
 use crate::{
@@ -107,7 +108,7 @@ pub fn chunk_bytes(owner: &Id, attachment: &Id, index: u32, total: u32, body: &[
 
 /// True if a chunk record's header says it belongs to attachment `att` of item
 /// `owner` (whatever its position).
-fn owned_by(bytes: &[u8], owner: &Id, att: &Id) -> bool {
+pub(crate) fn owned_by(bytes: &[u8], owner: &Id, att: &Id) -> bool {
     chunk_parts(bytes).is_some_and(|p| p.owner == *owner && p.attachment == *att)
 }
 
@@ -138,6 +139,87 @@ fn fold(s: &str) -> String {
     s.trim().to_lowercase()
 }
 
+/// The content of attachment `att` of item `owner` in a verified vault file, checked
+/// against its record (chunk headers, sizes, digest). `None` if a chunk record is
+/// missing (erased or never there): the caller decides what that means.
+pub(crate) fn read_from(
+    file: &VaultFile,
+    vault: &Id,
+    owner: &Id,
+    att: &Attachment,
+) -> Result<Option<Zeroizing<Vec<u8>>>> {
+    let att_id = id_of(&att.id).ok_or_else(corrupt)?;
+    let total = u32::try_from(att.chunks.len()).map_err(|_| corrupt())?;
+    let size = usize::try_from(att.size).map_err(|_| corrupt())?;
+    if att.size > MAX_ATTACHMENT {
+        return Err(corrupt());
+    }
+    let mut out = Zeroizing::new(Vec::with_capacity(size));
+    for (i, hex_id) in att.chunks.iter().enumerate() {
+        let id = id_of(hex_id).ok_or_else(corrupt)?;
+        let Some(bytes) = file.get(vault, &id)? else {
+            return Ok(None);
+        };
+        // Chunks are written once; one that was ever rewritten isn't trusted.
+        if file.version_count(vault, &id) != 1 {
+            return Err(corrupt());
+        }
+        let body = chunk_body(&bytes, owner, &att_id, i as u32, total).ok_or_else(corrupt)?;
+        // Every chunk is full except the last.
+        let full = i + 1 < att.chunks.len();
+        // Only an empty attachment has an empty chunk (its one chunk).
+        if (body.is_empty() && size != 0)
+            || (full && body.len() as u64 != ATTACHMENT_CHUNK)
+            || out.len() + body.len() > size
+        {
+            return Err(corrupt());
+        }
+        out.extend_from_slice(body);
+    }
+    if out.len() != size || digest(&out) != att.digest {
+        return Err(corrupt());
+    }
+    Ok(Some(out))
+}
+
+/// An attachment whose content `read_from` didn't find: `Ok(())` only if its erasure
+/// is proven (every chunk it lists is deleted in the signed vault state), else
+/// [`VaultError::AttachmentCorrupt`]: some of it is missing, which is damage, not a
+/// removal, and must never be skipped silently.
+pub(crate) fn proven_erased(file: &VaultFile, vault: &Id, att: &Attachment) -> Result<()> {
+    let Some(v) = file.vaults().iter().find(|v| v.id() == vault) else {
+        return Err(corrupt());
+    };
+    let all_deleted = !att.chunks.is_empty()
+        && att
+            .chunks
+            .iter()
+            .all(|c| id_of(c).is_some_and(|id| v.state().is_deleted(&id)));
+    if all_deleted { Ok(()) } else { Err(corrupt()) }
+}
+
+/// The chunk records holding `data` as attachment `att` of item `owner`: (record id,
+/// plaintext), with fresh ids from `new_id` (which must never repeat or collide).
+pub(crate) fn chunk_records(
+    owner: &Id,
+    att: &Id,
+    data: &[u8],
+    mut new_id: impl FnMut() -> Result<Id>,
+) -> Result<Vec<(Id, Zeroizing<Vec<u8>>)>> {
+    let pieces = pieces(data);
+    let total = u32::try_from(pieces.len()).map_err(|_| corrupt())?;
+    pieces
+        .iter()
+        .enumerate()
+        .map(|(i, p)| Ok((new_id()?, chunk(owner, att, i as u32, total, p))))
+        .collect()
+}
+
+/// Labelled digest of attachment content, as recorded in [`Attachment::digest`].
+pub(crate) fn content_digest(data: &[u8]) -> String {
+    digest(data)
+}
+
 /// Find an attachment by id (or unique id prefix) or name (case-insensitive).
 pub fn find_attachment<'a>(item: &'a Item, query: &str) -> Result<&'a Attachment> {
     let q = fold(query);
@@ -161,7 +243,7 @@ impl Vault {
     fn unused_id(&self, vault: &Id, taken: &[Id]) -> Result<Id> {
         loop {
             let id = new_id()?;
-            if id != META_ITEM && !taken.contains(&id) && self.file.history(vault, &id).is_empty() {
+            if id != META_ITEM && !taken.contains(&id) && self.file.version_count(vault, &id) == 0 {
                 return Ok(id);
             }
         }
@@ -220,44 +302,15 @@ impl Vault {
     /// The content of an attachment of `entry`, checked against its record.
     pub fn read_attachment(&self, entry: &Entry, att: &Attachment) -> Result<Zeroizing<Vec<u8>>> {
         self.usable()?;
-        let att_id = id_of(&att.id).ok_or_else(corrupt)?;
-        let total = u32::try_from(att.chunks.len()).map_err(|_| corrupt())?;
-        let size = usize::try_from(att.size).map_err(|_| corrupt())?;
-        if att.size > MAX_ATTACHMENT {
-            return Err(corrupt());
+        match read_from(&self.file, &entry.vault, &entry.id, att)? {
+            Some(data) => Ok(data),
+            // Erased as a whole (removed from the item) is expected; anything
+            // missing while some of it remains is corruption.
+            None if self.attachment_erased(entry, att) => Err(VaultError::Attachment(
+                "the attachment's content was erased (it was removed from the item)",
+            )),
+            None => Err(corrupt()),
         }
-        let mut out = Zeroizing::new(Vec::with_capacity(size));
-        for (i, hex_id) in att.chunks.iter().enumerate() {
-            let id = id_of(hex_id).ok_or_else(corrupt)?;
-            let Some(bytes) = self.file.get(&entry.vault, &id)? else {
-                // Erased as a whole (removed from the item) is expected; anything
-                // missing while some of it remains is corruption.
-                return Err(if self.attachment_erased(entry, att) {
-                    VaultError::Attachment("the attachment's content was erased (it was removed from the item)")
-                } else {
-                    corrupt()
-                });
-            };
-            // Chunks are written once; one that was ever rewritten isn't trusted.
-            if self.file.history(&entry.vault, &id).len() != 1 {
-                return Err(corrupt());
-            }
-            let body = chunk_body(&bytes, &entry.id, &att_id, i as u32, total).ok_or_else(corrupt)?;
-            // Every chunk is full except the last.
-            let full = i + 1 < att.chunks.len();
-            // Only an empty attachment has an empty chunk (its one chunk).
-            if (body.is_empty() && size != 0)
-                || (full && body.len() as u64 != ATTACHMENT_CHUNK)
-                || out.len() + body.len() > size
-            {
-                return Err(corrupt());
-            }
-            out.extend_from_slice(body);
-        }
-        if out.len() != size || digest(&out) != att.digest {
-            return Err(corrupt());
-        }
-        Ok(out)
     }
 
     /// Chunk records listed by `att` (of item `owner`) that are live and whose
@@ -295,7 +348,7 @@ impl Vault {
     /// Also counted: entries in any version that share a chunk id with `att`, so an
     /// attachment whose id was changed in a later version still finds the chunks
     /// sealed under its earlier id.
-    fn chunks_of_attachment(&self, vault: &Id, owner: &Id, att: &Attachment) -> Vec<Id> {
+    pub(crate) fn chunks_of_attachment(&self, vault: &Id, owner: &Id, att: &Attachment) -> Vec<Id> {
         let mut out: Vec<Id> = Vec::new();
         for info in self.file.history(vault, owner) {
             if let Ok(Some(item)) = self.decode(vault, owner, info.version) {
@@ -405,10 +458,49 @@ impl Vault {
     }
 
     /// Every chunk the item owns, for purging them with it.
+    /// Every live chunk record of `vault` by the item its sealed header names (any
+    /// version): one pass over the vault, for callers that delete many items.
+    pub(crate) fn chunk_owner_index(&self, vault: &Id) -> std::collections::HashMap<Id, Vec<Id>> {
+        owner_index(&self.file, vault)
+    }
+
     pub(crate) fn chunks_of_item(&self, vault: &Id, owner: &Id) -> Vec<Id> {
         self.owned_chunks(vault, owner).into_iter().map(|(id, _)| id).collect()
     }
+}
 
+/// Every live chunk record of `vault` in `file`, by the item its sealed header names
+/// (in any version of the record): one pass over the vault.
+pub(crate) fn owner_index(file: &VaultFile, vault: &Id) -> std::collections::HashMap<Id, Vec<Id>> {
+    let mut out: std::collections::HashMap<Id, Vec<Id>> = std::collections::HashMap::new();
+    let Some(v) = file.vaults().iter().find(|v| v.id() == vault) else {
+        return out;
+    };
+    let state = v.state();
+    for (id, _) in state.items() {
+        if *id == META_ITEM || state.is_deleted(id) {
+            continue;
+        }
+        let versions = file.item_versions(vault, id);
+        let mut owners: Vec<Id> = Vec::new();
+        for v in versions.versions() {
+            if let Ok(Some(bytes)) = versions.open(v)
+                && let Some(p) = chunk_parts(&bytes)
+                && !owners.contains(&p.owner)
+            {
+                owners.push(p.owner);
+            }
+        }
+        for o in owners {
+            if o != *id {
+                out.entry(o).or_default().push(*id);
+            }
+        }
+    }
+    out
+}
+
+impl Vault {
     /// Whether an attachment's content is all still stored (not erased).
     pub fn attachment_present(&self, entry: &Entry, att: &Attachment) -> bool {
         self.live_chunks(&entry.vault, &entry.id, att).len() == att.chunks.len()

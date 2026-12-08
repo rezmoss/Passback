@@ -389,6 +389,23 @@ pub fn has_hotp(item: &crate::item::Item) -> bool {
 }
 
 /// The highest counter stored for `otp`'s seed in any field of `items`.
+/// The highest HOTP counter stored per seed (by [`Otp::fingerprint`]) in `items`:
+/// one pass, so many items can be raised against it without re-reading them all.
+pub(crate) fn seed_counters<'a>(
+    items: impl IntoIterator<Item = &'a crate::item::Item>,
+) -> std::collections::HashMap<String, u64> {
+    let mut out = std::collections::HashMap::new();
+    for (o, c) in items
+        .into_iter()
+        .flat_map(|i| i.fields.iter())
+        .filter_map(|g| hotp_of(&g.value))
+    {
+        let slot = out.entry(o.fingerprint()).or_insert(c);
+        *slot = (*slot).max(c);
+    }
+    out
+}
+
 pub(crate) fn highest_counter<'a>(otp: &Otp, items: impl IntoIterator<Item = &'a crate::item::Item>) -> Option<u64> {
     items
         .into_iter()
@@ -408,12 +425,14 @@ pub fn raise_hotp_counters(
     seen: &[crate::item::Item],
     floor: &dyn Fn(&Otp) -> Option<u64>,
 ) -> Result<(), OtpError> {
-    let current = item.clone();
+    // Highest counter per seed in `seen` and in this item, indexed once: linear in
+    // the fields however many hold a seed.
+    let index = seed_counters(seen.iter().chain([&*item]));
     for f in &mut item.fields {
         let Some((otp, counter)) = hotp_of(&f.value) else {
             continue;
         };
-        if let Some(h) = highest_counter(&otp, seen.iter().chain([&current])).max(floor(&otp))
+        if let Some(h) = index.get(&otp.fingerprint()).copied().max(floor(&otp))
             && h > counter
         {
             f.value = with_counter(&f.value, h)?;

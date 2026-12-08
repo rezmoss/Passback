@@ -27,6 +27,14 @@ zeroize = { version = "1.9", features = ["serde"] }
 # Strength estimation (no default features: the builder derive is not needed).
 zxcvbn = { version = "3.1", default-features = false }
 regex = { version = "1.13", default-features = false, features = ["std", "unicode"] }
+# Import (R137): 1Password .1pux and Proton Pass exports are zip files (deflate only,
+# pure-Rust backend); KeePass XML; CSV from browsers and other managers; base64 for
+# KeePass binaries and the plaintext JSON export's attachments.
+zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+quick-xml = "0.42"
+csv = "1.4"
+base64 = "0.23"
 
 [dev-dependencies]
 tempfile = "3"
