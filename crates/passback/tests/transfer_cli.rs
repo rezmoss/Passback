@@ -193,14 +193,14 @@ fn merge_combines_a_copy_changed_on_another_device() {
     );
     // Device B works on its own copy of the file.
     let b = Home::new();
-    let dir = b.vault_file().parent().unwrap();
-    std::fs::create_dir_all(dir).unwrap();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).unwrap();
-    }
-    std::fs::copy(a.vault_file(), b.vault_file()).unwrap();
+    // Owner-only on every platform, as Passback itself would make them (Windows
+    // inherits a shared ACL otherwise).
+    passback_harden::fs::create_dir_private(b.vault_file().parent().unwrap()).unwrap();
+    std::io::Write::write_all(
+        &mut passback_harden::fs::create_file_private(b.vault_file()).unwrap(),
+        &std::fs::read(a.vault_file()).unwrap(),
+    )
+    .unwrap();
     let sk_dir = tempfile::tempdir().unwrap();
     let sk_file = sk_dir.path().join("sk");
     std::fs::write(&sk_file, &sk).unwrap();
