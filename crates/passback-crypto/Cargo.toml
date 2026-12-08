@@ -15,7 +15,7 @@ hkdf = "0.13"
 hmac = { version = "0.13", features = ["zeroize"] }
 sha1 = { version = "0.11", default-features = false, features = ["zeroize"] }
 sha2 = { version = "0.11", features = ["zeroize"] }
-sha3 = "0.11"
+sha3 = "0.12"
 x25519-dalek = { version = "3", features = ["static_secrets", "zeroize"] }
 ed25519-dalek = { version = "3", features = ["zeroize"] }
 ml-kem = { version = "0.3", features = ["zeroize", "hazmat"] }
