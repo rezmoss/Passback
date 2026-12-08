@@ -181,11 +181,15 @@ pub const GENERATOR_HISTORY: &str = "generator-history";
 /// Type of the internal item that keeps the highest HOTP counter used per seed.
 pub const HOTP_COUNTERS: &str = "hotp-counters";
 
+/// Type of the internal item, one per vault, that records which commits of other
+/// copies of the vault file a merge has already taken in.
+pub const MERGE_HEADS: &str = "merge-heads";
+
 impl ItemType {
     /// Internal items: kept in the vault like any other, but never listed, found by
     /// title or id, or accepted as a type for `add`.
     pub fn is_hidden(&self) -> bool {
-        matches!(self, ItemType::Other(t) if t == GENERATOR_HISTORY || t == HOTP_COUNTERS)
+        matches!(self, ItemType::Other(t) if t == GENERATOR_HISTORY || t == HOTP_COUNTERS || t == MERGE_HEADS)
     }
 
     /// The fields a new item of this type starts with, in display order.
@@ -562,7 +566,7 @@ const URL_KEYS: &[&str] = &["url", "match"];
 /// refused. Found by scanning the raw JSON, since after parsing the two look alike.
 const NUMBER_TOKEN: &str = "$serde_json::private::Number";
 
-fn has_reserved_json_key(bytes: &[u8]) -> bool {
+pub(crate) fn has_reserved_json_key(bytes: &[u8]) -> bool {
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] != b'"' {

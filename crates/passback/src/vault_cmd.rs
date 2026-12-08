@@ -264,6 +264,24 @@ pub enum VaultCmd {
     /// machine). Items opt out of a check with `edit --exclude CHECK`.
     #[command(subcommand)]
     Report(report::ReportCmd),
+    /// Export items to a new encrypted .pbv file with its own password and Secret
+    /// Key (the vault's own keys are never in it), or, with --format json
+    /// --plaintext --i-understand, to a plaintext JSON file anyone could read.
+    Export(transfer::ExportArgs),
+    /// Import items from an export: passback (.pbv), passback-json, bitwarden (.json),
+    /// keepass-xml, keepass-csv (KeePassXC), 1password (.1pux), proton (.zip or
+    /// .json), lastpass, chrome, firefox, csv (any CSV with a header row). All items
+    /// are written in one change, or none.
+    Import(transfer::ImportArgs),
+    /// Merge another copy of this vault file (a sync tool's conflicted copy, a copy
+    /// changed on another device) into this one. Changes to different fields are all
+    /// kept; when both copies changed the same thing, the newer edit wins, the other
+    /// is kept in the item's history, and the item is tagged merge-conflict.
+    Merge {
+        /// The other copy.
+        #[arg(value_name = "FILE")]
+        file: PathBuf,
+    },
 }
 
 /// `vault` subcommands.
@@ -735,6 +753,13 @@ fn secret_key_file(args: &VaultArgs) -> Res<Option<SecretKey>> {
 }
 
 fn open(args: &VaultArgs, input: &mut Input) -> Res<Vault> {
+    Ok(open_keeping(args, input)?.0)
+}
+
+/// [`open`], also returning the master password and key file (to open another copy
+/// of the same vault, for `merge`).
+#[allow(clippy::type_complexity)]
+fn open_keeping(args: &VaultArgs, input: &mut Input) -> Res<(Vault, Zeroizing<String>, Option<Zeroizing<Vec<u8>>>)> {
     let paths = paths(args, false)?;
     let kf = key_file(args)?;
     let given = secret_key_file(args)?;
@@ -765,7 +790,7 @@ fn open(args: &VaultArgs, input: &mut Input) -> Res<Vault> {
         r => r?,
     };
     tell(&notices);
-    Ok(vault)
+    Ok((vault, password, kf))
 }
 
 /// Write one line to stdout. A failed write (closed pipe, full disk) is exit 1,
@@ -812,8 +837,9 @@ macro_rules! say {
     ($($t:tt)*) => { write_out(format_args!($($t)*))? };
 }
 
-// After `say!`, which it uses.
+// After `say!`, which they use.
 mod report;
+mod transfer;
 
 /// Print JSON and wipe it (output may hold revealed secrets). A failed write is an
 /// error: a script must never get exit 0 without the data.
@@ -1221,6 +1247,21 @@ fn print_generated(json_out: bool, kind: &str, g: &Generated, saved: bool) -> Re
     Ok(())
 }
 
+/// Write a new owner-only file: created in a private staging folder and linked into
+/// place, so it is never readable by anyone else, not even for a moment, and never
+/// replaces a file; refused where owner-only can't be kept (FAT, exFAT...).
+fn write_new_file(out: &Path, data: &[u8]) -> Res<()> {
+    passback_harden::fs::write_new_private(out, data).map_err(|err| match err.kind() {
+        std::io::ErrorKind::AlreadyExists => {
+            Failure::usage("--out exists; give a new file name (it is never overwritten)")
+        }
+        std::io::ErrorKind::PermissionDenied => Failure::other(
+            "the file couldn't be made readable by you only (this file system may not support it); choose another location",
+        ),
+        _ => Failure::other(format!("cannot write the file: {err}")),
+    })
+}
+
 /// Item rules (title, folder, dates...) broken by user input are usage errors.
 fn validate(item: &Item) -> Res<()> {
     item.validate().map_err(|e| Failure::usage(e.to_string()))
@@ -1484,6 +1525,8 @@ pub fn run(cmd: VaultCmd, args: &VaultArgs, json_out: bool) -> Res<()> {
             }
             Some(GenCmd::History { .. } | GenCmd::ClearHistory) => Some((1, false)),
         },
+        VaultCmd::Export(a) => Some((transfer::export_lines(a), false)),
+        VaultCmd::Import(a) => transfer::import_lines(a).map(|n| (n, false)),
         _ => Some((1, false)),
     };
     if matches!(cmd, VaultCmd::Init { .. }) && args.secret_key_file.is_some() {
@@ -1922,15 +1965,7 @@ fn run_cmd(cmd: VaultCmd, args: &VaultArgs, json_out: bool, input: &mut Input) -
                 // Written in a private staging folder and linked into place: never
                 // readable by anyone else, not even for a moment, and never replacing
                 // a file; refused where owner-only can't be kept (FAT, exFAT...).
-                passback_harden::fs::write_new_private(&out, &data).map_err(|err| match err.kind() {
-                    std::io::ErrorKind::AlreadyExists => {
-                        Failure::usage("--out exists; give a new file name (it is never overwritten)")
-                    }
-                    std::io::ErrorKind::PermissionDenied => Failure::other(
-                        "the file couldn't be made readable by you only (this file system may not support it); choose another location",
-                    ),
-                    _ => Failure::other(format!("cannot write the file: {err}")),
-                })?;
+                write_new_file(&out, &data)?;
                 if json_out {
                     print_json(
                         json!({"id": e.id_hex(), "attachment": a.id, "name": a.name, "size": a.size, "status": "written"}),
@@ -2007,6 +2042,9 @@ fn run_cmd(cmd: VaultCmd, args: &VaultArgs, json_out: bool, input: &mut Input) -
             changed(json_out, &e, "updated")?;
         }
         VaultCmd::Report(r) => report::run(r, args, json_out, input)?,
+        VaultCmd::Export(a) => transfer::export(a, args, json_out, input)?,
+        VaultCmd::Import(a) => transfer::import(a, args, json_out, input)?,
+        VaultCmd::Merge { file } => transfer::merge(&file, args, json_out, input)?,
         VaultCmd::Rm { item } => {
             let mut v = open(args, input)?;
             let e = v.find(&item)?;

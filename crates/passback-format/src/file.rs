@@ -80,7 +80,35 @@ pub struct Vault {
     wrapped_key: SealedBox,
     state: VaultState,
     records: Vec<Record>,
+    /// Position in `records` of each (item, version): lookups don't scan the records.
+    /// Records are only appended (and erased in place), so positions never move.
+    index: BTreeMap<(Id, u64), usize>,
     commits: Vec<Commit>,
+}
+
+impl Vault {
+    fn push_record(&mut self, r: Record) {
+        self.index.insert((r.item_id, r.version), self.records.len());
+        self.records.push(r);
+    }
+
+    fn record(&self, item: &Id, version: u64) -> Option<&Record> {
+        self.index.get(&(*item, version)).map(|&i| &self.records[i])
+    }
+
+    /// Erase the content of every version of each of `items`.
+    fn erase_items(&mut self, items: &[Id]) {
+        for item in items {
+            let positions: Vec<usize> = self
+                .index
+                .range((*item, 0)..=(*item, u64::MAX))
+                .map(|(_, &i)| i)
+                .collect();
+            for i in positions {
+                self.records[i].erase();
+            }
+        }
+    }
 }
 
 impl Vault {
@@ -250,6 +278,7 @@ impl VaultFile {
                 wrapped_key,
                 state: VaultState::new(id),
                 records: vec![],
+                index: BTreeMap::new(),
                 commits: vec![],
             };
             if vaults.insert(id, v).is_some() {
@@ -289,11 +318,14 @@ impl VaultFile {
         r.finish()?;
         let mut used = 0;
         for v in vaults.values_mut() {
-            for c in &v.commits {
-                for ch in &c.changes {
-                    v.records.push(records[&(v.id, ch.item_id, ch.version)].clone());
-                    used += 1;
-                }
+            let keys: Vec<(Id, u64)> = v
+                .commits
+                .iter()
+                .flat_map(|c| c.changes.iter().map(|ch| (ch.item_id, ch.version)))
+                .collect();
+            for (item, version) in keys {
+                v.push_record(records[&(v.id, item, version)].clone());
+                used += 1;
             }
         }
         if used != records.len() {
@@ -394,9 +426,57 @@ impl VaultFile {
             wrapped_key,
             state: VaultState::new(id),
             records: vec![],
+            index: BTreeMap::new(),
             commits: vec![],
         });
         Ok(id)
+    }
+
+    /// Copy vault `id` from `other`, a verified file of the **same account** (another
+    /// copy of this vault file), with its key, records and signed commits unchanged.
+    /// The commit chain is replayed and checked again here. Used to merge a vault
+    /// created on another copy: keeping its id and history means later merges see the
+    /// shared history instead of creating it again.
+    pub fn adopt_vault(&mut self, other: &VaultFile, id: &Id) -> Result<()> {
+        if other.account.account_id() != self.account.account_id() {
+            return Err(FormatError::RecordMismatch);
+        }
+        if self.vaults.iter().any(|v| &v.id == id) {
+            return Err(passback_crypto::Error::Malformed("duplicate vault").into());
+        }
+        let src = other
+            .vaults
+            .iter()
+            .find(|v| &v.id == id)
+            .ok_or(FormatError::RecordMismatch)?;
+        let key = VaultKey::unwrap(self.account.account_key(), id, &src.wrapped_key)?;
+        let signers = self.account.signers();
+        let mut state = VaultState::new(*id);
+        let by_version: BTreeMap<(Id, u64), &Record> =
+            src.records.iter().map(|r| ((r.item_id, r.version), r)).collect();
+        for c in &src.commits {
+            let recs: Vec<&Record> = c
+                .changes
+                .iter()
+                .map(|ch| {
+                    by_version
+                        .get(&(ch.item_id, ch.version))
+                        .copied()
+                        .ok_or(FormatError::RecordMismatch)
+                })
+                .collect::<Result<_>>()?;
+            state.apply(c, &signers, &recs)?;
+        }
+        self.vaults.push(Vault {
+            id: *id,
+            key,
+            wrapped_key: src.wrapped_key.clone(),
+            state,
+            records: src.records.clone(),
+            index: src.index.clone(),
+            commits: src.commits.clone(),
+        });
+        Ok(())
     }
 
     fn commit_records(&mut self, vault: &Id, recs: Vec<Record>, device: Id, now_ms: u64) -> Result<()> {
@@ -411,7 +491,9 @@ impl VaultFile {
         let c = v.state.prepare(&refs, device, sign_key, now_ms)?;
         v.state.apply(&c, &signers, &refs)?;
         v.commits.push(c);
-        v.records.extend(recs);
+        for r in recs {
+            v.push_record(r);
+        }
         Ok(())
     }
 
@@ -433,10 +515,7 @@ impl VaultFile {
         self.commit_records(vault, vec![rec], device, now_ms)?;
         // Erase the content of every earlier version: the next write of the file no
         // longer holds the item's data, only the hashes the signed history needs.
-        let v = self.vault_mut(vault)?;
-        for r in v.records.iter_mut().filter(|r| &r.item_id == item) {
-            r.erase();
-        }
+        self.vault_mut(vault)?.erase_items(&[*item]);
         Ok(())
     }
 
@@ -481,10 +560,7 @@ impl VaultFile {
             recs.push(Record::tombstone(&v.key, *vault, *item, version)?);
         }
         self.commit_records(vault, recs, device, now_ms)?;
-        let v = self.vault_mut(vault)?;
-        for r in v.records.iter_mut().filter(|r| deletes.contains(&r.item_id)) {
-            r.erase();
-        }
+        self.vault_mut(vault)?.erase_items(deletes);
         Ok(versions)
     }
 
@@ -505,7 +581,7 @@ impl VaultFile {
         let Some(v) = self.vaults.iter().find(|v| &v.id == vault) else {
             return Ok(None);
         };
-        let Some(rec) = v.records.iter().find(|r| &r.item_id == item && r.version == version) else {
+        let Some(rec) = v.record(item, version) else {
             return Ok(None);
         };
         if rec.tombstone || rec.is_erased() {
@@ -538,9 +614,15 @@ impl VaultFile {
             .collect()
     }
 
-    /// One item's stored versions, indexed in one pass over the vault's records, for
-    /// callers that read many versions of an item (each [`VaultFile::get_version`]
-    /// call scans the records again).
+    /// How many versions of `item` are stored (from the index, no history walk).
+    pub fn version_count(&self, vault: &Id, item: &Id) -> usize {
+        self.vaults
+            .iter()
+            .find(|v| &v.id == vault)
+            .map_or(0, |v| v.index.range((*item, 0)..=(*item, u64::MAX)).count())
+    }
+
+    /// One item's stored versions (from the vault's index).
     pub fn item_versions(&self, vault: &Id, item: &Id) -> ItemVersions<'_> {
         let Some(v) = self.vaults.iter().find(|v| &v.id == vault) else {
             return ItemVersions {
@@ -551,10 +633,9 @@ impl VaultFile {
         ItemVersions {
             key: Some(&v.key),
             records: v
-                .records
-                .iter()
-                .filter(|r| &r.item_id == item)
-                .map(|r| (r.version, r))
+                .index
+                .range((*item, 0)..=(*item, u64::MAX))
+                .map(|(&(_, version), &i)| (version, &v.records[i]))
                 .collect(),
         }
     }
@@ -660,6 +741,7 @@ mod tests {
             wrapped_key: wrapped,
             state: VaultState::new(v),
             records: vec![],
+            index: BTreeMap::new(),
             commits: vec![],
         });
         assert_eq!(

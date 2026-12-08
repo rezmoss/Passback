@@ -307,13 +307,15 @@ impl VaultState {
             return Err(FormatError::RecordMismatch);
         }
         let mut deletions = Vec::new();
+        // Records by (item, version), built once: linear however large the commit.
+        let mut by_version: std::collections::HashMap<(Id, u64), Vec<&Record>> = std::collections::HashMap::new();
+        for r in records.iter().filter(|r| r.vault_id == self.vault_id) {
+            by_version.entry((r.item_id, r.version)).or_default().push(r);
+        }
         for c in &commit.changes {
-            let rec = records.iter().find(|r| {
-                r.vault_id == self.vault_id
-                    && r.item_id == c.item_id
-                    && r.version == c.version
-                    && r.hash() == c.record_hash
-            });
+            let rec = by_version
+                .get(&(c.item_id, c.version))
+                .and_then(|rs| rs.iter().find(|r| r.hash() == c.record_hash));
             match rec {
                 Some(r) if r.tombstone => deletions.push(c.item_id),
                 Some(_) => {}
