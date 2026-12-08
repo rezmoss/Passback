@@ -26,12 +26,14 @@ pub mod genhistory;
 mod hotpcounters;
 pub mod item;
 pub mod items;
+pub mod merge;
 pub mod otp;
 pub mod paths;
 pub mod refs;
 pub mod reports;
 pub mod search;
 pub mod strength;
+pub mod transfer;
 pub mod vaults;
 
 use std::{collections::BTreeMap, fs::File, path::PathBuf};
@@ -125,6 +127,9 @@ pub enum VaultError {
     /// A cross-reference can't be resolved.
     #[error(transparent)]
     Ref(refs::RefError),
+    /// An import file can't be read.
+    #[error(transparent)]
+    Import(#[from] transfer::ImportError),
     /// The Pwned Passwords file can't be searched.
     #[error(transparent)]
     Pwned(#[from] reports::PwnedError),

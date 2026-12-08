@@ -75,11 +75,15 @@ pub enum Surface {
     /// pick the hash looked up, the rest is the file. A hit must be a line of the
     /// file; on a sorted, well-formed file the answer must match a linear scan.
     PwnedFile,
+    /// `transfer::Format::read` (an export from another password manager): the first
+    /// byte picks the format, the rest is the file. Whatever is accepted must be valid
+    /// items that serialize (names cleaned, folders well formed).
+    ImportFile,
 }
 
 impl Surface {
     /// All surfaces.
-    pub const ALL: [Surface; 18] = [
+    pub const ALL: [Surface; 19] = [
         Surface::SealedBox,
         Surface::SealedOpen,
         Surface::Record,
@@ -98,6 +102,7 @@ impl Surface {
         Surface::RefTokens,
         Surface::ChunkHeader,
         Surface::PwnedFile,
+        Surface::ImportFile,
     ];
 
     /// Selector byte to surface.
@@ -246,6 +251,22 @@ pub fn exercise(surface: Surface, data: &[u8]) {
                 assert_eq!(got, Ok(expect), "binary search disagrees with a scan of a sorted file");
             }
         }
+        Surface::ImportFile => {
+            use passback_vault::transfer::Format;
+            let Some((sel, file)) = data.split_first() else { return };
+            // Every format but the encrypted .pbv (covered by the VaultFile surface).
+            let formats: Vec<Format> = Format::ALL
+                .iter()
+                .map(|(_, f)| *f)
+                .filter(|f| *f != Format::Passback)
+                .collect();
+            let format = formats[*sel as usize % formats.len()];
+            if let Ok(set) = format.read(file) {
+                for it in &set.items {
+                    it.item.to_json().expect("an imported item is valid");
+                }
+            }
+        }
         Surface::SearchQuery => {
             use passback_vault::{
                 item::Item,
@@ -374,6 +395,15 @@ pub fn seeds() -> Vec<(Surface, Vec<u8>)> {
                 b"0000000000000000000000000000000000000000:1\r\n\
                   5BAA61E4C9B93F3F0682250B6CF8331B7EE68FD8:9545824\r\n\
                   FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF:2\r\n",
+            ]
+            .concat(),
+        ),
+        (
+            Surface::ImportFile,
+            // Selector 1: Bitwarden (formats in `Format::ALL` order, without .pbv).
+            [
+                &[1u8][..],
+                br#"{"encrypted":false,"folders":[{"id":"f","name":"Work"}],"items":[{"type":1,"name":"Site","folderId":"f","login":{"username":"u","password":"p","uris":[{"uri":"https://x"}]},"fields":[{"name":"pin","value":"1","type":1}]},{"type":3,"name":"Card","card":{"number":"4111","expMonth":"4","expYear":"30"}}]}"#,
             ]
             .concat(),
         ),

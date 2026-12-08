@@ -3,7 +3,7 @@
 #   scripts/smoke.sh <path-to-binary> <rust-target> <expected-version>
 # Fails (non-zero) if the binary doesn't start, its self-tests fail, it reports the
 # wrong version/target/features, network code is present, required hardening is
-# missing, or a basic vault journey (init, add, get, generate, one-time code, search, reference, attachment, reports, wrong password) fails. All comparisons run inside jq so Windows CRLF output can't break them.
+# missing, or a basic vault journey (init, add, get, generate, one-time code, search, reference, attachment, reports, import, export, wrong password) fails. All comparisons run inside jq so Windows CRLF output can't break them.
 set -euo pipefail
 bin=$1 target=$2 version=$3
 chmod +x "$bin" 2>/dev/null || true
@@ -82,6 +82,15 @@ check "$health" '[.findings[] | select(.check == "weak") | .title] == ["Weak"]' 
 printf '5BAA61E4C9B93F3F0682250B6CF8331B7EE68FD8:9545824\r\n' > "$work/pwned.txt"
 breach=$(printf 'smoke-pw\n' | pb report breach --hibp-file "$w/pwned.txt" --json)
 check "$breach" '[.findings[] | .title] == ["Weak"] and .findings[0].count == 9545824' "breach check failed"
+# Import (CSV parser) and an encrypted export opened with its own password and Secret Key.
+printf 'name,url,username,password\nCsv,https://c.example,u,PB-SMOKE-csv\n' > "$work/in.csv"
+imp=$(printf 'smoke-pw\n' | pb import chrome "$w/in.csv" --json)
+check "$imp" '.count == 1' "CSV import failed"
+exp=$(printf 'smoke-pw\nexport-pw\n' | pb export --out "$w/out.pbv" --kdf-memory-mib 64 --kdf-iterations 2 --kdf-parallelism 1 --json)
+check "$exp" '.items >= 3 and (.secret_key | startswith("PB1-"))' "export failed"
+printf '%s' "$(printf '%s' "$exp" | jq -r .secret_key)" > "$work/export.sk"
+dry=$("$bin" import passback "$w/out.pbv" --dry-run --password-stdin --export-secret-key-file "$w/export.sk" --json <<< 'export-pw')
+check "$dry" '.count >= 3' "export did not open with its own password and Secret Key"
 set +e
 printf 'wrong-pw\n' | pb list >/dev/null 2>&1
 rc=$?

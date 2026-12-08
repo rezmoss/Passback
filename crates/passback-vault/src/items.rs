@@ -22,6 +22,12 @@ pub const MIN_ID_PREFIX: usize = 4;
 /// An item this version can't read: its id and the reason.
 pub type Unreadable = (Id, String);
 
+/// See [`Vault::hotp_context`].
+pub(crate) struct HotpContext {
+    /// Highest counter seen or used per seed fingerprint.
+    floor: std::collections::HashMap<String, u64>,
+}
+
 /// An item as currently stored.
 #[derive(Clone, Debug)]
 pub struct Entry {
@@ -305,8 +311,13 @@ impl Vault {
                 if *id == META_ITEM {
                     continue;
                 }
-                for info in self.file.history(v.id(), id) {
-                    if let Ok(Some(item)) = self.decode(v.id(), id, info.version) {
+                // Through the record index: no scan of the history per item.
+                let versions = self.file.item_versions(v.id(), id);
+                for ver in versions.versions() {
+                    if let Ok(Some(b)) = versions.open(ver)
+                        && !crate::attachments::is_chunk(&b)
+                        && let Ok(item) = Item::from_json(&b)
+                    {
                         seen.push(item);
                     }
                 }
@@ -315,15 +326,34 @@ impl Vault {
         seen
     }
 
+    /// What raising HOTP counters needs (every readable version holding an HOTP seed,
+    /// the used-counter record), gathered once for many items.
+    pub(crate) fn hotp_context(&self) -> Result<HotpContext> {
+        let mut floor = crate::otp::seed_counters(&self.every_version());
+        for (fp, c) in self.used_hotp_counters()? {
+            let slot = floor.entry(fp).or_insert(c);
+            *slot = (*slot).max(c);
+        }
+        Ok(HotpContext { floor })
+    }
+
+    /// [`Vault::raise_hotp`] with a context gathered once.
+    pub(crate) fn raise_hotp_with(&self, item: &mut Item, cx: &HotpContext) -> Result<()> {
+        if crate::otp::has_hotp(item) {
+            crate::otp::raise_hotp_counters(item, &[], &|o| cx.floor.get(&o.fingerprint()).copied())
+                .map_err(|_| VaultError::State("a one-time password counter could not be advanced"))?;
+        }
+        Ok(())
+    }
+
     /// An HOTP counter never goes back and is shared by every copy of its seed: each
     /// one in `item` is raised to the highest counter any version of any item stored
     /// or used for that seed (a restore, a seed typed in again, a duplicate item), so a code
     /// for a counter already used is never shown again.
     pub(crate) fn raise_hotp(&self, item: &mut Item) -> Result<()> {
         if crate::otp::has_hotp(item) {
-            let used = self.used_hotp_counters()?;
-            crate::otp::raise_hotp_counters(item, &self.every_version(), &|o| used.get(&o.fingerprint()).copied())
-                .map_err(|_| VaultError::State("a one-time password counter could not be advanced"))?;
+            let cx = self.hotp_context()?;
+            self.raise_hotp_with(item, &cx)?;
         }
         Ok(())
     }
