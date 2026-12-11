@@ -306,12 +306,30 @@ fn lock(paths: &Paths) -> Result<File> {
     let mut name = paths.vault.clone().into_os_string();
     name.push(".lock");
     let f = passback_harden::fs::open_lock_private(&PathBuf::from(name))?;
-    match f.try_lock() {
+    #[cfg_attr(not(test), allow(unused_mut))]
+    let mut held = f.try_lock();
+    // Unit tests only: another test spawning a child process copies every open
+    // descriptor into it until its exec (Linux `posix_spawn` is a vfork-style clone),
+    // so a lock this test just dropped can stay held for that moment. Retry briefly
+    // instead of failing; a lock held for real is still `Busy`.
+    #[cfg(test)]
+    {
+        let started = std::time::Instant::now();
+        while matches!(held, Err(std::fs::TryLockError::WouldBlock)) && started.elapsed() < TEST_LOCK_RETRY {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            held = f.try_lock();
+        }
+    }
+    match held {
         Ok(()) => Ok(f),
         Err(std::fs::TryLockError::WouldBlock) => Err(VaultError::Busy),
         Err(std::fs::TryLockError::Error(e)) => Err(e.into()),
     }
 }
+
+/// How long unit tests retry a held vault lock (see [`lock`]).
+#[cfg(test)]
+const TEST_LOCK_RETRY: std::time::Duration = std::time::Duration::from_millis(500);
 
 impl Vault {
     /// Create a new vault file with one empty vault. Returns the Secret Key, which the
