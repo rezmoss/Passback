@@ -121,3 +121,55 @@ impl Vault {
         Ok(())
     }
 }
+
+/// The next unused counter per seed fingerprint anywhere in `file`: every readable
+/// version of every item holding an HOTP seed, and the used-counter records.
+pub(crate) fn floor_of(file: &passback_format::file::VaultFile) -> BTreeMap<String, u64> {
+    let items = crate::items::every_version_of(file);
+    let mut out: BTreeMap<String, u64> = otp::seed_counters(&items).into_iter().collect();
+    for i in items
+        .iter()
+        .filter(|i| matches!(&i.kind, ItemType::Other(t) if t == HOTP_COUNTERS))
+    {
+        for f in &i.fields {
+            if let Ok(c) = f.value.parse::<u64>() {
+                let slot = out.entry(f.label.clone()).or_insert(c);
+                *slot = (*slot).max(c);
+            }
+        }
+    }
+    out
+}
+
+/// Make sure `file` uses no HOTP counter below `floor` again (a restored backup may
+/// predate codes already shown): if any seed's floor is above what `file` holds, a
+/// used-counter record with the higher counters is added to its first vault (records
+/// are read from every vault and merged by maximum).
+pub(crate) fn carry_counters(
+    file: &mut passback_format::file::VaultFile,
+    floor: &BTreeMap<String, u64>,
+    device: passback_crypto::keys::Id,
+    now_ms: u64,
+) -> Result<()> {
+    let mut merged = floor_of(file);
+    let mut raised = false;
+    for (fp, c) in floor {
+        let slot = merged.entry(fp.clone()).or_insert(0);
+        if *c > *slot {
+            *slot = *c;
+            raised = true;
+        }
+    }
+    if !raised {
+        return Ok(());
+    }
+    let mut item = Item::new(ItemType::Other(HOTP_COUNTERS.into()), "HOTP counters", now_ms);
+    for (fp, c) in &merged {
+        item.push_field(fp, Zeroizing::new(c.to_string()), FieldKind::Text, Map::new())
+            .map_err(VaultError::Item)?;
+    }
+    let json = item.to_json().map_err(VaultError::Item)?;
+    let vault = *file.vaults().first().ok_or(VaultError::NoSuchVault)?.id();
+    file.put(&vault, &passback_crypto::keys::new_id()?, &json, device, now_ms)?;
+    Ok(())
+}

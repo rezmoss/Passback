@@ -104,6 +104,11 @@ cargo build --release -p passback
 | `passback import` | Import from Bitwarden, 1Password (.1pux), KeePass (XML, KeePassXC CSV), Proton Pass, LastPass, Chrome, Firefox, any CSV, or a Passback export; all items in one change or none |
 | `passback export` | Encrypted `.pbv` export with its own password and Secret Key; plaintext JSON only on explicit request |
 | `passback merge` | Merge another copy of the vault file changed on another device (field-level, conflicts kept in history) |
+| `passback shell` | Unlock once and run many commands; locks again after a while without use |
+| `passback backup list` / `create` / `restore` / `delete` | Backups of the vault file, made automatically after every change; restoring one keeps your current password |
+| `passback change-password` / `kdf upgrade` | New master password, or stronger Argon2id parameters; local backups follow |
+| `passback secret-key show` / `emergency-kit` | Your Secret Key, and a page to print and keep offline for opening the vault on a new device |
+| `passback device reset` | Trust the vault as it is now on this device, after a backup was restored on purpose elsewhere |
 | `passback version` | Version, target, compiled-in features |
 | `passback selftest` | Run the cryptographic self-tests |
 | `passback security` | Hardening, network and crypto posture |
@@ -111,6 +116,11 @@ cargo build --release -p passback
 | `passback bench-kdf` | Calibrate Argon2id for this machine |
 
 Add `--json` to any command for machine-readable output.
+
+**Portable mode:** put an empty file named `passback.portable` next to the binary, and
+the vault, its device state and backups live in `data/` beside it (a USB stick, say).
+Rollback protection is weaker there, since whoever has the folder has both the vault
+and the state that guards it; `passback security` says so.
 
 ## Workspace
 

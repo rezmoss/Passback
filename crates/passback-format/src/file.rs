@@ -213,6 +213,17 @@ impl Unlocked<'_> {
     }
 }
 
+/// Unlock only the account header of a file (header MAC and identity checked; the
+/// body and the whole-file signature are not read). For recovery, when the body may
+/// be damaged; nothing from the body may be trusted on this basis.
+pub fn unlock_header(bytes: &[u8], factors: &[Factor<'_>]) -> Result<Account> {
+    let mut r = Reader::new(bytes);
+    read_magic_and_version(&mut r)?;
+    let header_bytes = r.bytes(MAX_HEADER)?;
+    let mac: [u8; 32] = r.fixed()?;
+    Account::unlock(header_bytes, &mac, factors)
+}
+
 /// Read the public header without unlocking (to know which factors to ask for).
 pub fn peek(bytes: &[u8]) -> Result<Header> {
     let mut r = Reader::new(bytes);
@@ -245,6 +256,21 @@ impl VaultFile {
     /// the account key to load their checkpoints (device state is MACed with it) use
     /// this, then [`Unlocked::verify`].
     pub fn unlock<'a>(bytes: &'a [u8], factors: &[Factor<'_>]) -> Result<Unlocked<'a>> {
+        Self::unlock_by(bytes, |header, mac| Account::unlock(header, mac, factors))
+    }
+
+    /// [`VaultFile::unlock`] for another copy of `account`'s own file (a backup, a copy
+    /// from another device) with the account key already unlocked, whatever password
+    /// protects that copy. Refuses a file of another account
+    /// ([`FormatError::OtherAccount`]); otherwise checks exactly what `unlock` checks.
+    pub fn unlock_with<'a>(bytes: &'a [u8], account: &Account) -> Result<Unlocked<'a>> {
+        Self::unlock_by(bytes, |header, mac| account.unlock_with(header, mac))
+    }
+
+    fn unlock_by<'a>(
+        bytes: &'a [u8],
+        unlock: impl FnOnce(&[u8], &[u8; 32]) -> Result<Account>,
+    ) -> Result<Unlocked<'a>> {
         let mut r = Reader::new(bytes);
         let format = read_magic_and_version(&mut r)?;
         let header_bytes = r.bytes(MAX_HEADER)?;
@@ -254,7 +280,7 @@ impl VaultFile {
         let file_sig = r.bytes(passback_crypto::sign::SIGNATURE_LEN)?;
         r.finish()?;
 
-        let account = Account::unlock(header_bytes, &mac, factors)?;
+        let account = unlock(header_bytes, &mac)?;
         let digest = hash::sha256(&bytes[..signed_len]);
         account
             .identity()
@@ -391,6 +417,24 @@ impl VaultFile {
     /// Header.
     pub fn header(&self) -> &Header {
         self.account.header()
+    }
+
+    /// Protect the file with new unlock factors and KDF parameters (see
+    /// [`Account::rekey`]). Takes effect at the next [`VaultFile::to_bytes`]; contents
+    /// and history are unchanged.
+    pub fn rekey(&mut self, factors: &[Factor<'_>], kdf: KdfParams) -> Result<()> {
+        self.account.rekey(factors, kdf)
+    }
+
+    /// Give this file the header (password, KDF parameters) of `account`, which must
+    /// be the same account with the same keys: restoring a backup keeps the password
+    /// set since, instead of bringing back the one the backup was made under.
+    pub fn protect_like(&mut self, account: &Account) -> Result<()> {
+        if !self.account.same_keys(account) {
+            return Err(FormatError::OtherAccount);
+        }
+        self.account = account.duplicate()?;
+        Ok(())
     }
 
     /// The unlocked account.
@@ -675,6 +719,112 @@ mod tests {
 
     fn kdf() -> KdfParams {
         KdfParams::MIN
+    }
+
+    /// A password change re-wraps the account key only: the old password stops
+    /// working on the new file, items and history read the same, and the old copy
+    /// (old password) still opens with the account key unlocked from the new one.
+    #[test]
+    fn rekey_changes_the_password_and_keeps_contents_and_keys() {
+        let sk = SecretKey::from_bytes([3; 16]);
+        let old = [Factor::Password("old"), Factor::SecretKey(&sk)];
+        let new = [Factor::Password("new"), Factor::SecretKey(&sk)];
+        let dev = new_id().unwrap();
+        let mut vf = VaultFile::create(&old, kdf(), 1).unwrap();
+        let v = vf.add_vault().unwrap();
+        let a = new_id().unwrap();
+        vf.put(&v, &a, b"PB-CANARY-rekey", dev, 2).unwrap();
+        let old_bytes = vf.to_bytes().unwrap();
+        let old_salt = vf.header().unlock.salt;
+
+        let stronger = KdfParams { t: 3, ..kdf() };
+        vf.rekey(&new, stronger).unwrap();
+        let bytes = vf.to_bytes().unwrap();
+        let h = peek(&bytes).unwrap();
+        assert_eq!(h.unlock.kdf, stronger);
+        assert_ne!(h.unlock.salt, old_salt, "a fresh salt");
+        assert_eq!(h.account_id(), peek(&old_bytes).unwrap().account_id());
+
+        assert!(matches!(
+            open(&bytes, &old).err(),
+            Some(FormatError::Crypto(passback_crypto::Error::Decrypt))
+        ));
+        let re = open(&bytes, &new).unwrap();
+        assert_eq!(&*re.get(&v, &a).unwrap().unwrap(), b"PB-CANARY-rekey");
+        assert_eq!(re.vaults()[0].state(), vf.vaults()[0].state());
+        assert!(re.account().same_keys(open(&old_bytes, &old).unwrap().account()));
+
+        // The old copy opens with the new file's account, and reports its own header.
+        let old_copy = VaultFile::unlock_with(&old_bytes, re.account())
+            .unwrap()
+            .verify(&BTreeMap::new())
+            .unwrap()
+            .file;
+        assert_eq!(old_copy.header().unlock.salt, old_salt);
+        assert_eq!(&*old_copy.get(&v, &a).unwrap().unwrap(), b"PB-CANARY-rekey");
+    }
+
+    /// Opening with an unlocked account checks everything a password unlock does
+    /// after the unlock key: another account's file, a header changed by someone
+    /// without the account key, a changed body.
+    #[test]
+    fn unlock_with_refuses_other_accounts_and_tampering() {
+        let f = [Factor::Password("pw")];
+        let mut vf = VaultFile::create(&f, kdf(), 1).unwrap();
+        vf.add_vault().unwrap();
+        let bytes = vf.to_bytes().unwrap();
+        let other = VaultFile::create(&f, kdf(), 1).unwrap().to_bytes().unwrap();
+        assert!(matches!(
+            VaultFile::unlock_with(&other, vf.account()).err(),
+            Some(FormatError::OtherAccount)
+        ));
+        // Header field after the account id: the first salt byte.
+        let mut salted = bytes.clone();
+        salted[10 + 4 + 1 + 16] ^= 1;
+        assert!(matches!(
+            VaultFile::unlock_with(&salted, vf.account()).err(),
+            Some(FormatError::HeaderTampered)
+        ));
+        let mut body = bytes.clone();
+        let n = body.len();
+        body[n - passback_crypto::sign::SIGNATURE_LEN - 10] ^= 1;
+        assert!(VaultFile::unlock_with(&body, vf.account()).is_err());
+        assert!(VaultFile::unlock_with(&bytes, vf.account()).is_ok());
+    }
+
+    /// A restored backup takes the current header (password), and only from the same
+    /// account with the same keys.
+    #[test]
+    fn protect_like_takes_the_header_of_the_same_account_only() {
+        let old = [Factor::Password("old")];
+        let mut current = VaultFile::create(&old, kdf(), 1).unwrap();
+        let v = current.add_vault().unwrap();
+        current.put(&v, &[1; 16], b"x", [0; 16], 2).unwrap();
+        let backup_bytes = current.to_bytes().unwrap();
+        current.rekey(&[Factor::Password("new")], kdf()).unwrap();
+
+        let mut backup = VaultFile::unlock_with(&backup_bytes, current.account())
+            .unwrap()
+            .verify(&BTreeMap::new())
+            .unwrap()
+            .file;
+        backup.protect_like(current.account()).unwrap();
+        let restored = backup.to_bytes().unwrap();
+        assert!(open(&restored, &old).is_err(), "the old password stays retired");
+        assert_eq!(
+            &*open(&restored, &[Factor::Password("new")])
+                .unwrap()
+                .get(&v, &[1; 16])
+                .unwrap()
+                .unwrap(),
+            b"x"
+        );
+
+        let stranger = VaultFile::create(&old, kdf(), 1).unwrap();
+        assert!(matches!(
+            backup.protect_like(stranger.account()).err(),
+            Some(FormatError::OtherAccount)
+        ));
     }
 
     #[test]

@@ -305,25 +305,7 @@ impl Vault {
     /// Every readable version of every item in every vault (deleted items' versions
     /// are erased and skipped).
     pub(crate) fn every_version(&self) -> Vec<Item> {
-        let mut seen = Vec::new();
-        for v in self.file.vaults() {
-            for (id, _) in v.state().items() {
-                if *id == META_ITEM {
-                    continue;
-                }
-                // Through the record index: no scan of the history per item.
-                let versions = self.file.item_versions(v.id(), id);
-                for ver in versions.versions() {
-                    if let Ok(Some(b)) = versions.open(ver)
-                        && !crate::attachments::is_chunk(&b)
-                        && let Ok(item) = Item::from_json(&b)
-                    {
-                        seen.push(item);
-                    }
-                }
-            }
-        }
-        seen
+        every_version_of(&self.file)
     }
 
     /// What raising HOTP counters needs (every readable version holding an HOTP seed,
@@ -475,4 +457,28 @@ fn one(matches: Vec<&Entry>) -> Result<Entry> {
                 .collect(),
         )),
     }
+}
+
+/// Every readable version of every item in `file` (attachment chunks and vault
+/// metadata left out).
+pub(crate) fn every_version_of(file: &passback_format::file::VaultFile) -> Vec<Item> {
+    let mut seen = Vec::new();
+    for v in file.vaults() {
+        for (id, _) in v.state().items() {
+            if *id == META_ITEM {
+                continue;
+            }
+            // Through the record index: no scan of the history per item.
+            let versions = file.item_versions(v.id(), id);
+            for ver in versions.versions() {
+                if let Ok(Some(b)) = versions.open(ver)
+                    && !crate::attachments::is_chunk(&b)
+                    && let Ok(item) = Item::from_json(&b)
+                {
+                    seen.push(item);
+                }
+            }
+        }
+    }
+    seen
 }

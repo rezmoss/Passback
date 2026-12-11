@@ -15,8 +15,8 @@ use passback_vault::{
 use serde_json::json;
 
 use super::{
-    Failure, Input, Res, VaultArgs, bad_secret_key, line, now_ms, open, open_keeping, print_json, read_bounded,
-    strength, write_new_file, write_out,
+    Failure, Input, Res, VaultArgs, bad_secret_key, line, now_ms, open, print_json, read_bounded, strength,
+    write_new_file, write_out,
 };
 
 /// `export` options.
@@ -314,8 +314,8 @@ pub(super) fn merge(file: &std::path::Path, args: &VaultArgs, json_out: bool, in
     let f = std::fs::File::open(file).map_err(|e| Failure::other(format!("cannot read the file: {e}")))?;
     let other = read_bounded(f, passback_format::file::MAX_BODY as u64 + (1 << 20), "the other copy")?;
     passback_format::file::peek(&other).map_err(|_| Failure::usage("that file isn't a Passback vault"))?;
-    let (mut v, password, kf) = open_keeping(args, input)?;
-    let r = v.merge(&other, &password, kf.as_deref().map(|k| k.as_slice()), now_ms())?;
+    let mut v = open(args, input)?;
+    let r = v.merge(&other, now_ms())?;
     let ids = |l: &[[u8; 16]]| l.iter().map(hex::encode).collect::<Vec<_>>();
     if json_out {
         return print_json(json!({

@@ -32,6 +32,13 @@ pub fn create_file_private(path: &Path) -> io::Result<File> {
 /// place. Fails without writing any data if the file system can't keep it owner-only
 /// (FAT, exFAT, some network shares).
 pub fn write_new_private(path: &Path, data: &[u8]) -> io::Result<()> {
+    write_new_private_staged(path, data, ".passback-stage-")
+}
+
+/// [`write_new_private`] with the staging folder named `<stage_prefix><16 hex>`, so a
+/// caller that cleans up its own interrupted writes can tell its staging folders
+/// from other writers'.
+pub fn write_new_private_staged(path: &Path, data: &[u8], stage_prefix: &str) -> io::Result<()> {
     use std::io::Write;
     let name = path
         .file_name()
@@ -50,7 +57,7 @@ pub fn write_new_private(path: &Path, data: &[u8]) -> io::Result<()> {
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.subsec_nanos() as u64);
         n = n.wrapping_mul(6364136223846793005).wrapping_add(nanos | 1);
-        let candidate = parent.join(format!(".passback-stage-{n:016x}"));
+        let candidate = parent.join(format!("{stage_prefix}{n:016x}"));
         match create_dir_private(&candidate) {
             Ok(()) => break candidate,
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,

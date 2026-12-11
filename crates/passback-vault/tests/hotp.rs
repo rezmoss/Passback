@@ -288,3 +288,30 @@ fn a_prune_cut_short_is_finished_by_the_next_record() {
     assert_eq!(live[0].item.fields.len(), 1, "A's seed isn't carried over");
     assert_eq!(live[0].item.fields[0].value.as_str(), "2");
 }
+
+/// Codes shown after a backup was made never come back when that backup is
+/// restored: the restored vault keeps the highest counter the current one used.
+#[test]
+fn restoring_a_backup_never_repeats_an_hotp_code() {
+    let (_d, paths, mut v) = setup();
+    let e = add(&mut v, "A");
+    let fid = e.item.fields[0].id.clone();
+    let backup = v.backup(86_400_000).unwrap();
+    let (e, _, first) = v.use_hotp(&e, &fid, 3).unwrap();
+    let (_, _, second) = v.use_hotp(&e, &fid, 4).unwrap();
+    assert_eq!((first, second), (0, 1));
+    drop(v);
+    let unlock = || Unlock {
+        password: "pw",
+        key_file: None,
+        secret_key: None,
+    };
+    passback_vault::backups::Rewind::prepare_restore(&paths, unlock(), backup.to_str().unwrap(), 5)
+        .unwrap()
+        .commit(2 * 86_400_000)
+        .unwrap();
+    let mut v = Vault::open(paths, unlock()).unwrap().0;
+    let e = v.find("A").unwrap();
+    let (_, _, next) = v.use_hotp(&e, &fid, 6).unwrap();
+    assert_eq!(next, 2, "counters 0 and 1 were already shown");
+}

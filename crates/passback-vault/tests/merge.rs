@@ -96,7 +96,7 @@ fn changes_on_both_copies_are_combined() {
     let e = va.trash(&e, 22).unwrap();
     va.purge(&e, 23).unwrap();
 
-    let r = va.merge(&theirs, "pw", None, 30).unwrap();
+    let r = va.merge(&theirs, 30).unwrap();
     assert_eq!(
         (r.added.len(), r.merged.len(), r.deleted.len(), r.conflicts.len()),
         (1, 1, 1, 2)
@@ -115,7 +115,7 @@ fn changes_on_both_copies_are_combined() {
     assert!(r.conflicts.contains(&back.id), "came back under a new id");
 
     // Merging the same copy again changes nothing; the result survives a reopen.
-    let again = va.merge(&theirs, "pw", None, 40).unwrap();
+    let again = va.merge(&theirs, 40).unwrap();
     assert!(again.is_empty(), "{again:?}");
     drop(va);
     let va = open(&a, &sk);
@@ -139,7 +139,7 @@ fn the_same_field_edited_twice_keeps_the_newer_and_the_older_in_history() {
         set(i, "password", "ours");
         i.updated = 40;
     });
-    let r = va.merge(&theirs, "pw", None, 60).unwrap();
+    let r = va.merge(&theirs, 60).unwrap();
     assert_eq!(r.conflicts.len(), 1);
     let e = va.find("Site").unwrap();
     assert_eq!(
@@ -156,7 +156,7 @@ fn the_same_field_edited_twice_keeps_the_newer_and_the_older_in_history() {
         .filter_map(|(_, i)| i.map(|i| i.field("password").unwrap().value.to_string()))
         .collect();
     assert!(history.contains(&"ours".to_owned()), "{history:?}");
-    assert!(va.merge(&theirs, "pw", None, 70).unwrap().is_empty());
+    assert!(va.merge(&theirs, 70).unwrap().is_empty());
 }
 
 #[test]
@@ -172,7 +172,7 @@ fn attachments_follow_the_merge_and_detached_content_is_erased() {
     drop(vb);
     let theirs = std::fs::read(&b.paths.vault).unwrap();
     let mut va = open(&a, &sk);
-    let r = va.merge(&theirs, "pw", None, 10).unwrap();
+    let r = va.merge(&theirs, 10).unwrap();
     assert_eq!(r.updated.len(), 1);
     // A detached attachment's chunk records aren't items: nothing counts as deleted.
     assert!(r.deleted.is_empty(), "{r:?}");
@@ -201,12 +201,8 @@ fn only_a_copy_of_the_same_vault_merges() {
     let theirs = std::fs::read(&b.paths.vault).unwrap();
     let mut va = open(&a, &sk);
     let before = std::fs::read(&a.paths.vault).unwrap();
-    assert!(matches!(
-        va.merge(&theirs, "wrong", None, 5),
-        Err(VaultError::WrongFactors)
-    ));
     // An unchanged copy: nothing to do.
-    assert!(va.merge(&theirs, "pw", None, 5).unwrap().is_empty());
+    assert!(va.merge(&theirs, 5).unwrap().is_empty());
     // Another account's file is refused.
     let other = device();
     // (Same password, no Secret Key, so it unlocks: only the account id tells them apart.)
@@ -217,12 +213,9 @@ fn only_a_copy_of_the_same_vault_merges() {
         let (v, _) = Vault::init(d.paths.clone(), "pw", None, false, KdfParams::MIN, 1).unwrap();
         (d, v)
     };
-    assert!(matches!(
-        plain.1.merge(&other_bytes, "pw", None, 5),
-        Err(VaultError::State(_))
-    ));
-    assert!(va.merge(&other_bytes, "pw", None, 5).is_err());
-    assert!(va.merge(b"not a vault", "pw", None, 5).is_err());
+    assert!(matches!(plain.1.merge(&other_bytes, 5), Err(VaultError::State(_))));
+    assert!(va.merge(&other_bytes, 5).is_err());
+    assert!(va.merge(b"not a vault", 5).is_err());
     assert_eq!(std::fs::read(&a.paths.vault).unwrap(), before);
 }
 
@@ -240,7 +233,7 @@ fn a_vault_created_on_the_other_copy_is_taken_over_once() {
     drop(vb);
     let theirs = std::fs::read(&b.paths.vault).unwrap();
     let mut va = open(&a, &sk);
-    let r = va.merge(&theirs, "pw", None, 10).unwrap();
+    let r = va.merge(&theirs, 10).unwrap();
     assert_eq!(r.vaults_added, 1);
     assert_eq!(
         va.vault_named("Work").unwrap(),
@@ -248,7 +241,7 @@ fn a_vault_created_on_the_other_copy_is_taken_over_once() {
         "same vault id as on the other copy"
     );
     // Again: nothing new, no second "Work".
-    assert!(va.merge(&theirs, "pw", None, 11).unwrap().is_empty());
+    assert!(va.merge(&theirs, 11).unwrap().is_empty());
     assert_eq!(va.vaults().unwrap().iter().filter(|v| v.name == "Work").count(), 1);
     // A later edit there merges into the same vault.
     drop(va);
@@ -257,7 +250,7 @@ fn a_vault_created_on_the_other_copy_is_taken_over_once() {
     drop(vb);
     let theirs = std::fs::read(&b.paths.vault).unwrap();
     let mut va = open(&a, &sk);
-    let r = va.merge(&theirs, "pw", None, 30).unwrap();
+    let r = va.merge(&theirs, 30).unwrap();
     assert_eq!(r.updated.len(), 1, "{r:?}");
     assert_eq!(value(&va, "In work", "k"), "v2");
     drop(va);
@@ -282,7 +275,7 @@ fn different_attachments_added_on_both_sides_are_both_kept() {
     let mut va = open(&a, &sk);
     let e = va.find("Docs").unwrap();
     va.attach(&e, "ours.txt", b"PB-CANARY-ours", 5).unwrap();
-    va.merge(&theirs, "pw", None, 10).unwrap();
+    va.merge(&theirs, 10).unwrap();
     let e = va.find("Docs").unwrap();
     let mut names: Vec<&str> = e.item.attachments.iter().map(|a| a.name.as_str()).collect();
     names.sort();
@@ -310,7 +303,7 @@ fn a_conflict_our_side_wins_still_keeps_theirs_in_history() {
             set(i, "password", "ours");
             i.updated = ours_at;
         });
-        let r = va.merge(&theirs, "pw", None, 100).unwrap();
+        let r = va.merge(&theirs, 100).unwrap();
         assert_eq!(r.conflicts.len(), 1, "ours at {ours_at}, theirs at {theirs_at}");
         let e = va.find("Site").unwrap();
         let winner = if ours_at > theirs_at { "ours" } else { "theirs" };
@@ -338,8 +331,7 @@ fn a_change_made_there_after_an_earlier_merge_is_taken_even_back_to_the_old_valu
     edit(&mut vb, "X", 10, |i| set(i, "x", "1"));
     drop(vb);
     let mut va = open(&a, &sk);
-    va.merge(&std::fs::read(&b.paths.vault).unwrap(), "pw", None, 20)
-        .unwrap();
+    va.merge(&std::fs::read(&b.paths.vault).unwrap(), 20).unwrap();
     assert_eq!(value(&va, "X", "x"), "1");
     drop(va);
     // There, the value goes back to what it was before the fork.
@@ -347,9 +339,7 @@ fn a_change_made_there_after_an_earlier_merge_is_taken_even_back_to_the_old_valu
     edit(&mut vb, "X", 30, |i| set(i, "x", "0"));
     drop(vb);
     let mut va = open(&a, &sk);
-    let r = va
-        .merge(&std::fs::read(&b.paths.vault).unwrap(), "pw", None, 40)
-        .unwrap();
+    let r = va.merge(&std::fs::read(&b.paths.vault).unwrap(), 40).unwrap();
     assert_eq!(value(&va, "X", "x"), "0", "{r:?}");
 }
 
@@ -369,8 +359,7 @@ fn moving_one_item_to_different_vaults_never_leaves_one_id_twice() {
     let e = va.find("Mover").unwrap();
     let work = va.vault_named("Work").unwrap();
     va.move_item(&e, &work, 6).unwrap();
-    va.merge(&std::fs::read(&b.paths.vault).unwrap(), "pw", None, 10)
-        .unwrap();
+    va.merge(&std::fs::read(&b.paths.vault).unwrap(), 10).unwrap();
     let movers: Vec<Entry> = va
         .items()
         .unwrap()
@@ -392,8 +381,7 @@ fn moving_one_item_to_different_vaults_never_leaves_one_id_twice() {
     let (moved_e, _) = vb.move_item(&e, &work, 5).unwrap();
     drop(vb);
     let mut va = open(&a, &sk);
-    va.merge(&std::fs::read(&b.paths.vault).unwrap(), "pw", None, 10)
-        .unwrap();
+    va.merge(&std::fs::read(&b.paths.vault).unwrap(), 10).unwrap();
     let found = va.find("Moved").unwrap();
     assert_eq!((found.id, found.vault), (moved_e.id, work));
 }
@@ -414,8 +402,7 @@ fn a_vault_deleted_there_but_added_to_here_stays() {
     item.push_field("k", Zeroizing::new("v".into()), FieldKind::Text, Default::default())
         .unwrap();
     va.add_item(&work, item, 6).unwrap();
-    va.merge(&std::fs::read(&b.paths.vault).unwrap(), "pw", None, 10)
-        .unwrap();
+    va.merge(&std::fs::read(&b.paths.vault).unwrap(), 10).unwrap();
     assert_eq!(va.vault_named("Work").unwrap(), work, "still listed");
     let (json, n) = va.export_json(Some(work)).unwrap();
     assert_eq!(n, 1);
@@ -435,9 +422,9 @@ fn an_item_brought_back_and_then_edited_is_not_brought_back_again() {
     let e = va.find("Y").unwrap();
     let e = va.trash(&e, 11).unwrap();
     va.purge(&e, 12).unwrap();
-    va.merge(&theirs, "pw", None, 20).unwrap();
+    va.merge(&theirs, 20).unwrap();
     edit(&mut va, "Y", 30, |i| set(i, "y", "edited here"));
-    assert!(va.merge(&theirs, "pw", None, 40).unwrap().is_empty());
+    assert!(va.merge(&theirs, 40).unwrap().is_empty());
     assert_eq!(va.items().unwrap().iter().filter(|e| e.item.title == "Y").count(), 1);
 }
 
@@ -454,15 +441,13 @@ fn the_same_change_on_both_sides_still_moves_the_base() {
         });
     }
     let mut va = open(&a, &sk);
-    va.merge(&std::fs::read(&b.paths.vault).unwrap(), "pw", None, 20)
-        .unwrap();
+    va.merge(&std::fs::read(&b.paths.vault).unwrap(), 20).unwrap();
     drop(va);
     let mut vb = open(&b, &sk);
     edit(&mut vb, "X", 30, |i| set(i, "x", "0"));
     drop(vb);
     let mut va = open(&a, &sk);
-    va.merge(&std::fs::read(&b.paths.vault).unwrap(), "pw", None, 40)
-        .unwrap();
+    va.merge(&std::fs::read(&b.paths.vault).unwrap(), 40).unwrap();
     assert_eq!(value(&va, "X", "x"), "0", "the later change there is taken");
 }
 
@@ -478,15 +463,13 @@ fn an_item_brought_back_follows_later_edits_there() {
     let e = va.find("Y").unwrap();
     let e = va.trash(&e, 11).unwrap();
     va.purge(&e, 12).unwrap();
-    va.merge(&std::fs::read(&b.paths.vault).unwrap(), "pw", None, 20)
-        .unwrap();
+    va.merge(&std::fs::read(&b.paths.vault).unwrap(), 20).unwrap();
     drop(va);
     let mut vb = open(&b, &sk);
     edit(&mut vb, "Y", 30, |i| set(i, "y", "there again"));
     drop(vb);
     let mut va = open(&a, &sk);
-    va.merge(&std::fs::read(&b.paths.vault).unwrap(), "pw", None, 40)
-        .unwrap();
+    va.merge(&std::fs::read(&b.paths.vault).unwrap(), 40).unwrap();
     let ys: Vec<Entry> = va
         .items()
         .unwrap()
@@ -504,8 +487,7 @@ fn an_item_purged_there_after_a_merge_goes_here_too() {
     add(&mut vb, "Z", &[("z", "1")]);
     drop(vb);
     let mut va = open(&a, &sk);
-    va.merge(&std::fs::read(&b.paths.vault).unwrap(), "pw", None, 10)
-        .unwrap();
+    va.merge(&std::fs::read(&b.paths.vault).unwrap(), 10).unwrap();
     assert!(va.find("Z").is_ok());
     drop(va);
     let mut vb = open(&b, &sk);
@@ -514,9 +496,7 @@ fn an_item_purged_there_after_a_merge_goes_here_too() {
     vb.purge(&e, 21).unwrap();
     drop(vb);
     let mut va = open(&a, &sk);
-    let r = va
-        .merge(&std::fs::read(&b.paths.vault).unwrap(), "pw", None, 30)
-        .unwrap();
+    let r = va.merge(&std::fs::read(&b.paths.vault).unwrap(), 30).unwrap();
     assert!(va.find("Z").is_err(), "{r:?}");
 }
 
@@ -535,8 +515,7 @@ fn a_flagged_item_moved_into_a_new_vault_there_never_shares_its_id() {
     drop(vb);
     let mut va = open(&a, &sk);
     edit(&mut va, "F", 7, |i| set(i, "f", "edited here"));
-    va.merge(&std::fs::read(&b.paths.vault).unwrap(), "pw", None, 10)
-        .unwrap();
+    va.merge(&std::fs::read(&b.paths.vault).unwrap(), 10).unwrap();
     let fs: Vec<Entry> = va
         .items()
         .unwrap()
@@ -562,8 +541,7 @@ fn deleting_every_vault_between_the_two_copies_keeps_one() {
     let first = va.vault_named("Personal").unwrap();
     va.set_default_vault(&y, 6).unwrap();
     va.delete_vault(&first, 7).unwrap();
-    va.merge(&std::fs::read(&b.paths.vault).unwrap(), "pw", None, 10)
-        .unwrap();
+    va.merge(&std::fs::read(&b.paths.vault).unwrap(), 10).unwrap();
     assert_eq!(va.vaults().unwrap().len(), 1, "one vault stays");
     let d = va.default_vault().unwrap();
     add(&mut va, "Works", &[("w", "1")]);
@@ -580,8 +558,7 @@ fn an_edit_kept_here_survives_later_merges() {
     drop(vb);
     let mut va = open(&a, &sk);
     edit(&mut va, "P", 11, |i| set(i, "x", "1"));
-    va.merge(&std::fs::read(&b.paths.vault).unwrap(), "pw", None, 20)
-        .unwrap();
+    va.merge(&std::fs::read(&b.paths.vault).unwrap(), 20).unwrap();
     assert_eq!((value(&va, "P", "x"), value(&va, "P", "y")), ("1".into(), "1".into()));
     drop(va);
     // Only y changes there again; x=1 must stay here.
@@ -589,8 +566,7 @@ fn an_edit_kept_here_survives_later_merges() {
     edit(&mut vb, "P", 30, |i| set(i, "y", "2"));
     drop(vb);
     let mut va = open(&a, &sk);
-    va.merge(&std::fs::read(&b.paths.vault).unwrap(), "pw", None, 40)
-        .unwrap();
+    va.merge(&std::fs::read(&b.paths.vault).unwrap(), 40).unwrap();
     assert_eq!((value(&va, "P", "x"), value(&va, "P", "y")), ("1".into(), "2".into()));
     drop(va);
     // And a purge there doesn't take the item with it: it has changes there lacks.
@@ -600,8 +576,7 @@ fn an_edit_kept_here_survives_later_merges() {
     vb.purge(&e, 51).unwrap();
     drop(vb);
     let mut va = open(&a, &sk);
-    va.merge(&std::fs::read(&b.paths.vault).unwrap(), "pw", None, 60)
-        .unwrap();
+    va.merge(&std::fs::read(&b.paths.vault).unwrap(), 60).unwrap();
     assert_eq!(value(&va, "P", "x"), "1");
 }
 
@@ -620,8 +595,7 @@ fn references_follow_an_item_that_came_back_under_a_new_id() {
     let e = va.find("Target").unwrap();
     let e = va.trash(&e, 11).unwrap();
     va.purge(&e, 12).unwrap();
-    va.merge(&std::fs::read(&b.paths.vault).unwrap(), "pw", None, 20)
-        .unwrap();
+    va.merge(&std::fs::read(&b.paths.vault).unwrap(), 20).unwrap();
     let back = va.find("Target").unwrap();
     assert_ne!(back.id, t.id);
     let p = va.find("Pointer").unwrap();
@@ -640,8 +614,7 @@ fn an_item_ahead_here_moved_there_never_shares_its_id() {
     drop(vb);
     let mut va = open(&a, &sk);
     edit(&mut va, "M", 11, |i| set(i, "x", "1"));
-    va.merge(&std::fs::read(&b.paths.vault).unwrap(), "pw", None, 20)
-        .unwrap();
+    va.merge(&std::fs::read(&b.paths.vault).unwrap(), 20).unwrap();
     drop(va);
     // There: the item moves to Work (they never got x=1).
     let mut vb = open(&b, &sk);
@@ -650,8 +623,7 @@ fn an_item_ahead_here_moved_there_never_shares_its_id() {
     vb.move_item(&e, &work, 30).unwrap();
     drop(vb);
     let mut va = open(&a, &sk);
-    va.merge(&std::fs::read(&b.paths.vault).unwrap(), "pw", None, 40)
-        .unwrap();
+    va.merge(&std::fs::read(&b.paths.vault).unwrap(), 40).unwrap();
     let ms: Vec<Entry> = va
         .items()
         .unwrap()
@@ -696,8 +668,7 @@ fn references_in_another_vault_and_here_follow_a_returning_item() {
     let e = va.find("Target").unwrap();
     let e = va.trash(&e, 13).unwrap();
     va.purge(&e, 14).unwrap();
-    va.merge(&std::fs::read(&b.paths.vault).unwrap(), "pw", None, 20)
-        .unwrap();
+    va.merge(&std::fs::read(&b.paths.vault).unwrap(), 20).unwrap();
     for title in ["Work pointer", "Old pointer"] {
         let p = va.find(title).unwrap();
         let r = va.resolve(&p.id, &p.item, p.item.field("to").unwrap()).unwrap();
@@ -717,8 +688,7 @@ fn a_vault_renamed_here_keeps_its_name_through_later_merges() {
     let mut va = open(&a, &sk);
     let work = va.vault_named("Work").unwrap();
     va.rename_vault(&work, "Job", 11).unwrap();
-    va.merge(&std::fs::read(&b.paths.vault).unwrap(), "pw", None, 20)
-        .unwrap();
+    va.merge(&std::fs::read(&b.paths.vault).unwrap(), 20).unwrap();
     assert_eq!(va.vault_named("Job").unwrap(), work);
     drop(va);
     // There, the default mark moves on again; the name here must not go back.
@@ -728,8 +698,7 @@ fn a_vault_renamed_here_keeps_its_name_through_later_merges() {
     vb.set_default_vault(&work, 31).unwrap();
     drop(vb);
     let mut va = open(&a, &sk);
-    va.merge(&std::fs::read(&b.paths.vault).unwrap(), "pw", None, 40)
-        .unwrap();
+    va.merge(&std::fs::read(&b.paths.vault).unwrap(), 40).unwrap();
     assert_eq!(va.vault_named("Job").unwrap(), work, "still named Job");
 }
 
@@ -750,8 +719,7 @@ fn an_unchanged_pointer_follows_an_item_brought_back() {
     let e = va.find("Target").unwrap();
     let e = va.trash(&e, 11).unwrap();
     va.purge(&e, 12).unwrap();
-    va.merge(&std::fs::read(&b.paths.vault).unwrap(), "pw", None, 20)
-        .unwrap();
+    va.merge(&std::fs::read(&b.paths.vault).unwrap(), 20).unwrap();
     let p = va.find("Pointer").unwrap();
     let r = va.resolve(&p.id, &p.item, p.item.field("to").unwrap()).unwrap();
     assert_eq!(r.value.as_str(), "Target");
@@ -770,8 +738,7 @@ fn an_item_brought_back_then_moved_there_keeps_one_identity() {
     let e = va.find("X").unwrap();
     let e = va.trash(&e, 11).unwrap();
     va.purge(&e, 12).unwrap();
-    va.merge(&std::fs::read(&b.paths.vault).unwrap(), "pw", None, 20)
-        .unwrap();
+    va.merge(&std::fs::read(&b.paths.vault).unwrap(), 20).unwrap();
     let here = va.find("X").unwrap();
     drop(va);
     // There: X moves to Work, and something there points at it.
@@ -786,8 +753,7 @@ fn an_item_brought_back_then_moved_there_keeps_one_identity() {
     );
     drop(vb);
     let mut va = open(&a, &sk);
-    va.merge(&std::fs::read(&b.paths.vault).unwrap(), "pw", None, 40)
-        .unwrap();
+    va.merge(&std::fs::read(&b.paths.vault).unwrap(), 40).unwrap();
     let xs: Vec<Entry> = va
         .items()
         .unwrap()
@@ -815,8 +781,7 @@ fn bring_back(title: &str, setup: impl FnOnce(&mut Vault)) -> (Device, Device, S
     let e = va.find(title).unwrap();
     let e = va.trash(&e, 11).unwrap();
     va.purge(&e, 12).unwrap();
-    va.merge(&std::fs::read(&b.paths.vault).unwrap(), "pw", None, 20)
-        .unwrap();
+    va.merge(&std::fs::read(&b.paths.vault).unwrap(), 20).unwrap();
     (a, b, sk)
 }
 
@@ -832,8 +797,7 @@ fn an_item_brought_back_keeps_its_attachment_through_later_merges() {
     // Edited here too, so the merge keeps this copy's attachment entry (its chunks).
     let mut va = open(&a, &sk);
     edit(&mut va, "X", 35, |i| set(i, "z", "here"));
-    va.merge(&std::fs::read(&b.paths.vault).unwrap(), "pw", None, 40)
-        .unwrap();
+    va.merge(&std::fs::read(&b.paths.vault).unwrap(), 40).unwrap();
     let x = va.find("X").unwrap();
     assert_eq!(x.item.field("x").unwrap().value.as_str(), "again");
     assert_eq!(x.item.field("z").unwrap().value.as_str(), "here");
@@ -863,8 +827,7 @@ fn an_item_brought_back_then_moved_into_a_new_vault_there_keeps_one_identity() {
     );
     drop(vb);
     let mut va = open(&a, &sk);
-    va.merge(&std::fs::read(&b.paths.vault).unwrap(), "pw", None, 40)
-        .unwrap();
+    va.merge(&std::fs::read(&b.paths.vault).unwrap(), 40).unwrap();
     let xs: Vec<Entry> = va
         .items()
         .unwrap()
@@ -905,8 +868,7 @@ fn references_follow_an_item_that_comes_back_twice() {
     edit(&mut vb, "X", 40, |i| set(i, "x", "twice"));
     drop(vb);
     let mut va = open(&a, &sk);
-    va.merge(&std::fs::read(&b.paths.vault).unwrap(), "pw", None, 50)
-        .unwrap();
+    va.merge(&std::fs::read(&b.paths.vault).unwrap(), 50).unwrap();
     let p = va.find("Pointer").unwrap();
     let r = va.resolve(&p.id, &p.item, p.item.field("to").unwrap()).unwrap();
     assert_eq!(r.value.as_str(), "X", "the pointer follows X to its newest id");
@@ -927,8 +889,7 @@ fn moved_here_and_into_a_new_vault_there_never_shares_an_id() {
     let work = va.vault_named("Work").unwrap();
     let x = va.find("X").unwrap();
     va.move_item(&x, &work, 7).unwrap();
-    va.merge(&std::fs::read(&b.paths.vault).unwrap(), "pw", None, 10)
-        .unwrap();
+    va.merge(&std::fs::read(&b.paths.vault).unwrap(), 10).unwrap();
     let xs: Vec<Entry> = va
         .items()
         .unwrap()
@@ -954,8 +915,7 @@ fn the_newest_mapping_wins_across_vaults() {
     vb.move_item(&x, &work, 30).unwrap();
     drop(vb);
     let mut va = open(&a, &sk);
-    va.merge(&std::fs::read(&b.paths.vault).unwrap(), "pw", None, 40)
-        .unwrap();
+    va.merge(&std::fs::read(&b.paths.vault).unwrap(), 40).unwrap();
     // Here it is purged again; there edited: it comes back once more, a newer mapping.
     let y = va.find("X").unwrap();
     let y = va.trash(&y, 41).unwrap();
@@ -966,8 +926,7 @@ fn the_newest_mapping_wins_across_vaults() {
         edit(&mut vb, "X", at, |i| set(i, "x", val));
         drop(vb);
         let mut va = open(&a, &sk);
-        va.merge(&std::fs::read(&b.paths.vault).unwrap(), "pw", None, at + 5)
-            .unwrap();
+        va.merge(&std::fs::read(&b.paths.vault).unwrap(), at + 5).unwrap();
         drop(va);
     }
     let va = open(&a, &sk);
@@ -995,8 +954,7 @@ fn a_third_copy_never_clears_what_another_copy_still_lacks() {
     drop(vb);
     let mut va = open(&a, &sk);
     edit(&mut va, "X", 11, |i| set(i, "x", "1"));
-    va.merge(&std::fs::read(&b.paths.vault).unwrap(), "pw", None, 20)
-        .unwrap();
+    va.merge(&std::fs::read(&b.paths.vault).unwrap(), 20).unwrap();
     drop(va);
     // C makes the same edits A now has: merging C changes nothing visible.
     let mut vc = open(&c, &sk);
@@ -1009,8 +967,7 @@ fn a_third_copy_never_clears_what_another_copy_still_lacks() {
     });
     drop(vc);
     let mut va = open(&a, &sk);
-    va.merge(&std::fs::read(&c.paths.vault).unwrap(), "pw", None, 40)
-        .unwrap();
+    va.merge(&std::fs::read(&c.paths.vault).unwrap(), 40).unwrap();
     drop(va);
     // B (which never got x=1) purges X: A keeps it.
     let mut vb = open(&b, &sk);
@@ -1019,8 +976,7 @@ fn a_third_copy_never_clears_what_another_copy_still_lacks() {
     vb.purge(&e, 51).unwrap();
     drop(vb);
     let mut va = open(&a, &sk);
-    va.merge(&std::fs::read(&b.paths.vault).unwrap(), "pw", None, 60)
-        .unwrap();
+    va.merge(&std::fs::read(&b.paths.vault).unwrap(), 60).unwrap();
     assert_eq!(value(&va, "X", "x"), "1", "the edit B lacks survives B's purge");
 }
 
@@ -1046,8 +1002,7 @@ fn a_reference_there_follows_the_copy_of_a_vault_taken_over_with_a_new_id() {
     let work = va.vault_named("Work").unwrap();
     let x = va.find("X").unwrap();
     va.move_item(&x, &work, 8).unwrap();
-    va.merge(&std::fs::read(&b.paths.vault).unwrap(), "pw", None, 10)
-        .unwrap();
+    va.merge(&std::fs::read(&b.paths.vault).unwrap(), 10).unwrap();
     let p = va.find("Pointer").unwrap();
     let r = va.resolve(&p.id, &p.item, p.item.field("to").unwrap()).unwrap();
     assert_eq!(
@@ -1092,7 +1047,7 @@ fn re_keying_an_adopted_item_never_deletes_records_it_does_not_own() {
     // The crafted attachment is partly missing: damage. The merge refuses it as a whole
     // (nothing written, so nothing it doesn't own is deleted either).
     let before = std::fs::read(&a.paths.vault).unwrap();
-    let r = va.merge(&std::fs::read(&b.paths.vault).unwrap(), "pw", None, 10);
+    let r = va.merge(&std::fs::read(&b.paths.vault).unwrap(), 10);
     assert!(matches!(r, Err(VaultError::AttachmentCorrupt)), "{:?}", r.map(|_| ()));
     assert_eq!(std::fs::read(&a.paths.vault).unwrap(), before);
 }
@@ -1122,8 +1077,7 @@ fn a_rejected_mapping_never_redirects_references() {
     );
     drop(vb);
     let mut va = open(&a, &sk);
-    va.merge(&std::fs::read(&b.paths.vault).unwrap(), "pw", None, 40)
-        .unwrap();
+    va.merge(&std::fs::read(&b.paths.vault).unwrap(), 40).unwrap();
     let p = va.find("Pointer").unwrap();
     let r = va.resolve(&p.id, &p.item, p.item.field("to").unwrap()).unwrap();
     assert_eq!(
@@ -1161,8 +1115,7 @@ fn two_copies_on_one_device_identity_are_still_told_apart() {
     drop(vb);
     let mut va = open(&a, &sk);
     edit(&mut va, "X", 11, |i| set(i, "x", "1"));
-    va.merge(&std::fs::read(&b.paths.vault).unwrap(), "pw", None, 20)
-        .unwrap();
+    va.merge(&std::fs::read(&b.paths.vault).unwrap(), 20).unwrap();
     let a_x = va.find("X").unwrap().item;
     drop(va);
     let mut vc = open(&c, &sk);
@@ -1173,8 +1126,7 @@ fn two_copies_on_one_device_identity_are_still_told_apart() {
     });
     drop(vc);
     let mut va = open(&a, &sk);
-    va.merge(&std::fs::read(&c.paths.vault).unwrap(), "pw", None, 40)
-        .unwrap();
+    va.merge(&std::fs::read(&c.paths.vault).unwrap(), 40).unwrap();
     drop(va);
     let mut vb = open(&b, &sk);
     let e = vb.find("X").unwrap();
@@ -1182,8 +1134,7 @@ fn two_copies_on_one_device_identity_are_still_told_apart() {
     vb.purge(&e, 51).unwrap();
     drop(vb);
     let mut va = open(&a, &sk);
-    va.merge(&std::fs::read(&b.paths.vault).unwrap(), "pw", None, 60)
-        .unwrap();
+    va.merge(&std::fs::read(&b.paths.vault).unwrap(), 60).unwrap();
     assert_eq!(value(&va, "X", "x"), "1", "B never got x=1: its purge doesn't take it");
 }
 
@@ -1211,7 +1162,7 @@ fn dropping_a_crafted_attachment_never_erases_a_kept_one() {
     // attachment): the whole merge is refused, nothing written, nothing erased.
     let mut va = open(&a, &sk);
     let before = std::fs::read(&a.paths.vault).unwrap();
-    let r = va.merge(&std::fs::read(&b.paths.vault).unwrap(), "pw", None, 10);
+    let r = va.merge(&std::fs::read(&b.paths.vault).unwrap(), 10);
     assert!(matches!(r, Err(VaultError::AttachmentCorrupt)), "{:?}", r.map(|_| ()));
     assert_eq!(std::fs::read(&a.paths.vault).unwrap(), before);
     drop(va);
@@ -1220,8 +1171,7 @@ fn dropping_a_crafted_attachment_never_erases_a_kept_one() {
     vb.put(&archive, &e2.id, &e.item.to_json().unwrap(), 20).unwrap();
     drop(vb);
     let mut va = open(&a, &sk);
-    va.merge(&std::fs::read(&b.paths.vault).unwrap(), "pw", None, 30)
-        .unwrap();
+    va.merge(&std::fs::read(&b.paths.vault).unwrap(), 30).unwrap();
     let d = va.find("Doc").unwrap();
     assert_eq!(d.item.attachments.len(), 1);
     assert_eq!(
@@ -1243,8 +1193,7 @@ fn a_re_chunked_attachment_is_not_an_edit() {
     drop(vb);
     let mut va = open(&a, &sk);
     edit(&mut va, "X", 50, |i| set(i, "z", "here"));
-    va.merge(&std::fs::read(&b.paths.vault).unwrap(), "pw", None, 60)
-        .unwrap();
+    va.merge(&std::fs::read(&b.paths.vault).unwrap(), 60).unwrap();
     let x = va.find("X").unwrap();
     assert!(
         x.item.attachments.is_empty(),
@@ -1278,8 +1227,7 @@ fn a_counter_record_pruned_there_never_lowers_a_seed_held_here() {
     vb.use_hotp(&x, &f, 3).unwrap();
     drop(vb);
     let mut va = open(&a, &sk);
-    va.merge(&std::fs::read(&b.paths.vault).unwrap(), "pw", None, 10)
-        .unwrap();
+    va.merge(&std::fs::read(&b.paths.vault).unwrap(), 10).unwrap();
     drop(va);
     // There: X is purged (its counter record is pruned with it), merged here again.
     let mut vb = open(&b, &sk);
@@ -1288,8 +1236,7 @@ fn a_counter_record_pruned_there_never_lowers_a_seed_held_here() {
     vb.purge(&x, 21).unwrap();
     drop(vb);
     let mut va = open(&a, &sk);
-    va.merge(&std::fs::read(&b.paths.vault).unwrap(), "pw", None, 30)
-        .unwrap();
+    va.merge(&std::fs::read(&b.paths.vault).unwrap(), 30).unwrap();
     let y = va.find("Y").unwrap();
     let f = y.item.fields[0].id.clone();
     let (_, _, counter) = va.use_hotp(&y, &f, 40).unwrap();
@@ -1314,8 +1261,7 @@ fn a_third_copy_pointing_at_an_old_id_follows_its_replacement() {
     edit(&mut vb, "X", 32, |i| set(i, "x", "again"));
     drop(vb);
     let mut va = open(&a, &sk);
-    va.merge(&std::fs::read(&b.paths.vault).unwrap(), "pw", None, 40)
-        .unwrap();
+    va.merge(&std::fs::read(&b.paths.vault).unwrap(), 40).unwrap();
     drop(va);
     // C points at Y (the id it knows); merged into A, the pointer follows to Z.
     let mut vc = open(&c, &sk);
@@ -1326,8 +1272,7 @@ fn a_third_copy_pointing_at_an_old_id_follows_its_replacement() {
     );
     drop(vc);
     let mut va = open(&a, &sk);
-    va.merge(&std::fs::read(&c.paths.vault).unwrap(), "pw", None, 50)
-        .unwrap();
+    va.merge(&std::fs::read(&c.paths.vault).unwrap(), 50).unwrap();
     let p = va.find("Pointer").unwrap();
     let r = va.resolve(&p.id, &p.item, p.item.field("to").unwrap()).unwrap();
     assert_eq!(r.value.as_str(), "X");
@@ -1350,8 +1295,7 @@ fn an_edit_kept_here_while_moved_into_a_new_vault_there_keeps_its_pointers() {
     drop(vb);
     let mut va = open(&a, &sk);
     edit(&mut va, "X", 7, |i| set(i, "x", "edited here"));
-    va.merge(&std::fs::read(&b.paths.vault).unwrap(), "pw", None, 10)
-        .unwrap();
+    va.merge(&std::fs::read(&b.paths.vault).unwrap(), 10).unwrap();
     let xs: Vec<Entry> = va
         .items()
         .unwrap()
@@ -1379,8 +1323,7 @@ fn an_item_this_version_cant_read_keeps_its_vault() {
     // An item a newer Passback wrote (raw: this version can't read it).
     va.put(&work, &[9; 16], br#"{"v":99,"type":"login","title":"Newer"}"#, 6)
         .unwrap();
-    va.merge(&std::fs::read(&b.paths.vault).unwrap(), "pw", None, 10)
-        .unwrap();
+    va.merge(&std::fs::read(&b.paths.vault).unwrap(), 10).unwrap();
     assert_eq!(va.vault_named("Work").unwrap(), work, "not deleted: it holds an item");
 }
 
@@ -1402,7 +1345,7 @@ fn a_taken_over_vaults_own_merge_record_never_hides_new_mappings() {
     edit(&mut vc, "X", 7, |i| set(i, "x", "from c"));
     drop(vc);
     let mut vb = open(&b, &sk);
-    vb.merge(&std::fs::read(&c.paths.vault).unwrap(), "pw", None, 9_000_000_000_000)
+    vb.merge(&std::fs::read(&c.paths.vault).unwrap(), 9_000_000_000_000)
         .unwrap();
     drop(vb);
     // Here: X moves to Work; merging takes Archive over and re-keys its X.
@@ -1410,16 +1353,14 @@ fn a_taken_over_vaults_own_merge_record_never_hides_new_mappings() {
     let work = va.vault_named("Work").unwrap();
     let x = va.find("X").unwrap();
     va.move_item(&x, &work, 8).unwrap();
-    va.merge(&std::fs::read(&b.paths.vault).unwrap(), "pw", None, 40)
-        .unwrap();
+    va.merge(&std::fs::read(&b.paths.vault).unwrap(), 40).unwrap();
     drop(va);
     // There: Archive's X edited again; here it must update the re-keyed copy.
     let mut vb = open(&b, &sk);
     edit(&mut vb, "X", 50, |i| set(i, "x", "latest"));
     drop(vb);
     let mut va = open(&a, &sk);
-    va.merge(&std::fs::read(&b.paths.vault).unwrap(), "pw", None, 60)
-        .unwrap();
+    va.merge(&std::fs::read(&b.paths.vault).unwrap(), 60).unwrap();
     let archive_xs: Vec<Entry> = va
         .items()
         .unwrap()
@@ -1455,8 +1396,7 @@ fn re_keying_an_adopted_item_erases_its_earlier_attachment_content() {
     let work = va.vault_named("Work").unwrap();
     let x = va.find("X").unwrap();
     va.move_item(&x, &work, 9).unwrap();
-    va.merge(&std::fs::read(&b.paths.vault).unwrap(), "pw", None, 10)
-        .unwrap();
+    va.merge(&std::fs::read(&b.paths.vault).unwrap(), 10).unwrap();
     assert!(
         va.get(&archive, &chunk).unwrap().is_none(),
         "the old id's attachment content is erased"
@@ -1487,8 +1427,7 @@ fn a_detach_there_erases_content_the_item_here_no_longer_lists() {
     vb.detach(&x, "f.txt", 6).unwrap();
     drop(vb);
     let mut va = open(&a, &sk);
-    va.merge(&std::fs::read(&b.paths.vault).unwrap(), "pw", None, 10)
-        .unwrap();
+    va.merge(&std::fs::read(&b.paths.vault).unwrap(), 10).unwrap();
     assert!(
         va.get(&vault, &chunk).unwrap().is_none(),
         "the detached content is erased here too"
@@ -1512,15 +1451,13 @@ fn consolidated_merge_records_merge_back_cleanly() {
     edit(&mut vc, "X", 7, |i| set(i, "x", "c0"));
     drop(vc);
     let mut vb = open(&b, &sk);
-    vb.merge(&std::fs::read(&c0.paths.vault).unwrap(), "pw", None, 8)
-        .unwrap();
+    vb.merge(&std::fs::read(&c0.paths.vault).unwrap(), 8).unwrap();
     drop(vb);
     let mut va = open(&a, &sk);
     let work = va.vault_named("Work").unwrap();
     let x = va.find("X").unwrap();
     va.move_item(&x, &work, 9).unwrap();
-    va.merge(&std::fs::read(&b.paths.vault).unwrap(), "pw", None, 10)
-        .unwrap();
+    va.merge(&std::fs::read(&b.paths.vault).unwrap(), 10).unwrap();
     drop(va);
     // C: a copy of A; it consolidates Archive's records while taking a new change in.
     let c = clone_device(&a);
@@ -1528,13 +1465,11 @@ fn consolidated_merge_records_merge_back_cleanly() {
     edit(&mut vb, "X", 20, |i| set(i, "x", "b again"));
     drop(vb);
     let mut vc = open(&c, &sk);
-    vc.merge(&std::fs::read(&b.paths.vault).unwrap(), "pw", None, 30)
-        .unwrap();
+    vc.merge(&std::fs::read(&b.paths.vault).unwrap(), 30).unwrap();
     drop(vc);
     // Merging C back into A must work.
     let mut va = open(&a, &sk);
-    va.merge(&std::fs::read(&c.paths.vault).unwrap(), "pw", None, 40)
-        .unwrap();
+    va.merge(&std::fs::read(&c.paths.vault).unwrap(), 40).unwrap();
     let in_archive: Vec<Entry> = va.items().unwrap().into_iter().filter(|e| e.vault == archive).collect();
     assert_eq!(in_archive.len(), 1);
     assert_eq!(in_archive[0].item.field("x").unwrap().value.as_str(), "b again");
@@ -1551,8 +1486,7 @@ fn a_detach_there_erases_content_re_chunked_here_under_another_id() {
     vb.attach(&x, "f.txt", b"PB-CANARY-rechunked", 30).unwrap();
     drop(vb);
     let mut va = open(&a, &sk);
-    va.merge(&std::fs::read(&b.paths.vault).unwrap(), "pw", None, 40)
-        .unwrap();
+    va.merge(&std::fs::read(&b.paths.vault).unwrap(), 40).unwrap();
     let y = va.find("X").unwrap();
     let vault = y.vault;
     let chunk: [u8; 16] = hex::decode(&y.item.attachments[0].chunks[0])
@@ -1576,8 +1510,7 @@ fn a_detach_there_erases_content_re_chunked_here_under_another_id() {
     vb.detach(&x, "f.txt", 50).unwrap();
     drop(vb);
     let mut va = open(&a, &sk);
-    va.merge(&std::fs::read(&b.paths.vault).unwrap(), "pw", None, 60)
-        .unwrap();
+    va.merge(&std::fs::read(&b.paths.vault).unwrap(), 60).unwrap();
     assert!(
         va.get(&vault, &chunk).unwrap().is_none(),
         "the re-made content is erased too"
@@ -1591,8 +1524,7 @@ fn reciprocal_merges_never_put_two_items_on_one_id() {
     });
     // B takes A in (it now has its own X and A's copy of it), then edits both.
     let mut vb = open(&b, &sk);
-    vb.merge(&std::fs::read(&a.paths.vault).unwrap(), "pw", None, 30)
-        .unwrap();
+    vb.merge(&std::fs::read(&a.paths.vault).unwrap(), 30).unwrap();
     let both: Vec<Entry> = vb
         .items()
         .unwrap()
@@ -1607,8 +1539,7 @@ fn reciprocal_merges_never_put_two_items_on_one_id() {
     }
     drop(vb);
     let mut va = open(&a, &sk);
-    va.merge(&std::fs::read(&b.paths.vault).unwrap(), "pw", None, 40)
-        .unwrap();
+    va.merge(&std::fs::read(&b.paths.vault).unwrap(), 40).unwrap();
     let xs: Vec<Entry> = va
         .items()
         .unwrap()
@@ -1636,8 +1567,7 @@ fn after_reciprocal_merges_each_item_keeps_its_own_identity() {
         add(v, "X", &[("x", "1")]);
     });
     let mut vb = open(&b, &sk);
-    vb.merge(&std::fs::read(&a.paths.vault).unwrap(), "pw", None, 30)
-        .unwrap();
+    vb.merge(&std::fs::read(&a.paths.vault).unwrap(), 30).unwrap();
     let both: Vec<Entry> = vb
         .items()
         .unwrap()
@@ -1666,8 +1596,7 @@ fn after_reciprocal_merges_each_item_keeps_its_own_identity() {
             .to_string()
     };
     let mut va = open(&a, &sk);
-    va.merge(&std::fs::read(&b.paths.vault).unwrap(), "pw", None, 40)
-        .unwrap();
+    va.merge(&std::fs::read(&b.paths.vault).unwrap(), 40).unwrap();
     assert_eq!((resolve(&va, "P0"), resolve(&va, "P1")), ("v0".into(), "v1".into()));
     drop(va);
     // Both edited again there: each edit lands on its own item here.
@@ -1686,8 +1615,7 @@ fn after_reciprocal_merges_each_item_keeps_its_own_identity() {
     }
     drop(vb);
     let mut va = open(&a, &sk);
-    va.merge(&std::fs::read(&b.paths.vault).unwrap(), "pw", None, 60)
-        .unwrap();
+    va.merge(&std::fs::read(&b.paths.vault).unwrap(), 60).unwrap();
     assert_eq!((resolve(&va, "P0"), resolve(&va, "P1")), ("v0+".into(), "v1+".into()));
 }
 
@@ -1698,8 +1626,7 @@ fn a_replacement_alias_never_takes_over_a_distinct_item() {
     });
     // B takes A in: B now has X and Y (A's copy of X), two distinct items.
     let mut vb = open(&b, &sk);
-    vb.merge(&std::fs::read(&a.paths.vault).unwrap(), "pw", None, 30)
-        .unwrap();
+    vb.merge(&std::fs::read(&a.paths.vault).unwrap(), 30).unwrap();
     drop(vb);
     // A purges Y; B edits both; A merges: both come back, each under its own new id.
     let mut va = open(&a, &sk);
@@ -1725,8 +1652,7 @@ fn a_replacement_alias_never_takes_over_a_distinct_item() {
     label(&mut vb, "-1", 40);
     drop(vb);
     let mut va = open(&a, &sk);
-    va.merge(&std::fs::read(&b.paths.vault).unwrap(), "pw", None, 50)
-        .unwrap();
+    va.merge(&std::fs::read(&b.paths.vault).unwrap(), 50).unwrap();
     drop(va);
     // Both edited again there: each edit reaches its own item here.
     let mut vb = open(&b, &sk);
@@ -1740,8 +1666,7 @@ fn a_replacement_alias_never_takes_over_a_distinct_item() {
         .collect();
     drop(vb);
     let mut va = open(&a, &sk);
-    va.merge(&std::fs::read(&b.paths.vault).unwrap(), "pw", None, 70)
-        .unwrap();
+    va.merge(&std::fs::read(&b.paths.vault).unwrap(), 70).unwrap();
     let got: std::collections::BTreeSet<String> = va
         .items()
         .unwrap()
@@ -1761,8 +1686,7 @@ fn two_items_moved_into_two_vaults_never_share_an_id() {
     });
     // B takes A in (X and Y, distinct), then moves them into two different vaults.
     let mut vb = open(&b, &sk);
-    vb.merge(&std::fs::read(&a.paths.vault).unwrap(), "pw", None, 30)
-        .unwrap();
+    vb.merge(&std::fs::read(&a.paths.vault).unwrap(), 30).unwrap();
     let (w1, w2) = (vb.vault_named("W1").unwrap(), vb.vault_named("W2").unwrap());
     let both: Vec<Entry> = vb
         .items()
@@ -1781,8 +1705,7 @@ fn two_items_moved_into_two_vaults_never_share_an_id() {
     vb.move_item(&second, &w2, 32).unwrap();
     drop(vb);
     let mut va = open(&a, &sk);
-    va.merge(&std::fs::read(&b.paths.vault).unwrap(), "pw", None, 40)
-        .unwrap();
+    va.merge(&std::fs::read(&b.paths.vault).unwrap(), 40).unwrap();
     let xs: Vec<Entry> = va
         .items()
         .unwrap()
@@ -1812,7 +1735,7 @@ fn a_vault_taken_over_with_damaged_attachment_content_is_refused() {
     drop(vb);
     let mut va = open(&a, &sk);
     let before = std::fs::read(&a.paths.vault).unwrap();
-    let r = va.merge(&std::fs::read(&b.paths.vault).unwrap(), "pw", None, 10);
+    let r = va.merge(&std::fs::read(&b.paths.vault).unwrap(), 10);
     assert!(matches!(r, Err(VaultError::AttachmentCorrupt)), "{:?}", r.map(|_| ()));
     assert_eq!(std::fs::read(&a.paths.vault).unwrap(), before);
 }
@@ -1833,8 +1756,7 @@ fn a_pointer_here_stays_on_the_item_kept_here_when_moved_there() {
     drop(vb);
     let mut va = open(&a, &sk);
     edit(&mut va, "X", 7, |i| set(i, "x", "here"));
-    va.merge(&std::fs::read(&b.paths.vault).unwrap(), "pw", None, 10)
-        .unwrap();
+    va.merge(&std::fs::read(&b.paths.vault).unwrap(), 10).unwrap();
     let p = va.find("Pointer").unwrap();
     let r = va.resolve(&p.id, &p.item, p.item.field("to").unwrap()).unwrap();
     assert_eq!(r.value.as_str(), "here", "the unchanged pointer keeps its target here");
@@ -1851,9 +1773,7 @@ fn reported_ids_are_the_ids_the_items_have_afterwards() {
     vb.move_item(&x, &fresh_vault, 31).unwrap();
     drop(vb);
     let mut va = open(&a, &sk);
-    let r = va
-        .merge(&std::fs::read(&b.paths.vault).unwrap(), "pw", None, 40)
-        .unwrap();
+    let r = va.merge(&std::fs::read(&b.paths.vault).unwrap(), 40).unwrap();
     drop(va);
     let va = open(&a, &sk);
     for id in r.added.iter().chain(&r.conflicts).chain(&r.updated).chain(&r.merged) {
@@ -1888,8 +1808,7 @@ fn a_pointer_kept_here_against_its_deletion_there_keeps_its_target() {
     let mut va = open(&a, &sk);
     edit(&mut va, "X", 9, |i| set(i, "x", "here"));
     edit(&mut va, "Pointer", 9, |i| set(i, "note", "kept"));
-    va.merge(&std::fs::read(&b.paths.vault).unwrap(), "pw", None, 10)
-        .unwrap();
+    va.merge(&std::fs::read(&b.paths.vault).unwrap(), 10).unwrap();
     let p = va.find("Pointer").unwrap();
     let r = va.resolve(&p.id, &p.item, p.item.field("to").unwrap()).unwrap();
     assert_eq!(r.value.as_str(), "here");
@@ -1914,7 +1833,7 @@ fn an_unreadable_item_in_a_vault_taken_over_never_shares_an_id() {
     drop(va);
     let before = std::fs::read(&a.paths.vault).unwrap();
     let mut va = open(&a, &sk);
-    let r = va.merge(&std::fs::read(&b.paths.vault).unwrap(), "pw", None, 10);
+    let r = va.merge(&std::fs::read(&b.paths.vault).unwrap(), 10);
     assert!(matches!(r, Err(VaultError::State(_))), "{r:?}");
     drop(va);
     assert_eq!(std::fs::read(&a.paths.vault).unwrap(), before, "nothing written");
@@ -1927,8 +1846,7 @@ fn a_pointer_here_follows_an_adopted_item_re_keyed_off_a_gone_alias() {
         add(v, "X", &[("x", "1")]);
     });
     let mut vb = open(&b, &sk);
-    vb.merge(&std::fs::read(&a.paths.vault).unwrap(), "pw", None, 30)
-        .unwrap();
+    vb.merge(&std::fs::read(&a.paths.vault).unwrap(), 30).unwrap();
     // B moves both into a new vault and purges Y (A's id) there.
     let fresh_vault = vb.create_named_vault("New", 31).unwrap();
     let y_id = open(&a, &sk).find("X").unwrap().id;
@@ -1952,8 +1870,7 @@ fn a_pointer_here_follows_an_adopted_item_re_keyed_off_a_gone_alias() {
     let y = va.find("X").unwrap();
     let y = va.trash(&y, 36).unwrap();
     va.purge(&y, 37).unwrap();
-    va.merge(&std::fs::read(&b.paths.vault).unwrap(), "pw", None, 40)
-        .unwrap();
+    va.merge(&std::fs::read(&b.paths.vault).unwrap(), 40).unwrap();
     let xs: Vec<Entry> = va
         .items()
         .unwrap()
@@ -1976,8 +1893,7 @@ fn an_item_deleted_there_keeps_its_id_from_a_mapped_item() {
     });
     let y_id = open(&a, &sk).find("X").unwrap().id;
     let mut vb = open(&b, &sk);
-    vb.merge(&std::fs::read(&a.paths.vault).unwrap(), "pw", None, 30)
-        .unwrap();
+    vb.merge(&std::fs::read(&a.paths.vault).unwrap(), 30).unwrap();
     // B purges Y and edits X: X (mapped onto Y by A's earlier merge) must not land on Y.
     for e in vb.items().unwrap().into_iter().filter(|e| e.item.title == "X") {
         if e.id == y_id {
@@ -1991,8 +1907,7 @@ fn an_item_deleted_there_keeps_its_id_from_a_mapped_item() {
     }
     drop(vb);
     let mut va = open(&a, &sk);
-    va.merge(&std::fs::read(&b.paths.vault).unwrap(), "pw", None, 40)
-        .unwrap();
+    va.merge(&std::fs::read(&b.paths.vault).unwrap(), 40).unwrap();
     let xs: Vec<Entry> = va
         .items()
         .unwrap()
@@ -2014,8 +1929,7 @@ fn a_stale_mapped_deletion_never_removes_the_item_kept_under_that_id() {
     });
     let y_id = open(&a, &sk).find("X").unwrap().id;
     let mut vb = open(&b, &sk);
-    vb.merge(&std::fs::read(&a.paths.vault).unwrap(), "pw", None, 30)
-        .unwrap();
+    vb.merge(&std::fs::read(&a.paths.vault).unwrap(), 30).unwrap();
     // B purges X (which A's earlier merge maps onto Y) and edits Y.
     for e in vb.items().unwrap().into_iter().filter(|e| e.item.title == "X") {
         if e.id == y_id {
@@ -2029,8 +1943,7 @@ fn a_stale_mapped_deletion_never_removes_the_item_kept_under_that_id() {
     }
     drop(vb);
     let mut va = open(&a, &sk);
-    va.merge(&std::fs::read(&b.paths.vault).unwrap(), "pw", None, 40)
-        .unwrap();
+    va.merge(&std::fs::read(&b.paths.vault).unwrap(), 40).unwrap();
     let xs: Vec<Entry> = va
         .items()
         .unwrap()
@@ -2074,8 +1987,7 @@ fn their_losing_version_keeps_its_pointers_to_where_they_lead_here() {
         set(i, "n", "here");
         i.updated = 8;
     });
-    va.merge(&std::fs::read(&b.paths.vault).unwrap(), "pw", None, 10)
-        .unwrap();
+    va.merge(&std::fs::read(&b.paths.vault).unwrap(), 10).unwrap();
     let moved = va
         .items()
         .unwrap()

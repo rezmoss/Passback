@@ -165,6 +165,81 @@ impl Account {
         Ok(Self { header, ak, identity })
     }
 
+    /// Unlock another copy of this account's header (an older copy of the file, a
+    /// backup) with the account key already unlocked here, whatever password that copy
+    /// is protected by. Checks the same things as [`Account::unlock`] after the unlock
+    /// key: same account, header MAC, identity matches the public keys. Returns the
+    /// account as that header describes it.
+    pub fn unlock_with(&self, header_bytes: &[u8], mac: &[u8; 32]) -> Result<Self> {
+        let header = Header::decode(header_bytes)?;
+        if header.account_id() != self.account_id() {
+            return Err(FormatError::OtherAccount);
+        }
+        let ak = self.ak.duplicate();
+        if !bool::from(header_mac(&ak, header_bytes).ct_eq(mac)) {
+            return Err(FormatError::HeaderTampered);
+        }
+        let identity = ak.open_identity(&header.unlock.account_id, &header.sealed_identity)?;
+        if identity.kem.public().as_bytes() != header.kem_pk || identity.sign.public().as_bytes() != header.sig_pk {
+            return Err(FormatError::HeaderTampered);
+        }
+        Ok(Self { header, ak, identity })
+    }
+
+    /// Check that `factors` unlock this account's header (for a session that is
+    /// already unlocked and must confirm the user before a sensitive step).
+    pub fn check_factors(&self, factors: &[Factor<'_>]) -> Result<()> {
+        if mask_of(factors) != self.header.factors {
+            return Err(passback_crypto::Error::Factors("factor set does not match this vault").into());
+        }
+        let uk = derive_unlock_key(&self.header.unlock, factors)?;
+        let ak = AccountKey::unwrap(&uk, &self.header.unlock.account_id, &self.header.wrapped_account_key)?;
+        if !bool::from(ak.key().expose().ct_eq(self.ak.key().expose())) {
+            return Err(passback_crypto::Error::Decrypt.into());
+        }
+        Ok(())
+    }
+
+    /// A second handle to this account (same header and keys).
+    pub fn duplicate(&self) -> Result<Self> {
+        let ak = self.ak.duplicate();
+        let identity = ak.open_identity(self.account_id(), &self.header.sealed_identity)?;
+        Ok(Self {
+            header: self.header.clone(),
+            ak,
+            identity,
+        })
+    }
+
+    /// Protect the account with new unlock factors and KDF parameters (change of
+    /// password, KDF upgrade). The account key, identity and account id stay the same,
+    /// so items, signatures and device state are untouched; a fresh salt is drawn, and
+    /// the account key is wrapped under the new unlock key. Only the header changes.
+    pub fn rekey(&mut self, factors: &[Factor<'_>], kdf: KdfParams) -> Result<()> {
+        kdf.validate()?;
+        let unlock = UnlockParams {
+            account_id: self.header.unlock.account_id,
+            salt: passback_crypto::rand::array()?,
+            kdf,
+        };
+        let uk = derive_unlock_key(&unlock, factors)?;
+        let wrapped = self.ak.wrap(&uk, &unlock.account_id)?;
+        // Nothing changes unless every step above succeeded.
+        self.header.factors = mask_of(factors);
+        self.header.unlock = unlock;
+        self.header.wrapped_account_key = wrapped;
+        Ok(())
+    }
+
+    /// True if `other` is this same account with the same keys (it may be protected by
+    /// other factors).
+    pub fn same_keys(&self, other: &Account) -> bool {
+        self.account_id() == other.account_id()
+            && bool::from(self.ak.key().expose().ct_eq(other.ak.key().expose()))
+            && self.header.kem_pk == other.header.kem_pk
+            && self.header.sig_pk == other.header.sig_pk
+    }
+
     /// Header.
     pub fn header(&self) -> &Header {
         &self.header

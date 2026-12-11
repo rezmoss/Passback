@@ -20,6 +20,7 @@ macro_rules! note {
 static ALLOC: passback_harden::alloc::ZeroizeOnFree = passback_harden::alloc::ZeroizeOnFree::system();
 
 mod build_info;
+mod shell;
 mod vault_cmd;
 
 #[derive(Parser)]
@@ -51,6 +52,13 @@ enum Cmd {
     Security,
     /// Print the SHA-256 of this executable, to compare with the published release checksums.
     SelfHash,
+    /// Unlock once and run commands until `exit`; the vault locks again after a while
+    /// without use (default 5 minutes).
+    Shell {
+        /// Lock after this many seconds without use (1 to 86400).
+        #[arg(long, value_name = "SECONDS", default_value_t = 300, value_parser = clap::value_parser!(u64).range(1..=86_400))]
+        lock_after: u64,
+    },
     /// Measure Argon2id on this machine and suggest parameters.
     BenchKdf {
         /// Memory in MiB.
@@ -96,6 +104,8 @@ struct Security {
     secure_memory_locked: bool,
     network: &'static str,
     telemetry: &'static str,
+    /// Portable mode: vault and device state sit next to the binary.
+    portable: bool,
     suite: Suite,
 }
 
@@ -136,17 +146,30 @@ fn run(cli: Cli, hardening: passback_harden::Report, selftest: fn() -> passback_
         note!("passback: {e}. This binary is not safe to use.");
         return ExitCode::from(70);
     }
+    if let Cmd::Shell { lock_after } = cli.cmd {
+        return shell::run(cli.vault, std::time::Duration::from_secs(lock_after), &hardening);
+    }
+    execute(cli, &hardening)
+}
 
+/// Print a vault command's failure; its exit code.
+fn report_failure(f: &vault_cmd::Failure) -> ExitCode {
+    // Messages can quote vault text (titles, a query): escaped like any other vault
+    // text shown on the terminal.
+    note!("passback: {}", vault_cmd::line(&f.message));
+    for d in &f.details {
+        note!("  {}", vault_cmd::line(d));
+    }
+    ExitCode::from(f.code)
+}
+
+/// Run one command (from the command line, or a line typed in `shell`).
+fn execute(cli: Cli, hardening: &passback_harden::Report) -> ExitCode {
     match cli.cmd {
+        Cmd::Shell { .. } => return ExitCode::from(2),
         Cmd::Vault(cmd) => {
             if let Err(f) = vault_cmd::run(*cmd, &cli.vault, cli.json) {
-                // Messages can quote vault text (titles, a query): escaped like any
-                // other vault text shown on the terminal.
-                note!("passback: {}", vault_cmd::line(&f.message));
-                for d in &f.details {
-                    note!("  {}", vault_cmd::line(d));
-                }
-                return ExitCode::from(f.code);
+                return report_failure(&f);
             }
         }
         Cmd::Version => {
@@ -166,11 +189,16 @@ fn run(cli: Cli, hardening: passback_harden::Report, selftest: fn() -> passback_
             let locked = passback_harden::SecureBuf::new(32).map(|b| b.locked()).unwrap_or(false);
             let s = Security {
                 selftest: "passed",
-                hardening_applied: hardening.applied,
-                hardening_missing: hardening.missing,
+                hardening_applied: hardening.applied.clone(),
+                hardening_missing: hardening.missing.clone(),
                 secure_memory_locked: locked,
                 network: build_info::NETWORK,
                 telemetry: "none",
+                portable: passback_vault::paths::Paths::resolve(
+                    cli.vault.vault.as_deref(),
+                    &passback_vault::paths::Env::from_process(),
+                )
+                .is_ok_and(|p| p.portable),
                 suite: suite(),
             };
             emit(cli.json, &s, |s, o| {
@@ -192,6 +220,13 @@ fn run(cli: Cli, hardening: passback_harden::Report, selftest: fn() -> passback_
                 );
                 line_to!(o, "network:     {}", s.network);
                 line_to!(o, "telemetry:   {}", s.telemetry);
+                if s.portable {
+                    line_to!(
+                        o,
+                        "storage:     portable (vault and device state next to the binary: whoever has the \
+                         folder has both, so rollback protection is weaker)"
+                    );
+                }
                 line_to!(
                     o,
                     "suite {}:     {} | {} | {} | {}",

@@ -19,6 +19,7 @@
 #![deny(missing_docs)]
 
 pub mod attachments;
+pub mod backups;
 pub mod device;
 mod fsutil;
 pub mod generate;
@@ -42,7 +43,7 @@ use passback_crypto::{kdf::KdfParams, keys::Id, secret_key::SecretKey, unlock::F
 use passback_format::{
     FormatError,
     commit::{Checkpoint, VaultState},
-    file::{VaultFile, factor_mask, peek},
+    file::{VaultFile, check_checkpoints, factor_mask, peek},
 };
 use zeroize::Zeroizing;
 
@@ -100,6 +101,9 @@ pub enum VaultError {
     /// No such vault.
     #[error("no such vault")]
     NoSuchVault,
+    /// No such backup.
+    #[error("no such backup; `passback backup list` shows them")]
+    NoSuchBackup,
     /// No item matches.
     #[error("no item matches {0:?}")]
     NoSuchItem(String),
@@ -157,6 +161,7 @@ impl VaultError {
             }
             VaultError::NotInitialized(_)
             | VaultError::NoSuchVault
+            | VaultError::NoSuchBackup
             | VaultError::NoSuchItem(_)
             | VaultError::NoSuchVersion(_) => ErrorKind::NotFound,
             _ => ErrorKind::Other,
@@ -206,6 +211,8 @@ pub struct Vault {
     secret_key: Option<SecretKey>,
     _lock: File,
     poisoned: bool,
+    /// The file was written since it was opened or last backed up.
+    wrote: bool,
     #[cfg(test)]
     crash_before_checkpoint: bool,
 }
@@ -229,6 +236,69 @@ fn factors<'a>(password: &'a str, sk: Option<&'a SecretKey>, key_file: Option<&'
     f
 }
 
+/// The public header of the vault at `paths` (KDF parameters, factors), read
+/// without unlocking.
+pub fn read_header(paths: &Paths) -> Result<passback_format::account::Header> {
+    let paths = paths.prepare(false)?;
+    backups::header_of(&paths.vault, true)
+}
+
+/// Unlock a vault file's account (header MAC, identity, file signature; the body
+/// isn't checked yet). The Secret Key is the one given, else this device's. Returns
+/// it with whether it was given.
+fn unlock_file<'b>(
+    bytes: &'b [u8],
+    unlock: Unlock<'_>,
+    device: &DeviceState,
+) -> Result<(passback_format::file::Unlocked<'b>, Option<SecretKey>, bool)> {
+    let (sk, provided) = pick_secret_key(bytes, unlock.secret_key, device)?;
+    match VaultFile::unlock(bytes, &factors(unlock.password, sk.as_ref(), unlock.key_file)) {
+        Ok(u) => Ok((u, sk, provided)),
+        Err(e) => Err(auth_error(e)),
+    }
+}
+
+/// [`unlock_file`] for the header alone (MAC and identity checked; the body and the
+/// file signature are not): for recovering a file whose body is damaged.
+fn unlock_header(
+    bytes: &[u8],
+    unlock: Unlock<'_>,
+    device: &DeviceState,
+) -> Result<(passback_format::account::Account, Option<SecretKey>)> {
+    let (sk, _) = pick_secret_key(bytes, unlock.secret_key, device)?;
+    match passback_format::file::unlock_header(bytes, &factors(unlock.password, sk.as_ref(), unlock.key_file)) {
+        Ok(a) => Ok((a, sk)),
+        Err(e) => Err(auth_error(e)),
+    }
+}
+
+/// The Secret Key to unlock `bytes` with: the one given, else this device's; and
+/// whether it was given.
+fn pick_secret_key(bytes: &[u8], given: Option<SecretKey>, device: &DeviceState) -> Result<(Option<SecretKey>, bool)> {
+    let header = peek(bytes)?;
+    let provided = given.is_some();
+    let needs_sk = header.factors & factor_mask::SECRET_KEY != 0;
+    let sk = given
+        .or_else(|| device.secret_key(header.account_id()))
+        .filter(|_| needs_sk);
+    if provided && !needs_sk {
+        return Err(VaultError::SecretKeyNotUsed);
+    }
+    if needs_sk && sk.is_none() {
+        return Err(VaultError::NeedSecretKey);
+    }
+    Ok((sk, provided))
+}
+
+fn auth_error(e: FormatError) -> VaultError {
+    match e {
+        FormatError::Crypto(passback_crypto::Error::Decrypt | passback_crypto::Error::Factors(_)) => {
+            VaultError::WrongFactors
+        }
+        e => e.into(),
+    }
+}
+
 /// Take the vault's exclusive lock (`<vault>.lock`), failing fast if it's held.
 fn lock(paths: &Paths) -> Result<File> {
     // `paths` are prepared (`Paths::prepare`): the real location, resolved once, so
@@ -236,12 +306,30 @@ fn lock(paths: &Paths) -> Result<File> {
     let mut name = paths.vault.clone().into_os_string();
     name.push(".lock");
     let f = passback_harden::fs::open_lock_private(&PathBuf::from(name))?;
-    match f.try_lock() {
+    #[cfg_attr(not(test), allow(unused_mut))]
+    let mut held = f.try_lock();
+    // Unit tests only: another test spawning a child process copies every open
+    // descriptor into it until its exec (Linux `posix_spawn` is a vfork-style clone),
+    // so a lock this test just dropped can stay held for that moment. Retry briefly
+    // instead of failing; a lock held for real is still `Busy`.
+    #[cfg(test)]
+    {
+        let started = std::time::Instant::now();
+        while matches!(held, Err(std::fs::TryLockError::WouldBlock)) && started.elapsed() < TEST_LOCK_RETRY {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            held = f.try_lock();
+        }
+    }
+    match held {
         Ok(()) => Ok(f),
         Err(std::fs::TryLockError::WouldBlock) => Err(VaultError::Busy),
         Err(std::fs::TryLockError::Error(e)) => Err(e.into()),
     }
 }
+
+/// How long unit tests retry a held vault lock (see [`lock`]).
+#[cfg(test)]
+const TEST_LOCK_RETRY: std::time::Duration = std::time::Duration::from_millis(500);
 
 impl Vault {
     /// Create a new vault file with one empty vault. Returns the Secret Key, which the
@@ -280,6 +368,7 @@ impl Vault {
             secret_key: sk.as_ref().map(copy_key),
             _lock: lock,
             poisoned: false,
+            wrote: false,
             #[cfg(test)]
             crash_before_checkpoint: false,
         };
@@ -315,37 +404,26 @@ impl Vault {
             }
             Err(e) => return Err(e.into()),
         };
-        let header = peek(&bytes)?;
-        let account_id = *header.account_id();
-
         let device = DeviceState::load(paths.device.clone())?;
-        let provided = unlock.secret_key.is_some();
-        let needs_sk = header.factors & factor_mask::SECRET_KEY != 0;
-        let sk = unlock
-            .secret_key
-            .or_else(|| device.secret_key(&account_id))
-            .filter(|_| needs_sk);
-        if provided && !needs_sk {
-            return Err(VaultError::SecretKeyNotUsed);
-        }
-        if needs_sk && sk.is_none() {
-            return Err(VaultError::NeedSecretKey);
-        }
-        let unlocked = match VaultFile::unlock(&bytes, &factors(unlock.password, sk.as_ref(), unlock.key_file)) {
-            Ok(u) => u,
-            Err(FormatError::Crypto(passback_crypto::Error::Decrypt | passback_crypto::Error::Factors(_))) => {
-                return Err(VaultError::WrongFactors);
-            }
-            Err(e) => return Err(e.into()),
-        };
+        let (unlocked, sk, provided) = unlock_file(&bytes, unlock, &device)?;
+        let account_id = *unlocked.account().account_id();
         let known = device.account(&account_id, unlocked.account().account_key())?;
         let had_entry = known.is_some();
-        let known_cps = known.map(|s| s.checkpoints).unwrap_or_default();
-        let opened = unlocked.verify(&known_cps)?;
+        let (known_cps, pending) = known.map(|s| (s.checkpoints, s.pending)).unwrap_or_default();
+        let file = unlocked.verify(&BTreeMap::new())?.file;
+        let states = || file.vaults().iter().map(|v| v.state());
+        // A restore stopped midway (see `backups::Rewind::commit`): the restored file
+        // matches the pending checkpoints, which then become the checkpoints.
+        let (first_use, promote) = match check_checkpoints(states(), &known_cps) {
+            Ok(f) => (f, false),
+            Err(e) => match pending.as_ref().map(|p| check_checkpoints(states(), p)) {
+                Some(Ok(f)) => (f, true),
+                _ => return Err(e.into()),
+            },
+        };
 
-        let current = opened.file.checkpoints();
-        let mut notices: Vec<Notice> = opened
-            .first_use
+        let current = file.checkpoints();
+        let mut notices: Vec<Notice> = first_use
             .iter()
             .map(|id| Notice::FirstUse {
                 vault: *id,
@@ -360,24 +438,41 @@ impl Vault {
             .any(|(id, cp)| known_cps.get(id).map(|k| k.seq) != Some(cp.seq));
         let mut v = Self {
             paths,
-            file: opened.file,
+            file,
             device,
             secret_key: sk,
             _lock: lock,
             poisoned: false,
+            wrote: false,
             #[cfg(test)]
             crash_before_checkpoint: false,
         };
-        if !had_entry || advanced || provided {
+        if promote {
+            let state = AccountState {
+                secret_key: v.secret_key.as_ref().map(copy_key),
+                checkpoints: current,
+                pending: None,
+            };
+            let account = v.file.account();
+            v.device
+                .rewind_account(account.account_id(), account.account_key(), &state)?;
+        } else if !had_entry || advanced || provided {
             v.save_checkpoints()?;
         }
         Ok((v, notices))
     }
 
     fn save_checkpoints(&mut self) -> Result<()> {
+        self.save_checkpoints_with(true)
+    }
+
+    /// `carry_pending`: keep an unfinished restore's pending state (false after a
+    /// password or KDF change: the file it would accept has the old password).
+    fn save_checkpoints_with(&mut self, carry_pending: bool) -> Result<()> {
         let state = AccountState {
             secret_key: self.secret_key.as_ref().map(copy_key),
             checkpoints: self.file.checkpoints(),
+            pending: None,
         };
         let account = self.file.account();
         let file = &self.file;
@@ -387,22 +482,36 @@ impl Vault {
                 .find(|v| v.id() == &cp.vault_id)
                 .is_some_and(|v| cp.check(v.state()).is_ok())
         };
-        self.device
-            .commit_account(account.account_id(), account.account_key(), &state, &in_history)?;
+        if carry_pending {
+            self.device
+                .commit_account(account.account_id(), account.account_key(), &state, &in_history)?;
+        } else {
+            self.device.commit_account_dropping_pending(
+                account.account_id(),
+                account.account_key(),
+                &state,
+                &in_history,
+            )?;
+        }
         Ok(())
     }
 
     /// Persist the in-memory file: atomic file write first, then the checkpoint.
     /// Any failure poisons the handle: the in-memory change may or may not be on disk.
     fn persist(&mut self) -> Result<()> {
+        self.persist_with(true)
+    }
+
+    fn persist_with(&mut self, carry_pending: bool) -> Result<()> {
         self.poisoned = true;
         fsutil::write_atomic(&self.paths.vault, &self.file.to_bytes()?)?;
         #[cfg(test)]
         if self.crash_before_checkpoint {
             return Err(VaultError::SimulatedCrash);
         }
-        self.save_checkpoints()?;
+        self.save_checkpoints_with(carry_pending)?;
         self.poisoned = false;
+        self.wrote = true;
         Ok(())
     }
 
@@ -442,6 +551,62 @@ impl Vault {
     /// Checkpoint of each vault as currently verified.
     pub fn checkpoints(&self) -> BTreeMap<Id, Checkpoint> {
         self.file.checkpoints()
+    }
+
+    /// Check the master password (and key file) against the vault as it is protected
+    /// now, for a session that stays unlocked and must confirm the user before a
+    /// sensitive step (showing the Secret Key, changing the password).
+    pub fn check_password(&self, password: &str, key_file: Option<&[u8]>) -> Result<()> {
+        self.usable()?;
+        match self
+            .file
+            .account()
+            .check_factors(&factors(password, self.secret_key.as_ref(), key_file))
+        {
+            Ok(()) => Ok(()),
+            Err(FormatError::Crypto(passback_crypto::Error::Decrypt | passback_crypto::Error::Factors(_))) => {
+                Err(VaultError::WrongFactors)
+            }
+            Err(e) => Err(e.into()),
+        }
+    }
+
+    /// Protect the vault with a new master password and/or KDF parameters. The Secret
+    /// Key and key file stay as they are (`key_file` must be the one the vault uses).
+    /// Only the header changes, plus one signed commit (the default vault's metadata
+    /// record, rewritten unchanged): it moves every device's checkpoint past the files
+    /// that still open with the old password, so a device that has seen the change
+    /// refuses those as a rollback. Copies of the file made before (backups, synced
+    /// copies) keep the old password; see [`Vault::reprotect_backups`].
+    pub fn change_unlock(
+        &mut self,
+        password: &str,
+        key_file: Option<&[u8]>,
+        kdf: KdfParams,
+        now_ms: u64,
+    ) -> Result<()> {
+        self.usable()?;
+        kdf.validate()?;
+        let mask = passback_format::account::mask_of(&factors(password, self.secret_key.as_ref(), key_file));
+        if mask != self.file.header().factors {
+            return Err(VaultError::State("the key file must stay the same"));
+        }
+        let vault = self.default_vault()?;
+        let meta = match self.file.get(&vault, &items::META_ITEM)? {
+            Some(b) => b,
+            None => Zeroizing::new(br#"{"v":1}"#.to_vec()),
+        };
+        // Cancel any unfinished restore first, durably, before a file under the new
+        // password exists: whatever stops this midway, no restored file under the old
+        // password can be accepted afterwards.
+        self.save_checkpoints_with(false)?;
+        // From here a failure may leave the in-memory file half changed.
+        self.poisoned = true;
+        let sk = self.secret_key.as_ref().map(copy_key);
+        self.file.rekey(&factors(password, sk.as_ref(), key_file), kdf)?;
+        self.file
+            .put(&vault, &items::META_ITEM, &meta, self.device.device_id(), now_ms)?;
+        self.persist_with(false)
     }
 
     /// Add an empty vault.
