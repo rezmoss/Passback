@@ -93,6 +93,13 @@ impl Identity {
 }
 
 impl AccountKey {
+    /// A second handle to the same key (each is zeroized on drop). Needed when one
+    /// unlocked account opens another copy of its own file, which doesn't hold the
+    /// same password.
+    pub fn duplicate(&self) -> Self {
+        Self(Key32::from_bytes(*self.0.expose()))
+    }
+
     /// Wrap with the unlock key.
     pub fn wrap(&self, unlock: &Key32, account_id: &Id) -> Result<SealedBox> {
         aead::seal(unlock, "account-key", &ids(&[account_id]), self.0.expose())

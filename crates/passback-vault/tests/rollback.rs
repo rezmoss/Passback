@@ -197,7 +197,7 @@ fn edited_or_partly_removed_device_state_is_refused() {
     assert!(matches!(e, VaultError::Device(DeviceError::Tampered)));
     assert_eq!(e.kind(), ErrorKind::Integrity);
 
-    // Garbage: corrupt, with a pointer to `device reset`.
+    // Garbage: corrupt (the message says to move it aside).
     std::fs::write(&paths.device, b"not json").unwrap();
     assert!(matches!(
         open(&paths).err().unwrap(),

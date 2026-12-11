@@ -736,23 +736,20 @@ fn is_deleted_meta(m: &Value) -> bool {
 
 impl Vault {
     /// Merge another copy of this vault file into this one (see the module doc). The
-    /// other copy must belong to the same account; it is opened with this vault's
-    /// Secret Key and the given password and key file, and fully verified.
-    pub fn merge(&mut self, other: &[u8], password: &str, key_file: Option<&[u8]>, now_ms: u64) -> Result<MergeReport> {
+    /// other copy must belong to the same account. It is opened with this account's
+    /// key, so it may be protected by another password (one changed since, on either
+    /// side), and fully verified.
+    pub fn merge(&mut self, other: &[u8], now_ms: u64) -> Result<MergeReport> {
         self.usable()?;
-        let sk = self.secret_key.as_ref().map(crate::copy_key);
-        let unlocked = match VaultFile::unlock(other, &crate::factors(password, sk.as_ref(), key_file)) {
+        let unlocked = match VaultFile::unlock_with(other, self.file.account()) {
             Ok(u) => u,
-            Err(FormatError::Crypto(passback_crypto::Error::Decrypt | passback_crypto::Error::Factors(_))) => {
-                return Err(VaultError::WrongFactors);
+            Err(FormatError::OtherAccount) => {
+                return Err(VaultError::State(
+                    "that file is another vault, not a copy of this one; use `import passback` for an export",
+                ));
             }
             Err(e) => return Err(e.into()),
         };
-        if unlocked.account().account_id() != self.file.account().account_id() {
-            return Err(VaultError::State(
-                "that file is another vault, not a copy of this one; use `import passback` for an export",
-            ));
-        }
         let theirs = unlocked.verify(&BTreeMap::new())?.file;
         let mut report = MergeReport::default();
         let shared: Vec<Id> = theirs

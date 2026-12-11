@@ -282,6 +282,31 @@ pub enum VaultCmd {
         #[arg(value_name = "FILE")]
         file: PathBuf,
     },
+    /// Change the master password. The Secret Key and key file stay. Backups in the
+    /// vault's backups folder are moved to the new password too; other copies of the
+    /// file keep the old one.
+    ChangePassword,
+    /// Show or raise the vault's Argon2id parameters.
+    #[command(subcommand)]
+    Kdf(account::KdfCmd),
+    /// Backups of the vault file. One is made automatically after every command that
+    /// changes the vault; the newest 10 are kept, plus the newest of each of the last
+    /// 30 days.
+    #[command(subcommand)]
+    Backup(account::BackupCmd),
+    /// This device's state for the vault (rollback checkpoints).
+    #[command(subcommand)]
+    Device(account::DeviceCmd),
+    /// The vault's Secret Key.
+    #[command(name = "secret-key", subcommand)]
+    SecretKey(account::SecretKeyCmd),
+    /// Write an emergency kit: the Secret Key and what else you need to open the vault
+    /// on a new device, to print and keep offline.
+    EmergencyKit {
+        /// A new file (owner-only, never overwritten), or `-` for stdout.
+        #[arg(long, value_name = "FILE")]
+        out: PathBuf,
+    },
 }
 
 /// `vault` subcommands.
@@ -519,6 +544,16 @@ impl From<VaultError> for Failure {
         };
         let details = match &e {
             VaultError::Ambiguous(list) => list.clone(),
+            VaultError::Integrity(
+                passback_format::FormatError::Rollback { .. }
+                | passback_format::FormatError::Fork(_)
+                | passback_format::FormatError::VaultMissing(_),
+            )
+            | VaultError::Device(passback_vault::device::DeviceError::Tampered) => vec![
+                "if you restored a backup of this vault on purpose (here or on another device), \
+                 `passback device reset` makes this device trust the vault as it is now"
+                    .into(),
+            ],
             _ => vec![],
         };
         Self {
@@ -752,45 +787,136 @@ fn secret_key_file(args: &VaultArgs) -> Res<Option<SecretKey>> {
     SecretKey::parse(text.trim()).map(Some).map_err(|_| bad_secret_key())
 }
 
-fn open(args: &VaultArgs, input: &mut Input) -> Res<Vault> {
-    Ok(open_keeping(args, input)?.0)
+/// An unlocked vault, for one command. When the command is done (dropped), a
+/// vault it changed is backed up; inside `shell` the vault then goes back to the
+/// session instead of being locked.
+pub(crate) struct Held(Option<Vault>);
+
+impl std::ops::Deref for Held {
+    type Target = Vault;
+    fn deref(&self) -> &Vault {
+        self.0.as_ref().expect("held until dropped")
+    }
 }
 
-/// [`open`], also returning the master password and key file (to open another copy
-/// of the same vault, for `merge`).
+impl std::ops::DerefMut for Held {
+    fn deref_mut(&mut self) -> &mut Vault {
+        self.0.as_mut().expect("held until dropped")
+    }
+}
+
+impl Drop for Held {
+    fn drop(&mut self) {
+        let Some(mut v) = self.0.take() else { return };
+        if v.changed()
+            && let Err(e) = v.backup(now_ms())
+        {
+            note!(
+                "passback: warning: the change is saved, but backing up the vault failed: {}",
+                line(&e.to_string())
+            );
+        }
+        crate::shell::give_back(v);
+    }
+}
+
+fn open(args: &VaultArgs, input: &mut Input) -> Res<Held> {
+    if let Some(v) = crate::shell::take() {
+        return Ok(Held(Some(v)));
+    }
+    Ok(Held(Some(unlock(args, input)?.0)))
+}
+
+/// [`open`] for a sensitive step (show the Secret Key, change the password): the
+/// master password is always asked for and checked, even in a `shell` session that
+/// is already unlocked. Returns it with the key file.
 #[allow(clippy::type_complexity)]
-fn open_keeping(args: &VaultArgs, input: &mut Input) -> Res<(Vault, Zeroizing<String>, Option<Zeroizing<Vec<u8>>>)> {
-    let paths = paths(args, false)?;
-    let kf = key_file(args)?;
-    let given = secret_key_file(args)?;
-    let password = input.secret("Master password: ")?;
-    let unlock = |sk| Unlock {
-        password: &password,
-        key_file: kf.as_deref().map(|v| v.as_slice()),
-        secret_key: sk,
-    };
-    let (vault, notices) = match Vault::open(paths.clone(), unlock(given)) {
-        Err(VaultError::NeedSecretKey) if input.stdin.is_some() => {
-            return Err(Failure {
+fn open_confirmed(args: &VaultArgs, input: &mut Input) -> Res<(Held, Zeroizing<String>, Option<Zeroizing<Vec<u8>>>)> {
+    if let Some(v) = crate::shell::take() {
+        let v = Held(Some(v));
+        let kf = key_file(args)?;
+        let password = input.secret("Master password: ")?;
+        v.check_password(&password, kf.as_deref().map(|k| k.as_slice()))?;
+        return Ok((v, password, kf));
+    }
+    let (v, password, kf) = unlock(args, input)?;
+    Ok((Held(Some(v)), password, kf))
+}
+
+/// The unlock inputs a command uses (key file, Secret Key file, master password).
+struct Factors {
+    paths: Paths,
+    key_file: Option<Zeroizing<Vec<u8>>>,
+    secret_key: Option<SecretKey>,
+    password: Zeroizing<String>,
+}
+
+impl Factors {
+    fn read(args: &VaultArgs, input: &mut Input, init: bool) -> Res<Self> {
+        Ok(Self {
+            paths: paths(args, init)?,
+            key_file: key_file(args)?,
+            secret_key: secret_key_file(args)?,
+            password: input.secret("Master password: ")?,
+        })
+    }
+
+    fn unlock(&self, sk: Option<SecretKey>) -> Unlock<'_> {
+        Unlock {
+            password: &self.password,
+            key_file: self.key_file.as_deref().map(|v| v.as_slice()),
+            secret_key: sk,
+        }
+    }
+
+    /// Run `f` with these factors; if this device doesn't know the Secret Key, ask
+    /// for it (terminal only) and run `f` again with it.
+    fn with<T>(&mut self, input: &mut Input, f: impl Fn(&Paths, Unlock<'_>) -> passback_vault::Result<T>) -> Res<T> {
+        let given = self.secret_key.take();
+        match f(&self.paths, self.unlock(given)) {
+            Err(VaultError::NeedSecretKey) if input.stdin.is_some() => Err(Failure {
                 code: 3,
                 message: "this device doesn't know the vault's Secret Key yet: pass --secret-key-file FILE, \
                           or run without --password-stdin to type it"
                     .into(),
                 details: vec![],
-            });
+            }),
+            Err(VaultError::NeedSecretKey) => {
+                let text = input.secret("Secret Key (PB1-...): ")?;
+                let sk = SecretKey::parse(text.trim()).map_err(|_| bad_secret_key())?;
+                Ok(f(&self.paths, self.unlock(Some(sk)))?)
+            }
+            Err(VaultError::SecretKeyNotUsed) => Err(Failure::usage(VaultError::SecretKeyNotUsed.to_string())),
+            r => Ok(r?),
         }
-        Err(VaultError::NeedSecretKey) => {
-            let text = input.secret("Secret Key (PB1-...): ")?;
-            let sk = SecretKey::parse(text.trim()).map_err(|_| bad_secret_key())?;
-            Vault::open(paths, unlock(Some(sk)))?
-        }
-        Err(VaultError::SecretKeyNotUsed) => {
-            return Err(Failure::usage(VaultError::SecretKeyNotUsed.to_string()));
-        }
-        r => r?,
-    };
+    }
+}
+
+/// Unlock the vault at the start of `shell` (prompting on the terminal).
+pub(crate) fn unlock_for_shell(args: &VaultArgs) -> Res<Vault> {
+    let mut input = Input { stdin: None };
+    Ok(unlock(args, &mut input)?.0)
+}
+
+/// Commands that take the vault's lock themselves instead of using an open vault
+/// (in `shell`, the session's vault is locked before they run).
+pub(crate) fn needs_own_lock(cmd: &VaultCmd) -> bool {
+    matches!(
+        cmd,
+        VaultCmd::Backup(
+            account::BackupCmd::Create | account::BackupCmd::Delete { .. } | account::BackupCmd::Restore { .. }
+        ) | VaultCmd::Device(_)
+    )
+}
+
+/// Unlock the vault (never the shell's), also returning the master password and
+/// key file.
+#[allow(clippy::type_complexity)]
+fn unlock(args: &VaultArgs, input: &mut Input) -> Res<(Vault, Zeroizing<String>, Option<Zeroizing<Vec<u8>>>)> {
+    let mut f = Factors::read(args, input, false)?;
+    let (vault, notices) = f.with(input, |p, u| Vault::open(p.clone(), u))?;
     tell(&notices);
-    Ok((vault, password, kf))
+    Ok((vault, std::mem::take(&mut f.password), f.key_file.take()))
 }
 
 /// Write one line to stdout. A failed write (closed pipe, full disk) is exit 1,
@@ -838,6 +964,7 @@ macro_rules! say {
 }
 
 // After `say!`, which they use.
+mod account;
 mod report;
 mod transfer;
 
@@ -1527,6 +1654,12 @@ pub fn run(cmd: VaultCmd, args: &VaultArgs, json_out: bool) -> Res<()> {
         },
         VaultCmd::Export(a) => Some((transfer::export_lines(a), false)),
         VaultCmd::Import(a) => transfer::import_lines(a).map(|n| (n, false)),
+        VaultCmd::ChangePassword
+        | VaultCmd::Kdf(_)
+        | VaultCmd::Backup(_)
+        | VaultCmd::Device(_)
+        | VaultCmd::SecretKey(_)
+        | VaultCmd::EmergencyKit { .. } => account::stdin_lines(&cmd).map(|n| (n, false)),
         _ => Some((1, false)),
     };
     if matches!(cmd, VaultCmd::Init { .. }) && args.secret_key_file.is_some() {
@@ -1536,9 +1669,14 @@ pub fn run(cmd: VaultCmd, args: &VaultArgs, json_out: bool) -> Res<()> {
     }
     let Some((lines, notes)) = stdin else {
         if args.password_stdin {
-            return Err(Failure::usage(
-                "--password-stdin: this command reads nothing (add --save to keep the value in the vault)",
-            ));
+            let hint = if matches!(cmd, VaultCmd::Generate { .. }) {
+                " (add --save to keep the value in the vault)"
+            } else {
+                ""
+            };
+            return Err(Failure::usage(format!(
+                "--password-stdin: this command reads nothing{hint}"
+            )));
         }
         let mut input = Input { stdin: None };
         return run_cmd(cmd, args, json_out, &mut input);
@@ -2045,6 +2183,12 @@ fn run_cmd(cmd: VaultCmd, args: &VaultArgs, json_out: bool, input: &mut Input) -
         VaultCmd::Export(a) => transfer::export(a, args, json_out, input)?,
         VaultCmd::Import(a) => transfer::import(a, args, json_out, input)?,
         VaultCmd::Merge { file } => transfer::merge(&file, args, json_out, input)?,
+        VaultCmd::ChangePassword => account::change_password(args, json_out, input)?,
+        VaultCmd::Kdf(c) => account::kdf(c, args, json_out, input)?,
+        VaultCmd::Backup(c) => account::backup(c, args, json_out, input)?,
+        VaultCmd::Device(c) => account::device(c, args, json_out, input)?,
+        VaultCmd::SecretKey(c) => account::secret_key(c, args, json_out, input)?,
+        VaultCmd::EmergencyKit { out } => account::emergency_kit(out, args, json_out, input)?,
         VaultCmd::Rm { item } => {
             let mut v = open(args, input)?;
             let e = v.find(&item)?;
@@ -2062,6 +2206,14 @@ fn run_cmd(cmd: VaultCmd, args: &VaultArgs, json_out: bool, input: &mut Input) -
             let e = v.find(&item)?;
             let version = v.purge(&e, now_ms())?;
             changed(json_out, &Entry { version, ..e }, "purged")?;
+            // The backup made after this command no longer holds it; earlier ones do.
+            let earlier = v.backups().map_or(0, |b| b.len());
+            if earlier > 0 {
+                note!(
+                    "passback: the {earlier} backup(s) made before still hold this item; delete them with \
+                     `passback backup delete NAME` if it must be gone from this device"
+                );
+            }
         }
         VaultCmd::History { item, restore } => {
             let mut v = open(args, input)?;

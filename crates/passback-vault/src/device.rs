@@ -35,7 +35,7 @@ pub const MAX_DEVICE_FILE: u64 = 1024 * 1024;
 #[derive(Debug, thiserror::Error)]
 pub enum DeviceError {
     /// The file exists but can't be parsed (or is too large).
-    #[error("device state file {0} is corrupt; run `passback device reset` to start over on this device")]
+    #[error("device state file {0} is corrupt; move it aside (it may hold Secret Keys) to start over on this device")]
     Corrupt(PathBuf),
     /// An account entry's MAC doesn't verify: it was edited, or checkpoints were removed.
     #[error("device state for this vault was modified outside Passback; refusing to open")]
@@ -60,14 +60,23 @@ struct MovedV1 {
     moved_to: PathBuf,
 }
 
-fn same_entry(a: &EntryV1, b: &EntryV1) -> bool {
-    a.mac == b.mac
-        && a.secret_key.as_deref().map(String::as_str) == b.secret_key.as_deref().map(String::as_str)
-        && a.vaults.len() == b.vaults.len()
-        && a.vaults
-            .iter()
-            .zip(&b.vaults)
+fn same_cps(a: &BTreeMap<String, CheckpointV1>, b: &BTreeMap<String, CheckpointV1>) -> bool {
+    a.len() == b.len()
+        && a.iter()
+            .zip(b)
             .all(|((va, ca), (vb, cb))| va == vb && ca.seq == cb.seq && ca.head == cb.head)
+}
+
+fn same_entry(a: &EntryV1, b: &EntryV1) -> bool {
+    let pending = match (&a.pending, &b.pending) {
+        (None, None) => true,
+        (Some(x), Some(y)) => same_cps(x, y),
+        _ => false,
+    };
+    pending
+        && a.mac == b.mac
+        && a.secret_key.as_deref().map(String::as_str) == b.secret_key.as_deref().map(String::as_str)
+        && same_cps(&a.vaults, &b.vaults)
 }
 
 /// Result of [`move_state`].
@@ -224,6 +233,9 @@ struct EntryV1 {
     secret_key: Option<Zeroizing<String>>,
     #[serde(default)]
     vaults: BTreeMap<String, CheckpointV1>,
+    /// A restore in progress (see [`AccountState::pending`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pending: Option<BTreeMap<String, CheckpointV1>>,
     mac: String,
 }
 
@@ -240,6 +252,13 @@ pub struct AccountState {
     pub secret_key: Option<SecretKey>,
     /// Highest verified state of each vault.
     pub checkpoints: BTreeMap<Id, Checkpoint>,
+    /// A restore in progress: the state the restored file will have. A file matching
+    /// it is accepted (and these become the checkpoints) even though it is behind or
+    /// beside `checkpoints`; a file matching `checkpoints` still opens too. So a
+    /// restore stopped between saving this and writing the file leaves both the old
+    /// and the restored file openable, whichever is on disk. Ordinary saves keep it;
+    /// it goes once a session on the restored history saves, or by a rewind.
+    pub pending: Option<BTreeMap<Id, Checkpoint>>,
 }
 
 /// The device state file, loaded.
@@ -253,6 +272,40 @@ pub struct DeviceState {
     /// Whether `path` is the resolved location (it can't be until its directory
     /// exists; then it is resolved once, at the first save).
     resolved: bool,
+}
+
+fn parse_cps(m: &BTreeMap<String, CheckpointV1>) -> Result<BTreeMap<Id, Checkpoint>, DeviceError> {
+    let mut out = BTreeMap::new();
+    for (vid, cp) in m {
+        let vault_id = parse_id(vid).ok_or(DeviceError::Tampered)?;
+        let head: [u8; 32] = hex::decode(&cp.head)
+            .ok()
+            .and_then(|h| h.try_into().ok())
+            .ok_or(DeviceError::Tampered)?;
+        out.insert(
+            vault_id,
+            Checkpoint {
+                vault_id,
+                seq: cp.seq,
+                head,
+            },
+        );
+    }
+    Ok(out)
+}
+
+fn write_cps(m: &BTreeMap<Id, Checkpoint>) -> BTreeMap<String, CheckpointV1> {
+    m.values()
+        .map(|c| {
+            (
+                hex::encode(c.vault_id),
+                CheckpointV1 {
+                    seq: c.seq,
+                    head: hex::encode(c.head),
+                },
+            )
+        })
+        .collect()
 }
 
 fn parse_id(s: &str) -> Option<Id> {
@@ -372,22 +425,8 @@ impl DeviceState {
         let Some(e) = self.accounts.get(account) else {
             return Ok(None);
         };
-        let mut checkpoints = BTreeMap::new();
-        for (vid, cp) in &e.vaults {
-            let vault_id = parse_id(vid).ok_or(DeviceError::Tampered)?;
-            let head: [u8; 32] = hex::decode(&cp.head)
-                .ok()
-                .and_then(|h| h.try_into().ok())
-                .ok_or(DeviceError::Tampered)?;
-            checkpoints.insert(
-                vault_id,
-                Checkpoint {
-                    vault_id,
-                    seq: cp.seq,
-                    head,
-                },
-            );
-        }
+        let checkpoints = parse_cps(&e.vaults)?;
+        let pending = e.pending.as_ref().map(parse_cps).transpose()?;
         let secret_key = match &e.secret_key {
             Some(s) => Some(SecretKey::parse(s).map_err(|_| DeviceError::Tampered)?),
             None => None,
@@ -395,6 +434,7 @@ impl DeviceState {
         let state = AccountState {
             secret_key,
             checkpoints,
+            pending,
         };
         let want = self.mac(account, &state, ak);
         let got = hex::decode(&e.mac).map_err(|_| DeviceError::Tampered)?;
@@ -409,19 +449,8 @@ impl DeviceState {
     pub fn set_account(&mut self, account: &Id, ak: &AccountKey, state: &AccountState) {
         let entry = EntryV1 {
             secret_key: state.secret_key.as_ref().map(|k| k.to_display()),
-            vaults: state
-                .checkpoints
-                .values()
-                .map(|c| {
-                    (
-                        hex::encode(c.vault_id),
-                        CheckpointV1 {
-                            seq: c.seq,
-                            head: hex::encode(c.head),
-                        },
-                    )
-                })
-                .collect(),
+            vaults: write_cps(&state.checkpoints),
+            pending: state.pending.as_ref().map(write_cps),
             mac: hex::encode(self.mac(account, state, ak)),
         };
         self.accounts.insert(*account, entry);
@@ -438,6 +467,30 @@ impl DeviceState {
         ak: &AccountKey,
         state: &AccountState,
         in_history: &dyn Fn(&Checkpoint) -> bool,
+    ) -> Result<(), DeviceError> {
+        self.save_account(account, ak, state, Some(in_history), true)
+    }
+
+    /// [`DeviceState::commit_account`] that also drops an unfinished restore's pending
+    /// state: after a password or KDF change, the file that restore wrote is under the
+    /// old password and must not be accepted any more.
+    pub fn commit_account_dropping_pending(
+        &mut self,
+        account: &Id,
+        ak: &AccountKey,
+        state: &AccountState,
+        in_history: &dyn Fn(&Checkpoint) -> bool,
+    ) -> Result<(), DeviceError> {
+        self.save_account(account, ak, state, Some(in_history), false)
+    }
+
+    fn save_account(
+        &mut self,
+        account: &Id,
+        ak: &AccountKey,
+        state: &AccountState,
+        in_history: Option<&dyn Fn(&Checkpoint) -> bool>,
+        carry_pending: bool,
     ) -> Result<(), DeviceError> {
         if let Some(dir) = self.path.parent() {
             fsutil::create_private_dir(dir)?;
@@ -461,12 +514,46 @@ impl DeviceState {
         } else {
             fresh.device_id = self.device_id;
         }
-        if let Some(on_disk) = fresh.account(account, ak)?
-            && on_disk.checkpoints.values().any(|cp| !in_history(cp))
-        {
-            return Err(DeviceError::Stale);
+        // An unfinished restore's pending state (see [`AccountState::pending`]) is kept
+        // by ordinary saves: dropping it would leave the restored file, if it is the
+        // one written, unopenable. It goes only once this session's history contains
+        // it (the restored file was opened and moved on), or by a rewind.
+        let mut carried = None;
+        match in_history {
+            Some(in_history) => {
+                if let Some(on_disk) = fresh.account(account, ak)? {
+                    if on_disk.checkpoints.values().any(|cp| !in_history(cp)) {
+                        return Err(DeviceError::Stale);
+                    }
+                    carried = on_disk
+                        .pending
+                        .filter(|p| carry_pending && p.values().any(|cp| !in_history(cp)));
+                }
+            }
+            // A rewind replaces only the entry this session read: if anyone saved it
+            // since, they may have advanced it, and moving it back would undo that.
+            None => {
+                let unchanged = match (fresh.accounts.get(account), self.accounts.get(account)) {
+                    (None, None) => true,
+                    (Some(a), Some(b)) => same_entry(a, b),
+                    _ => false,
+                };
+                if !unchanged {
+                    return Err(DeviceError::Stale);
+                }
+            }
         }
-        fresh.set_account(account, ak, state);
+        match carried {
+            Some(pending) if state.pending.is_none() => {
+                let with = AccountState {
+                    secret_key: state.secret_key.as_ref().map(|k| SecretKey::from_bytes(*k.expose())),
+                    checkpoints: state.checkpoints.clone(),
+                    pending: Some(pending),
+                };
+                fresh.set_account(account, ak, &with);
+            }
+            _ => fresh.set_account(account, ak, state),
+        }
         let bytes = fresh.to_bytes()?;
         if bytes.len() as u64 > MAX_DEVICE_FILE {
             return Err(DeviceError::Corrupt(self.path.clone()));
@@ -476,6 +563,18 @@ impl DeviceState {
         *self = fresh;
         Ok(())
         // `lock` is released on drop.
+    }
+
+    /// Replace an account's checkpoints with `state` even if that moves them back:
+    /// only for a backup restore or a device reset the user confirmed. Same locking,
+    /// re-read and atomic write as [`DeviceState::commit_account`], without the check
+    /// that refuses a lower checkpoint.
+    /// An entry on disk that no longer verifies (edited outside Passback) is replaced
+    /// too: this is how the user gets past [`DeviceError::Tampered`]. Compare and
+    /// replace: if the entry on disk is no longer the one this handle read (or last
+    /// wrote), nothing is written and the result is [`DeviceError::Stale`].
+    pub fn rewind_account(&mut self, account: &Id, ak: &AccountKey, state: &AccountState) -> Result<(), DeviceError> {
+        self.save_account(account, ak, state, None, false)
     }
 
     /// Serialized file contents (zeroized when dropped: they include Secret Keys).
@@ -496,7 +595,8 @@ impl DeviceState {
     fn mac(&self, account: &Id, state: &AccountState, ak: &AccountKey) -> [u8; 32] {
         // Sized up front: the buffer holds the Secret Key and must never be reallocated
         // (a reallocation would leave a copy in freed memory).
-        let mut w = Writer::with_capacity(16 + 16 + 1 + 16 + 4 + state.checkpoints.len() * 56);
+        let pending = state.pending.as_ref().map_or(0, |p| 5 + p.len() * 56);
+        let mut w = Writer::with_capacity(16 + 16 + 1 + 16 + 4 + state.checkpoints.len() * 56 + pending);
         w.fixed(&self.device_id).fixed(account);
         match &state.secret_key {
             Some(k) => w.u8(1).fixed(k.expose()),
@@ -505,6 +605,13 @@ impl DeviceState {
         w.u32(state.checkpoints.len() as u32);
         for c in state.checkpoints.values() {
             w.fixed(&c.to_bytes());
+        }
+        // Only when present, so entries without one keep their MAC input exactly.
+        if let Some(p) = &state.pending {
+            w.u8(1).u32(p.len() as u32);
+            for c in p.values() {
+                w.fixed(&c.to_bytes());
+            }
         }
         let input = Zeroizing::new(w.finish());
         let key = hash::hkdf_key(ak.key().expose(), b"", b"passback/v1/device-state-mac");
@@ -589,6 +696,7 @@ mod tests {
         let state = AccountState {
             secret_key: None,
             checkpoints: [(v, cp)].into(),
+            pending: None,
         };
         s.commit_account(account, key, &state, &always).unwrap();
     }
@@ -598,6 +706,52 @@ mod tests {
         let cps = st.account(account, key).unwrap().unwrap().checkpoints;
         let cp = &cps[&[9u8; 16]];
         (cp.seq, cp.head[0])
+    }
+
+    /// A rewind (restore, reset, promoting a pending restore) only replaces the entry
+    /// its session read: a session that read it before another one moved it forward
+    /// gets `Stale` and writes nothing, so it can't undo that progress.
+    #[test]
+    fn a_rewind_never_replaces_an_entry_saved_since_it_was_read() {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("device.json");
+        let a = [1u8; 16];
+        let ka = AccountKey::generate().unwrap();
+        at_seq(&path, &a, &ka, 5, 5);
+        let cp = |seq, head| {
+            let v = [9u8; 16];
+            BTreeMap::from([(
+                v,
+                Checkpoint {
+                    vault_id: v,
+                    seq,
+                    head: [head; 32],
+                },
+            )])
+        };
+        let state = |cps, pending| AccountState {
+            secret_key: None,
+            checkpoints: cps,
+            pending,
+        };
+        // Two sessions read the same entry (say, one with a pending restore).
+        let mut first = DeviceState::load(path.clone()).unwrap();
+        let mut second = DeviceState::load(path.clone()).unwrap();
+        first.rewind_account(&a, &ka, &state(cp(2, 2), None)).unwrap();
+        // The first session moves on; the second one's rewind must not undo that.
+        first
+            .commit_account(&a, &ka, &state(cp(3, 3), None), &|_| true)
+            .unwrap();
+        let before = std::fs::read(&path).unwrap();
+        assert!(matches!(
+            second.rewind_account(&a, &ka, &state(cp(2, 2), None)),
+            Err(DeviceError::Stale)
+        ));
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        assert_eq!(seq_at(&path, &a, &ka), (3, 3));
+        // The session that wrote last may rewind again (its read is current).
+        first.rewind_account(&a, &ka, &state(cp(1, 1), None)).unwrap();
+        assert_eq!(seq_at(&path, &a, &ka), (1, 1));
     }
 
     /// Loaded through a symlink, device state is saved at its target (the link
@@ -966,6 +1120,7 @@ mod tests {
         let state = AccountState {
             secret_key: Some(sk),
             checkpoints: BTreeMap::new(),
+            pending: None,
         };
         let printed = format!("{state:?}");
         assert!(!printed.contains(&text) && !printed.contains("171"), "{printed}");
@@ -996,6 +1151,7 @@ mod tests {
         let big = AccountState {
             secret_key: None,
             checkpoints,
+            pending: None,
         };
         assert!(matches!(
             state.commit_account(&[1; 16], &ak, &big, &always),

@@ -12,6 +12,9 @@ pub enum FormatError {
     /// The header MAC did not verify after unlocking.
     #[error("vault header was modified")]
     HeaderTampered,
+    /// The file belongs to another account.
+    #[error("the file belongs to another account")]
+    OtherAccount,
     /// The whole-file signature did not verify.
     #[error("vault file signature is invalid")]
     FileSignature,

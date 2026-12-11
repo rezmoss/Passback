@@ -454,6 +454,18 @@ pub fn sample_device_state() -> Vec<u8> {
             },
         )]
         .into(),
+        // A restore in progress, so mutations reach its parser too.
+        pending: Some(
+            [(
+                SEED_ACCOUNT,
+                Checkpoint {
+                    vault_id: SEED_ACCOUNT,
+                    seq: 2,
+                    head: [2; 32],
+                },
+            )]
+            .into(),
+        ),
     };
     d.set_account(&SEED_ACCOUNT, &seed_account_key(), &state);
     d.to_bytes().expect("serialize").to_vec()
