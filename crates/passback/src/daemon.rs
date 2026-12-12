@@ -18,39 +18,127 @@ pub(crate) use imp::*;
 
 use std::cell::Cell;
 
+/// Who the command running on this thread is for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Caller {
+    /// This process's own terminal (a plain command, or `shell`).
+    Local,
+    /// A CLI client of the daemon, by approval key.
+    Terminal(Option<u64>),
+    /// A paired browser (its session cookie was checked before the command).
+    Web,
+}
+
 thread_local! {
-    /// The terminal session of the client the current command runs for: outer
-    /// `None` when this thread isn't running a command for the daemon.
-    static CURRENT: Cell<Option<Option<u64>>> = const { Cell::new(None) };
+    static CURRENT: Cell<Caller> = const { Cell::new(Caller::Local) };
 }
 
 /// Whether the command running on this thread may use the held vault without the
-/// password: always outside the daemon (the shell's own terminal); in the daemon,
-/// if the client's session is approved.
+/// password: the shell's own terminal and a paired browser may; a daemon client
+/// only if its terminal session is approved.
 pub(crate) fn approved() -> bool {
     match CURRENT.with(Cell::get) {
-        None => true,
-        Some(session) => state(|s| s.approvals.check(session, now_ms())),
+        Caller::Local | Caller::Web => true,
+        Caller::Terminal(session) => state(|s| s.approvals.check(session, now_ms())),
     }
 }
 
 /// Approve the current client's session (the password was just typed there). A
 /// password unlock also ends the kill switch's hold on quick unlock.
 pub(crate) fn approve() {
-    if let Some(session) = CURRENT.with(Cell::get) {
-        state(|s| {
+    match CURRENT.with(Cell::get) {
+        Caller::Local => {}
+        Caller::Terminal(session) => state(|s| {
             s.approvals.approve(session, now_ms());
             s.killed = false;
-        });
+        }),
+        Caller::Web => state(|s| s.killed = false),
     }
+}
+
+/// A browser pairing code for `passback ui` (the command checked the terminal's
+/// approval or the password first): the page's URL, or `None` outside the daemon.
+pub(crate) fn pair_url() -> Option<String> {
+    if !matches!(CURRENT.with(Cell::get), Caller::Terminal(_)) {
+        return None;
+    }
+    let port = state(|s| s.web_port)?;
+    let code = state(|s| s.web.new_pairing(now_ms()).ok())?;
+    Some(format!("http://127.0.0.1:{port}/#code={code}"))
 }
 
 struct State {
     approvals: passback_daemon::approval::Approvals,
     killed: bool,
+    web: crate::web::Sessions,
+    web_port: Option<u16>,
 }
 
+/// What every web request needs to run a command like a CLI client would.
+struct Context {
+    args: crate::vault_cmd::VaultArgs,
+    hardening: passback_harden::Report,
+    vault: String,
+    workdir: std::path::PathBuf,
+}
+
+static CONTEXT: std::sync::OnceLock<Context> = std::sync::OnceLock::new();
+
 static STATE: std::sync::Mutex<Option<State>> = std::sync::Mutex::new(None);
+
+pub(crate) fn web_state<R: Default>(f: impl FnOnce(&mut crate::web::Sessions, bool) -> R) -> R {
+    state(|s| f(&mut s.web, s.killed))
+}
+
+/// The daemon's state for the web dashboard.
+pub(crate) fn dashboard() -> serde_json::Value {
+    let now = now_ms();
+    let (sessions, killed, web) = state(|s| {
+        (
+            s.approvals
+                .list(now)
+                .into_iter()
+                .map(|(session, approved, idle)| {
+                    serde_json::json!({"session": session.to_string(), "approved_ms_ago": approved, "idle_ms": idle})
+                })
+                .collect::<Vec<_>>(),
+            s.killed,
+            s.web.count(now),
+        )
+    });
+    serde_json::json!({
+        "pid": std::process::id(),
+        "vault": CONTEXT.get().map(|c| c.vault.clone()),
+        "unlocked": crate::held::unlocked(),
+        "lock_after_s": crate::held::lock_after().as_secs(),
+        "killed": killed,
+        "terminal_sessions": sessions,
+        "browser_sessions": web,
+    })
+}
+
+/// Lock now and revoke every terminal approval (paired browsers stay paired: they
+/// need the password to unlock again).
+pub(crate) fn lock(who: &str) {
+    crate::held::lock_now("manual", who);
+    state(|st| st.approvals.revoke_all());
+}
+
+/// The kill switch: lock without waiting for a running command (it locks its copy
+/// when done), revoke every terminal approval and every paired browser.
+pub(crate) fn kill_switch(who: &str) {
+    crate::held::lock_now("kill switch", who);
+    state(|st| {
+        st.approvals.revoke_all();
+        st.web.revoke_all();
+        st.killed = true;
+    });
+}
+
+/// Revoke one approved terminal session (from the web dashboard).
+pub(crate) fn revoke_terminal(session: u64) -> bool {
+    state(|s| s.approvals.revoke(session))
+}
 
 fn state<R: Default>(f: impl FnOnce(&mut State) -> R) -> R {
     let mut g = STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -189,7 +277,113 @@ mod imp {
             stderr_tty: std::io::stderr().is_terminal(),
         };
         proto::write(&mut s, &run).ok()?;
-        Some(relay(&mut s))
+        Some(relay(&mut s, None))
+    }
+
+    /// `passback ui`: start the daemon if needed, get a one-time link from it (the
+    /// command checks this terminal's approval or asks the password), open it.
+    pub(crate) fn ui(cli: &Cli, no_open: bool) -> ExitCode {
+        let paths = match resolved(&cli.vault) {
+            Ok(p) => p,
+            Err(e) => {
+                note!("passback: {e}");
+                return ExitCode::from(1);
+            }
+        };
+        let f = files(&paths.device);
+        if hello(&f.endpoint).is_none() {
+            let code = start_background(&cli.vault, &paths, &f, Duration::from_secs(600));
+            if code != ExitCode::SUCCESS {
+                return code;
+            }
+        }
+        let Some((mut s, vault)) = hello(&f.endpoint) else {
+            note!("passback: the daemon does not answer");
+            return ExitCode::from(1);
+        };
+        if Path::new(&vault) != paths.vault {
+            note!(
+                "passback: the daemon serves another vault ({}); `passback daemon stop` first",
+                crate::vault_cmd::line(&vault)
+            );
+            return ExitCode::from(1);
+        }
+        let mut argv: Vec<String> = std::env::args().skip(1).collect();
+        if !argv.iter().any(|a| a == "--json") {
+            argv.push("--json".into());
+        }
+        let run = ClientMsg::Run {
+            argv,
+            cwd: std::env::current_dir()
+                .map(|d| d.to_string_lossy().into_owned())
+                .unwrap_or_default(),
+            stderr_tty: std::io::stderr().is_terminal(),
+        };
+        if proto::write(&mut s, &run).is_err() {
+            note!("passback: the daemon stopped answering");
+            return ExitCode::from(1);
+        }
+        let mut out = Vec::new();
+        let code = relay(&mut s, Some(&mut out));
+        if code != 0 {
+            return ExitCode::from(code);
+        }
+        let Some(url) = serde_json::from_slice::<serde_json::Value>(&out)
+            .ok()
+            .and_then(|v| v["url"].as_str().map(str::to_owned))
+        else {
+            note!("passback: unexpected answer from the daemon");
+            return ExitCode::from(1);
+        };
+        if cli.json {
+            print(&format!("{}\n", serde_json::json!({ "url": url, "opened": !no_open })));
+        }
+        if no_open {
+            if !cli.json {
+                print(&format!("{url}\n"));
+            }
+            note!("passback: the link works once, for a minute");
+            return ExitCode::SUCCESS;
+        }
+        match open_browser(&url) {
+            Ok(()) => {
+                if !cli.json {
+                    note!("passback: opened the web UI in your browser");
+                }
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                note!("passback: cannot open a browser ({e}); open this link (works once, for a minute):");
+                print(&format!("{url}\n"));
+                ExitCode::SUCCESS
+            }
+        }
+    }
+
+    fn open_browser(url: &str) -> std::io::Result<()> {
+        let mut c = if cfg!(target_os = "macos") {
+            let mut c = std::process::Command::new("open");
+            c.arg(url);
+            c
+        } else if cfg!(windows) {
+            let mut c = std::process::Command::new("rundll32");
+            c.arg("url.dll,FileProtocolHandler").arg(url);
+            c
+        } else {
+            let mut c = std::process::Command::new("xdg-open");
+            c.arg(url);
+            c
+        };
+        let st = c
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()?;
+        if st.success() {
+            Ok(())
+        } else {
+            Err(std::io::Error::other("the browser opener failed"))
+        }
     }
 
     /// Commands that use the vault's contents (the rest need no unlock and run here).
@@ -205,7 +399,7 @@ mod imp {
     }
 
     /// Play the daemon's side of a command on this terminal until it is done.
-    fn relay(s: &mut Conn) -> u8 {
+    fn relay(s: &mut Conn, mut capture: Option<&mut Vec<u8>>) -> u8 {
         loop {
             let msg = match proto::read::<DaemonMsg>(s) {
                 Ok(Some(m)) => m,
@@ -216,6 +410,10 @@ mod imp {
             };
             let reply = match msg {
                 DaemonMsg::Out { data } => {
+                    if let Some(c) = capture.as_deref_mut() {
+                        c.extend_from_slice(&data.0);
+                        continue;
+                    }
                     let mut o = std::io::stdout().lock();
                     if o.write_all(&data.0).and_then(|()| o.flush()).is_err() {
                         return 1;
@@ -421,9 +619,24 @@ mod imp {
         let mut daemon_args = args.clone();
         daemon_args.vault = Some(paths.vault.clone());
         held::install(Holder::Daemon, lock_after);
+        let web_port = match crate::web::start() {
+            Ok(p) => Some(p),
+            Err(e) => {
+                note!("passback: the web UI is off: {e}");
+                None
+            }
+        };
         *STATE.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(State {
             approvals: Default::default(),
             killed: false,
+            web: Default::default(),
+            web_port,
+        });
+        let _ = super::CONTEXT.set(super::Context {
+            args: daemon_args.clone(),
+            hardening: hardening.clone(),
+            vault: paths.vault.to_string_lossy().into_owned(),
+            workdir: paths.device.parent().unwrap_or(Path::new(".")).to_path_buf(),
         });
         std::thread::spawn(|| held::watch(|_| super::state(|s| s.approvals.revoke_all())));
         note!(
@@ -585,8 +798,7 @@ mod imp {
             }
             ClientMsg::Lock => {
                 let _g = COMMAND.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-                held::lock_now("manual", "daemon: passback lock");
-                state(|st| st.approvals.revoke_all());
+                super::lock("daemon: passback lock");
                 proto::write(&mut s, &DaemonMsg::Ok)
             }
             ClientMsg::Kill => {
@@ -594,11 +806,7 @@ mod imp {
                 // command that hangs. Taking the vault out of the slot is enough to
                 // lock it; a running command holding it finishes, then finds nothing
                 // to give back to (the slot's next take is empty after the revoke).
-                held::lock_now("kill switch", "daemon: passback kill");
-                state(|st| {
-                    st.approvals.revoke_all();
-                    st.killed = true;
-                });
+                super::kill_switch("daemon: passback kill");
                 proto::write(&mut s, &DaemonMsg::Ok)
             }
             ClientMsg::Stop => {
@@ -688,15 +896,72 @@ mod imp {
         let Ok(stream) = s.try_clone() else { return 1 };
         let term = Box::new(Remote { s: stream, stderr_tty });
         let _g = COMMAND.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        CURRENT.with(|c| c.set(Some(session)));
+        CURRENT.with(|c| c.set(super::Caller::Terminal(session)));
         vault_cmd::set_remote_client(Some(match session {
             Some(id) => format!("daemon, session {id}"),
             None => "daemon".into(),
         }));
         let (code, _) = crate::io::with_term(term, || run_parsed(argv, cwd, args, hardening));
         vault_cmd::set_remote_client(None);
-        CURRENT.with(|c| c.set(None));
+        CURRENT.with(|c| c.set(super::Caller::Local));
         code
+    }
+
+    /// Captures a command's output for the web; prompts get `password` once (an
+    /// unlock from the page), then nothing.
+    struct Capture {
+        out: Zeroizing<Vec<u8>>,
+        err: String,
+        password: Option<Zeroizing<String>>,
+    }
+
+    impl crate::io::Term for Capture {
+        fn out(&mut self, data: &[u8]) -> std::io::Result<()> {
+            if self.out.len() + data.len() > 64 << 20 {
+                return Err(std::io::Error::other("output too large for the web"));
+            }
+            self.out.extend_from_slice(data);
+            Ok(())
+        }
+        fn err(&mut self, data: &[u8]) -> std::io::Result<()> {
+            if self.err.len() < 16 * 1024 {
+                self.err.push_str(&String::from_utf8_lossy(data));
+            }
+            Ok(())
+        }
+        fn secret(&mut self, prompt: &str) -> std::io::Result<Zeroizing<String>> {
+            match (prompt.starts_with("Master password"), self.password.take()) {
+                (true, Some(p)) => Ok(p),
+                _ => Err(std::io::Error::other("the vault is locked; unlock it on the page")),
+            }
+        }
+        fn stdin_all(&mut self, _: u64) -> std::io::Result<Zeroizing<Vec<u8>>> {
+            Ok(Zeroizing::new(Vec::new()))
+        }
+        fn stderr_is_terminal(&self) -> bool {
+            false
+        }
+    }
+
+    /// Run a vault command for a paired browser: exit code, stdout, stderr. `argv`
+    /// is built by the web server from checked values, never copied from a request.
+    pub(crate) fn run_web(argv: Vec<String>, password: Option<Zeroizing<String>>) -> (u8, Zeroizing<Vec<u8>>, String) {
+        let Some(ctx) = super::CONTEXT.get() else {
+            return (1, Zeroizing::new(Vec::new()), "no daemon".into());
+        };
+        let term = Box::new(Capture {
+            out: Zeroizing::new(Vec::new()),
+            err: String::new(),
+            password,
+        });
+        let _g = COMMAND.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        CURRENT.with(|c| c.set(super::Caller::Web));
+        vault_cmd::set_remote_client(Some("web".into()));
+        let workdir = ctx.workdir.to_string_lossy().into_owned();
+        let (code, term) = crate::io::with_term(term, || run_parsed(argv, &workdir, &ctx.args, &ctx.hardening));
+        vault_cmd::set_remote_client(None);
+        CURRENT.with(|c| c.set(super::Caller::Local));
+        (code, term.out, term.err)
     }
 
     fn run_parsed(argv: Vec<String>, cwd: &str, args: &VaultArgs, hardening: &passback_harden::Report) -> u8 {

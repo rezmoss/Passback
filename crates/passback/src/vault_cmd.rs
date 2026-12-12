@@ -310,6 +310,14 @@ pub enum VaultCmd {
     /// This device's audit log of the vault: every unlock, read, reveal and change.
     #[command(subcommand)]
     Audit(audit::AuditCmd),
+    /// Open the web UI in the browser (starts the daemon if needed). The browser is
+    /// paired with a one-time link; this terminal must be approved, or the master
+    /// password is asked.
+    Ui {
+        /// Print the one-time link instead of opening the browser.
+        #[arg(long)]
+        no_open: bool,
+    },
 }
 
 /// `vault` subcommands.
@@ -2250,6 +2258,17 @@ fn run_cmd(cmd: VaultCmd, args: &VaultArgs, json_out: bool, input: &mut Input) -
         VaultCmd::SecretKey(c) => account::secret_key(c, args, json_out, input)?,
         VaultCmd::EmergencyKit { out } => account::emergency_kit(out, args, json_out, input)?,
         VaultCmd::Audit(c) => audit::run(c, args, json_out, input)?,
+        VaultCmd::Ui { .. } => {
+            let v = open(args, input)?;
+            drop(v);
+            let url = crate::daemon::pair_url()
+                .ok_or_else(|| Failure::other("the web UI runs in the daemon; start it with `passback serve`"))?;
+            if json_out {
+                print_json(json!({ "url": url }))?;
+            } else {
+                say!("{url}");
+            }
+        }
         VaultCmd::Rm { item } => {
             let mut v = open(args, input)?;
             let e = v.find(&item)?;

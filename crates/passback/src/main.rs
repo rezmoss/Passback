@@ -26,6 +26,7 @@ mod held;
 mod io;
 mod shell;
 mod vault_cmd;
+mod web;
 
 #[derive(Parser)]
 #[command(
@@ -198,6 +199,12 @@ fn run(cli: Cli, hardening: passback_harden::Report, selftest: fn() -> passback_
         Cmd::Daemon(DaemonCmd::Status) => return daemon::control(daemon::Control::Status, &cli.vault, cli.json),
         Cmd::Daemon(DaemonCmd::Stop) => return daemon::control(daemon::Control::Stop, &cli.vault, cli.json),
         _ => {}
+    }
+    if let Cmd::Vault(c) = &cli.cmd
+        && let vault_cmd::VaultCmd::Ui { no_open } = c.as_ref()
+    {
+        let no_open = *no_open;
+        return daemon::ui(&cli, no_open);
     }
     if !cli.no_daemon
         && let Some(code) = daemon::forward(&cli)

@@ -54,6 +54,11 @@ impl Approvals {
         }
     }
 
+    /// Forget one session's approval. True if it was approved.
+    pub fn revoke(&mut self, session: u64) -> bool {
+        self.by_session.remove(&session).is_some()
+    }
+
     /// Forget every approval (lock, kill switch).
     pub fn revoke_all(&mut self) {
         self.by_session.clear();

@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>Passback</title>
+<link rel="stylesheet" href="/app.css">
+<script src="/app.js" defer></script>
+</head>
+<body>
+<header class="top">
+  <span class="brand">Passback</span>
+  <nav id="tabs" hidden>
+    <button type="button" data-view="items" class="tab">Items</button>
+    <button type="button" data-view="audit" class="tab">Audit log</button>
+    <button type="button" data-view="dashboard" class="tab">Access</button>
+  </nav>
+  <span class="spacer"></span>
+  <span id="state" class="state"></span>
+  <button type="button" id="lock" class="quiet" hidden>Lock</button>
+  <button type="button" id="kill" class="danger" hidden title="Lock everything and revoke every approved terminal and browser">Kill switch</button>
+</header>
+
+<main>
+  <section id="message" class="panel center" hidden>
+    <h1 id="message-title"></h1>
+    <p id="message-text"></p>
+  </section>
+
+  <section id="unlock" class="panel center" hidden>
+    <h1>Unlock</h1>
+    <p>The vault is locked. Type the master password to unlock it.</p>
+    <form id="unlock-form" autocomplete="off">
+      <input type="password" id="password" placeholder="Master password" autocomplete="off" required>
+      <button type="submit">Unlock</button>
+    </form>
+    <p id="unlock-error" class="error"></p>
+  </section>
+
+  <section id="items" class="split" hidden>
+    <div class="list-pane">
+      <input type="search" id="query" placeholder="Search (title, username, url, tag:x, folder:y...)" autocomplete="off">
+      <ul id="list" class="list"></ul>
+    </div>
+    <div class="detail-pane">
+      <div id="detail" class="detail"><p class="muted">Select an item.</p></div>
+    </div>
+  </section>
+
+  <section id="audit" class="panel wide" hidden>
+    <h1>Audit log</h1>
+    <p class="muted">Every unlock, view, reveal and change on this device, from the encrypted, hash-chained log.</p>
+    <p id="audit-summary"></p>
+    <table class="table">
+      <thead><tr><th>#</th><th>Time (UTC)</th><th>Action</th><th>Item</th><th>Client</th><th>Detail</th></tr></thead>
+      <tbody id="audit-rows"></tbody>
+    </table>
+  </section>
+
+  <section id="dashboard" class="panel wide" hidden>
+    <h1>Access</h1>
+    <dl id="dash-facts" class="facts"></dl>
+    <h2>Approved terminal sessions</h2>
+    <table class="table">
+      <thead><tr><th>Session</th><th>Approved</th><th>Idle</th><th></th></tr></thead>
+      <tbody id="dash-sessions"></tbody>
+    </table>
+    <p class="muted">Paired browsers: <span id="dash-browsers"></span>. The kill switch above revokes every one, this one included.</p>
+  </section>
+</main>
+</body>
+</html>

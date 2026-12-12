@@ -13,7 +13,7 @@ use std::{
 use zeroize::Zeroizing;
 
 /// A command's terminal and standard streams.
-pub(crate) trait Term {
+pub(crate) trait Term: std::any::Any {
     /// Write to standard output.
     fn out(&mut self, data: &[u8]) -> io::Result<()>;
     /// Write to standard error.
@@ -63,13 +63,13 @@ thread_local! {
 }
 
 /// Run `f` with `term` as this thread's terminal, then hand `term` back.
-pub(crate) fn with_term<R>(term: Box<dyn Term>, f: impl FnOnce() -> R) -> (R, Box<dyn Term>) {
+pub(crate) fn with_term<T: Term, R>(term: Box<T>, f: impl FnOnce() -> R) -> (R, Box<T>) {
     let previous = TERM.with(|t| t.borrow_mut().replace(term));
     let r = f();
-    let term = TERM
+    let term: Box<dyn std::any::Any> = TERM
         .with(|t| std::mem::replace(&mut *t.borrow_mut(), previous))
         .expect("installed above");
-    (r, term)
+    (r, term.downcast::<T>().expect("the terminal installed above"))
 }
 
 fn on<R>(f: impl FnOnce(&mut dyn Term) -> R) -> R {

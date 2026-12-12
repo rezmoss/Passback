@@ -105,6 +105,7 @@ fn describe(cmd: &VaultCmd) -> (&'static str, String) {
         C::EmergencyKit { .. } => ("emergency-kit", String::new()),
         C::Audit(AuditCmd::Show { .. }) => ("audit-read", String::new()),
         C::Audit(AuditCmd::Reset) => ("audit-reset", String::new()),
+        C::Ui { .. } => ("web-pair", String::new()),
         C::Init { .. } | C::Strength => ("access", String::new()),
     };
     (action, clean(&detail))

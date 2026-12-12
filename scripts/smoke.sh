@@ -18,7 +18,7 @@ check() { # check <json> <jq filter> <message> [--arg name value]...
 v=$("$bin" version --json)
 check "$v" '.version == $v' "version is not $version" --arg v "$version"
 check "$v" '.target == $t' "target is not $target" --arg t "$target"
-check "$v" '.features == ["cli", "daemon"]' "default features changed"
+check "$v" '.features == ["cli", "daemon", "web-ui"]' "default features changed"
 
 s=$("$bin" security --json)
 check "$s" '.selftest == "passed"' "self-test not passed"
@@ -124,6 +124,12 @@ case "$target" in
     [ "$got" = "PB-SMOKE-secret" ] || { echo "FAIL: get through the daemon"; exit 1; }
     st=$("$bin" daemon status --json --vault "$w/data/vault.pbv")
     check "$st" '.running and .unlocked' "daemon status"
+    # The web UI: a one-time link; the page is served, the API refuses a stranger.
+    ui=$(printf 'smoke-pw-2\n' | pb ui --no-open --json)
+    check "$ui" '.url | test("^http://127\\.0\\.0\\.1:[0-9]+/#code=[0-9a-f]{64}$")' "ui link"
+    base=$(printf '%s' "$ui" | jq -r '.url | sub("/#code=.*$"; "")')
+    [ "$(curl -s -o /dev/null -w '%{http_code}' "$base/")" = 200 ] || { echo "FAIL: web page"; exit 1; }
+    [ "$(curl -s -o /dev/null -w '%{http_code}' "$base/api/items")" = 401 ] || { echo "FAIL: web API without pairing"; exit 1; }
     "$bin" kill --vault "$w/data/vault.pbv" >/dev/null || { echo "FAIL: kill"; exit 1; }
     st=$("$bin" daemon status --json --vault "$w/data/vault.pbv")
     check "$st" '.running and (.unlocked | not) and .killed' "kill switch"
