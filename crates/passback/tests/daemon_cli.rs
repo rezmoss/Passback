@@ -1,12 +1,13 @@
 //! `passback serve`: vault commands run in the daemon for the processes of the
 //! same user, each terminal session approved with the master password first; lock,
-//! idle lock and the kill switch (also when the daemon hangs).
-#![cfg(unix)]
+//! idle lock and the kill switch (also when the daemon hangs). Approval across
+//! terminal sessions and a hung daemon are tested on Unix (`setsid`, `SIGSTOP`).
 
 mod common;
 
+#[cfg(unix)]
+use std::os::unix::process::CommandExt;
 use std::{
-    os::unix::process::CommandExt,
     process::{Child, Output, Stdio},
     time::{Duration, Instant},
 };
@@ -59,6 +60,7 @@ fn seeded() -> Home {
     h
 }
 
+#[cfg(unix)]
 /// Run `args` without any input, from a new terminal session (as from another
 /// terminal window), so its approval is that session's.
 fn from_new_session(h: &Home, args: &[&str]) -> Output {
@@ -120,6 +122,7 @@ fn commands_run_in_the_daemon_and_the_password_is_still_checked() {
 
 /// What breaks without it: any program running as the user, in any terminal, reads
 /// the unlocked vault without the password.
+#[cfg(unix)]
 #[test]
 fn each_terminal_session_is_approved_with_the_password_first() {
     let h = seeded();
@@ -151,13 +154,17 @@ fn each_terminal_session_is_approved_with_the_password_first() {
     assert!(!text(&after.stdout).contains("CANARY"));
 }
 
-/// What breaks without it: the kill switch leaves the vault open, keeps approvals,
-/// or does nothing when the daemon hangs.
+/// What breaks without it: the kill switch leaves the vault open or keeps approvals.
 #[test]
-fn the_kill_switch_locks_revokes_and_stops_a_daemon_that_hangs() {
+fn the_kill_switch_locks_and_revokes() {
     let h = seeded();
-    let d = start(&h, "600");
+    let _d = start(&h, "600");
     h.json(&[PW], &["list"]);
+    assert_eq!(
+        status(&h)["sessions"].as_array().unwrap().len(),
+        1,
+        "approved by the password"
+    );
     assert_eq!(code(&from_here(&h, &["kill"])), 0);
     let s = status(&h);
     assert_eq!(
@@ -167,7 +174,20 @@ fn the_kill_switch_locks_revokes_and_stops_a_daemon_that_hangs() {
     assert!(s["sessions"].as_array().unwrap().is_empty());
     // The vault's file lock is released.
     assert_eq!(code(&h.run(&[PW], &["list", "--no-daemon"])), 0);
+    // A command without the password is refused again (no terminal to type it).
+    let after = from_here(&h, &["get", "Mail", "--field", "password"]);
+    assert_ne!(code(&after), 0);
+    assert!(!text(&after.stdout).contains("CANARY"));
+}
 
+/// What breaks without it: the kill switch does nothing when the daemon hangs.
+#[cfg(unix)]
+#[test]
+fn the_kill_switch_stops_a_daemon_that_hangs() {
+    let h = seeded();
+    let d = start(&h, "600");
+    h.json(&[PW], &["list"]);
+    let s = status(&h);
     // A daemon that stops answering is stopped.
     h.json(&[PW], &["list"]);
     let pid = s["pid"].as_i64().unwrap() as i32;
@@ -203,13 +223,17 @@ fn the_daemon_locks_after_the_idle_time_and_one_runs_per_device() {
     assert_eq!(code(&second), 1);
     assert!(text(&second.stderr).contains("already running"));
     // The socket is owner-only.
-    let sock = find(h.dir.path(), "daemon.sock").expect("socket");
-    use std::os::unix::fs::PermissionsExt;
-    assert_eq!(std::fs::metadata(sock).unwrap().permissions().mode() & 0o077, 0);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let sock = find(h.dir.path(), "daemon.sock").expect("socket");
+        assert_eq!(std::fs::metadata(sock).unwrap().permissions().mode() & 0o077, 0);
+    }
     assert_eq!(code(&from_here(&h, &["daemon", "stop"])), 0);
     assert_eq!(status(&h)["running"], false);
 }
 
+#[cfg(unix)]
 fn find(dir: &std::path::Path, name: &str) -> Option<std::path::PathBuf> {
     for e in std::fs::read_dir(dir).ok()? {
         let p = e.ok()?.path();

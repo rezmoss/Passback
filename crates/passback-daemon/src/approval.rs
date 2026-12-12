@@ -24,12 +24,12 @@ struct Entry {
 /// Approved sessions, with times in milliseconds from any fixed origin.
 #[derive(Debug, Default)]
 pub struct Approvals {
-    by_session: BTreeMap<i32, Entry>,
+    by_session: BTreeMap<u64, Entry>,
 }
 
 impl Approvals {
     /// Whether `session` may run a command at `now_ms`. A yes counts as use.
-    pub fn check(&mut self, session: Option<i32>, now_ms: u64) -> bool {
+    pub fn check(&mut self, session: Option<u64>, now_ms: u64) -> bool {
         self.expire(now_ms);
         let Some(s) = session else { return false };
         match self.by_session.get_mut(&s) {
@@ -42,7 +42,7 @@ impl Approvals {
     }
 
     /// Approve `session` from `now_ms` (after the password was typed there).
-    pub fn approve(&mut self, session: Option<i32>, now_ms: u64) {
+    pub fn approve(&mut self, session: Option<u64>, now_ms: u64) {
         if let Some(s) = session {
             self.by_session.insert(
                 s,
@@ -60,7 +60,7 @@ impl Approvals {
     }
 
     /// Approved sessions at `now_ms`: (session, ms since approved, ms idle).
-    pub fn list(&mut self, now_ms: u64) -> Vec<(i32, u64, u64)> {
+    pub fn list(&mut self, now_ms: u64) -> Vec<(u64, u64, u64)> {
         self.expire(now_ms);
         self.by_session
             .iter()

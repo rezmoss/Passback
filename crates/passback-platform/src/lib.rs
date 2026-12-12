@@ -8,6 +8,8 @@
 
 use std::io;
 
+pub mod ipc;
+
 /// The process at the other end of a local socket, as the kernel reports it when
 /// the connection was made (not what the client says about itself).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -84,6 +86,171 @@ pub fn detach(cmd: &mut std::process::Command) {
 pub fn alive(pid: i32) -> bool {
     // SAFETY: signal 0 checks existence and permission without sending anything.
     pid > 0 && unsafe { libc::kill(pid, 0) } == 0
+}
+
+/// Stop process `pid` at once (`TerminateProcess`): for the kill switch when the
+/// daemon no longer answers.
+#[cfg(windows)]
+pub fn kill(pid: i32) -> io::Result<()> {
+    win::terminate(pid as u32)
+}
+
+/// Whether process `pid` is still running.
+#[cfg(windows)]
+pub fn alive(pid: i32) -> bool {
+    win::running(pid as u32)
+}
+
+/// Make `cmd` start detached from this console, in its own process group, so it
+/// keeps running after the console that started it closes.
+#[cfg(windows)]
+pub fn detach(cmd: &mut std::process::Command) {
+    use std::os::windows::process::CommandExt;
+    const DETACHED_PROCESS: u32 = 0x0000_0008;
+    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+    cmd.creation_flags(DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP);
+}
+
+#[cfg(windows)]
+mod win {
+    use std::{io, ptr};
+
+    use windows_sys::Win32::{
+        Foundation::{CloseHandle, FILETIME, HANDLE},
+        Security::{GetLengthSid, GetTokenInformation, TOKEN_QUERY, TOKEN_USER, TokenUser},
+        System::{
+            Diagnostics::ToolHelp::{
+                CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
+            },
+            Threading::{
+                GetCurrentProcess, GetExitCodeProcess, GetProcessTimes, OpenProcess, OpenProcessToken,
+                PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_TERMINATE, TerminateProcess,
+            },
+        },
+    };
+
+    /// Closes a handle on drop.
+    struct Owned(HANDLE);
+
+    impl Drop for Owned {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: a handle this value owns, closed once.
+                unsafe { CloseHandle(self.0) };
+            }
+        }
+    }
+
+    fn open(pid: u32, access: u32) -> io::Result<Owned> {
+        // SAFETY: plain call; a null result is checked.
+        let h = unsafe { OpenProcess(access, 0, pid) };
+        if h.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(Owned(h))
+    }
+
+    /// The user SID of a process's token, as bytes.
+    fn sid_of(process: HANDLE) -> io::Result<Vec<u8>> {
+        let mut token: HANDLE = ptr::null_mut();
+        // SAFETY: `process` is a valid process handle; `token` receives a handle.
+        if unsafe { OpenProcessToken(process, TOKEN_QUERY, &mut token) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let token = Owned(token);
+        let mut len = 0u32;
+        // SAFETY: size query with a null buffer.
+        unsafe { GetTokenInformation(token.0, TokenUser, ptr::null_mut(), 0, &mut len) };
+        if len == 0 || len > 4096 {
+            return Err(io::Error::other("token user size"));
+        }
+        // u64 storage keeps the TOKEN_USER aligned.
+        let mut buf = vec![0u64; (len as usize).div_ceil(8)];
+        // SAFETY: `buf` holds at least `len` bytes.
+        if unsafe { GetTokenInformation(token.0, TokenUser, buf.as_mut_ptr().cast(), len, &mut len) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: the buffer now starts with a TOKEN_USER whose SID points into it.
+        let sid = unsafe { (*(buf.as_ptr() as *const TOKEN_USER)).User.Sid };
+        // SAFETY: `sid` is a valid SID inside `buf`.
+        let n = unsafe { GetLengthSid(sid) } as usize;
+        // SAFETY: `sid` points to `n` readable bytes inside `buf`.
+        Ok(unsafe { std::slice::from_raw_parts(sid as *const u8, n) }.to_vec())
+    }
+
+    /// This process's user SID.
+    pub fn own_sid() -> io::Result<Vec<u8>> {
+        // SAFETY: the pseudo-handle needs no closing.
+        sid_of(unsafe { GetCurrentProcess() })
+    }
+
+    /// Whether process `pid` runs as this process's user.
+    pub fn same_user(pid: u32) -> io::Result<bool> {
+        let p = open(pid, PROCESS_QUERY_LIMITED_INFORMATION)?;
+        Ok(sid_of(p.0)? == own_sid()?)
+    }
+
+    fn created(pid: u32) -> Option<u64> {
+        let p = open(pid, PROCESS_QUERY_LIMITED_INFORMATION).ok()?;
+        let z = FILETIME {
+            dwLowDateTime: 0,
+            dwHighDateTime: 0,
+        };
+        let (mut c, mut e, mut k, mut u) = (z, z, z, z);
+        // SAFETY: valid handle; four writable FILETIMEs.
+        if unsafe { GetProcessTimes(p.0, &mut c, &mut e, &mut k, &mut u) } == 0 {
+            return None;
+        }
+        Some((u64::from(c.dwHighDateTime) << 32) | u64::from(c.dwLowDateTime))
+    }
+
+    /// The approval key of a client: its parent process (the shell it was typed in)
+    /// and that process's start time, so a reused pid is another key.
+    pub fn parent_key(pid: u32) -> Option<u64> {
+        // SAFETY: snapshot of all processes; checked below.
+        let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+        if snap.is_null() || snap as isize == -1 {
+            return None;
+        }
+        let snap = Owned(snap);
+        // SAFETY: an all-zero PROCESSENTRY32W is valid; dwSize is set next.
+        let mut e: PROCESSENTRY32W = unsafe { std::mem::zeroed() };
+        e.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+        let mut parent = None;
+        // SAFETY: `e` is a valid, sized entry for each call.
+        let mut more = unsafe { Process32FirstW(snap.0, &mut e) } != 0;
+        while more {
+            if e.th32ProcessID == pid {
+                parent = Some(e.th32ParentProcessID);
+                break;
+            }
+            // SAFETY: as above.
+            more = unsafe { Process32NextW(snap.0, &mut e) } != 0;
+        }
+        let ppid = parent?;
+        let start = created(ppid)?;
+        // Mixed into one key; collisions would need the same pid and start time.
+        Some((u64::from(ppid) << 32) ^ start)
+    }
+
+    pub fn terminate(pid: u32) -> io::Result<()> {
+        let p = open(pid, PROCESS_TERMINATE)?;
+        // SAFETY: valid handle with terminate access.
+        if unsafe { TerminateProcess(p.0, 1) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    pub fn running(pid: u32) -> bool {
+        const STILL_ACTIVE: u32 = 259;
+        let Ok(p) = open(pid, PROCESS_QUERY_LIMITED_INFORMATION) else {
+            return false;
+        };
+        let mut code = 0u32;
+        // SAFETY: valid handle; `code` is valid for writes.
+        unsafe { GetExitCodeProcess(p.0, &mut code) != 0 && code == STILL_ACTIVE }
+    }
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]

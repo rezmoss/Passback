@@ -111,8 +111,8 @@ pub enum ClientMsg {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct SessionInfo {
-    /// The OS session id.
-    pub session: i32,
+    /// The approval key (terminal session on Unix, parent process on Windows).
+    pub session: u64,
     /// Milliseconds since it was approved.
     pub approved_ms_ago: u64,
     /// Milliseconds since it last ran a command.

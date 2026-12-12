@@ -106,7 +106,7 @@ cargo build --release -p passback
 | `passback export` | Encrypted `.pbv` export with its own password and Secret Key; plaintext JSON only on explicit request |
 | `passback merge` | Merge another copy of the vault file changed on another device (field-level, conflicts kept in history) |
 | `passback shell` | Unlock once and run many commands; locks again after a while without use |
-| `passback serve` / `lock` / `kill` / `daemon status` / `daemon stop` | A background service that keeps the vault unlocked for your user (local socket only); every terminal session is approved with the master password first; `kill` locks everything and revokes every approval at once (Linux and macOS for now) |
+| `passback serve` / `lock` / `kill` / `daemon status` / `daemon stop` | A background service that keeps the vault unlocked for your user (a local socket or named pipe only your user can use); every terminal session is approved with the master password first; `kill` locks everything and revokes every approval at once |
 | `passback backup list` / `create` / `restore` / `delete` | Backups of the vault file, made automatically after every change; restoring one keeps your current password |
 | `passback change-password` / `kdf upgrade` | New master password, or stronger Argon2id parameters; local backups follow |
 | `passback secret-key show` / `emergency-kit` | Your Secret Key, and a page to print and keep offline for opening the vault on a new device |

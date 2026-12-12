@@ -1,9 +1,10 @@
 //! `passback serve`: keep one vault unlocked for this user and run vault commands
 //! for the CLI, so a terminal unlocks once instead of once per command.
 //!
-//! The daemon listens on `<device dir>/daemon.sock` (owner-only, in the owner-only
-//! device-state directory) and only answers processes of its own user, as the kernel
-//! reports the peer. A vault command typed anywhere for the vault it serves goes to
+//! The daemon listens on a local endpoint only its user may use
+//! (`passback_platform::ipc`: an owner-only Unix socket in the device-state
+//! directory, or a named pipe with a user-only DACL on Windows) and only answers
+//! processes of its own user, as the OS reports the peer. A vault command typed anywhere for the vault it serves goes to
 //! it: the daemon runs the same command code against the vault it holds, with the
 //! client's terminal and streams standing in for its own ([`crate::io::Term`]), one
 //! command at a time, in the client's working directory.
@@ -13,18 +14,14 @@
 //! idle time, on `passback lock`, or on the kill switch (`passback kill`, which also
 //! revokes every approval and still works if the daemon hangs: then it is stopped).
 
-#[cfg(unix)]
 pub(crate) use imp::*;
-
-#[cfg(not(unix))]
-pub(crate) use stub::*;
 
 use std::cell::Cell;
 
 thread_local! {
     /// The terminal session of the client the current command runs for: outer
     /// `None` when this thread isn't running a command for the daemon.
-    static CURRENT: Cell<Option<Option<i32>>> = const { Cell::new(None) };
+    static CURRENT: Cell<Option<Option<u64>>> = const { Cell::new(None) };
 }
 
 /// Whether the command running on this thread may use the held vault without the
@@ -72,29 +69,6 @@ fn build() -> String {
     format!("{} {}", i.version, i.commit)
 }
 
-#[cfg(not(unix))]
-mod stub {
-    use std::process::ExitCode;
-
-    use crate::vault_cmd::VaultArgs;
-
-    const NOT_YET: &str = "passback: the daemon is not available on Windows yet";
-
-    pub(crate) fn serve(_: &VaultArgs, _: std::time::Duration, _: bool, _: &passback_harden::Report) -> ExitCode {
-        note!("{NOT_YET}");
-        ExitCode::from(1)
-    }
-
-    pub(crate) fn forward(_: &crate::Cli) -> Option<u8> {
-        None
-    }
-
-    pub(crate) fn control(_: super::Control, _: &VaultArgs, _: bool) -> ExitCode {
-        note!("{NOT_YET}");
-        ExitCode::from(1)
-    }
-}
-
 /// `lock`, `kill`, `daemon status`, `daemon stop`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Control {
@@ -104,19 +78,16 @@ pub(crate) enum Control {
     Stop,
 }
 
-#[cfg(unix)]
 mod imp {
     use std::{
         io::{IsTerminal, Read, Write},
-        os::unix::{
-            fs::{FileTypeExt, PermissionsExt},
-            net::{UnixListener, UnixStream},
-        },
         path::{Path, PathBuf},
         process::ExitCode,
         sync::Mutex,
         time::{Duration, Instant},
     };
+
+    use passback_platform::ipc::{self, Conn, Endpoint};
 
     use clap::Parser;
     use passback_daemon::proto::{self, Bytes, ClientMsg, DaemonMsg, SecretLine, SessionInfo};
@@ -136,7 +107,7 @@ mod imp {
     const CLIENT_WAIT: Duration = Duration::from_secs(10 * 60);
 
     struct Files {
-        socket: PathBuf,
+        endpoint: Endpoint,
         pid: PathBuf,
         lock: PathBuf,
     }
@@ -144,34 +115,20 @@ mod imp {
     fn files(device: &Path) -> Files {
         let dir = device.parent().unwrap_or(Path::new("."));
         Files {
-            socket: dir.join("daemon.sock"),
+            endpoint: ipc::endpoint(dir),
             pid: dir.join("daemon.pid"),
             lock: dir.join("daemon.lock"),
         }
     }
 
-    /// Unix socket paths are short (about 104 bytes on macOS): bind and connect from
-    /// inside the directory with a relative name. Only called while no other thread
-    /// depends on the working directory (daemon start, the CLI before it runs).
-    fn in_dir<T>(path: &Path, f: impl FnOnce(&Path) -> std::io::Result<T>) -> std::io::Result<T> {
-        if path.as_os_str().len() < 100 {
-            return f(path);
-        }
-        let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else {
-            return f(path);
-        };
-        let back = std::env::current_dir()?;
-        std::env::set_current_dir(dir)?;
-        let r = f(Path::new(name));
-        std::env::set_current_dir(back)?;
-        r
-    }
-
-    fn connect(socket: &Path) -> Option<UnixStream> {
-        if !socket.exists() {
-            return None;
-        }
-        in_dir(socket, |p| UnixStream::connect(p)).ok()
+    /// Run `f` on a helper thread and give up after `t` (a pipe read has no timeout
+    /// on Windows, and a daemon that hangs must not hang the CLI with it).
+    fn within<T: Send + 'static>(t: Duration, f: impl FnOnce() -> Option<T> + Send + 'static) -> Option<T> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(f());
+        });
+        rx.recv_timeout(t).ok().flatten()
     }
 
     fn resolved(args: &VaultArgs) -> Result<passback_vault::paths::Paths, String> {
@@ -181,9 +138,14 @@ mod imp {
     }
 
     /// Say hello; the daemon's welcome, or `None` (no daemon, another build, another
-    /// vault).
-    fn hello(socket: &Path) -> Option<(UnixStream, String)> {
-        let mut s = connect(socket)?;
+    /// vault, no answer within 5 s).
+    fn hello(e: &Endpoint) -> Option<(Conn, String)> {
+        let e = e.clone();
+        within(Duration::from_secs(5), move || hello_now(&e))
+    }
+
+    fn hello_now(e: &Endpoint) -> Option<(Conn, String)> {
+        let mut s = ipc::connect(e).ok()?;
         s.set_read_timeout(Some(Duration::from_secs(5))).ok()?;
         proto::write(
             &mut s,
@@ -217,7 +179,7 @@ mod imp {
         }
         let paths = resolved(&cli.vault).ok()?;
         let f = files(&paths.device);
-        let (mut s, vault) = hello(&f.socket)?;
+        let (mut s, vault) = hello(&f.endpoint)?;
         if Path::new(&vault) != paths.vault {
             return None;
         }
@@ -243,7 +205,7 @@ mod imp {
     }
 
     /// Play the daemon's side of a command on this terminal until it is done.
-    fn relay(s: &mut UnixStream) -> u8 {
+    fn relay(s: &mut Conn) -> u8 {
         loop {
             let msg = match proto::read::<DaemonMsg>(s) {
                 Ok(Some(m)) => m,
@@ -308,7 +270,9 @@ mod imp {
             Control::Status => ClientMsg::Status,
             Control::Stop => ClientMsg::Stop,
         };
-        let answer = hello(&f.socket).and_then(|(mut s, _)| {
+        let endpoint = f.endpoint.clone();
+        let answer = within(Duration::from_secs(5), move || {
+            let (mut s, _) = hello_now(&endpoint)?;
             s.set_read_timeout(Some(Duration::from_secs(3))).ok()?;
             proto::write(&mut s, &msg).ok()?;
             proto::read::<DaemonMsg>(&mut s).ok()?
@@ -369,7 +333,8 @@ mod imp {
                 let pid = running.expect("checked");
                 match passback_platform::kill(pid) {
                     Ok(()) => {
-                        let _ = std::fs::remove_file(&f.socket);
+                        #[cfg(unix)]
+                        let _ = std::fs::remove_file(f.endpoint.path());
                         say_done(json, "the daemon did not answer and was stopped");
                         ExitCode::SUCCESS
                     }
@@ -442,17 +407,13 @@ mod imp {
             return ExitCode::from(1);
         }
         // Holding the lock: a socket left at the name is from a daemon that died.
-        if std::fs::symlink_metadata(&f.socket).is_ok_and(|m| m.file_type().is_socket()) {
-            let _ = std::fs::remove_file(&f.socket);
-        }
-        let listener = match in_dir(&f.socket, |p| UnixListener::bind(p)) {
+        let listener = match ipc::Listener::bind(&f.endpoint) {
             Ok(l) => l,
             Err(e) => {
-                note!("passback: cannot listen on {}: {e}", f.socket.display());
+                note!("passback: cannot listen on {}: {e}", f.endpoint.describe());
                 return ExitCode::from(1);
             }
         };
-        let _ = std::fs::set_permissions(&f.socket, std::fs::Permissions::from_mode(0o600));
         if let Err(e) = write_pid(&f.pid) {
             note!("passback: cannot write {}: {e}", f.pid.display());
             return ExitCode::from(1);
@@ -472,14 +433,15 @@ mod imp {
             lock_after.as_secs()
         );
         let vault = paths.vault.to_string_lossy().into_owned();
-        let me = passback_platform::euid();
-        for stream in listener.incoming() {
-            let Ok(stream) = stream else { continue };
-            // Only this user's processes, as the kernel reports them.
-            let Ok(peer) = passback_platform::peer(&stream) else {
+        // The daemon lock is held for the life of the process (the loop never ends).
+        let _lock = lock;
+        loop {
+            let Ok((stream, peer)) = listener.accept() else {
+                std::thread::sleep(Duration::from_millis(50));
                 continue;
             };
-            if peer.uid != me {
+            // Only this user's processes, as the OS reports them.
+            if !peer.same_user {
                 continue;
             }
             let (args, vault, hardening, files) = (
@@ -487,22 +449,16 @@ mod imp {
                 vault.clone(),
                 hardening.clone(),
                 Files {
-                    socket: f.socket.clone(),
+                    endpoint: f.endpoint.clone(),
                     pid: f.pid.clone(),
                     lock: f.lock.clone(),
                 },
             );
             std::thread::spawn(move || {
-                let session = peer.pid.and_then(passback_platform::session_of);
-                if let Err(e) = handle(stream, session, &args, &vault, &hardening, &files) {
-                    let _ = e;
-                }
+                let _ = handle(stream, peer.session, &args, &vault, &hardening, &files);
             });
         }
-        drop(lock);
-        ExitCode::SUCCESS
     }
-
     fn write_pid(path: &Path) -> std::io::Result<()> {
         let mut f = passback_harden::fs::open_lock_private(path)?;
         f.set_len(0)?;
@@ -517,7 +473,7 @@ mod imp {
         f: &Files,
         lock_after: Duration,
     ) -> ExitCode {
-        if hello(&f.socket).is_some() {
+        if hello(&f.endpoint).is_some() {
             note!("passback: a daemon is already running on this device (`passback daemon status`)");
             return ExitCode::from(1);
         }
@@ -549,7 +505,7 @@ mod imp {
         };
         let start = Instant::now();
         while start.elapsed() < Duration::from_secs(10) {
-            if hello(&f.socket).is_some() {
+            if hello(&f.endpoint).is_some() {
                 note!("passback: daemon started (pid {})", child.id());
                 return ExitCode::SUCCESS;
             }
@@ -561,8 +517,8 @@ mod imp {
 
     /// One connection: hello, then one request.
     fn handle(
-        mut s: UnixStream,
-        session: Option<i32>,
+        mut s: Conn,
+        session: Option<u64>,
         args: &VaultArgs,
         vault: &str,
         hardening: &passback_harden::Report,
@@ -650,7 +606,8 @@ mod imp {
                 held::lock_now("daemon stopped", "daemon: passback daemon stop");
                 held::uninstall();
                 let _ = proto::write(&mut s, &DaemonMsg::Ok);
-                let _ = std::fs::remove_file(&files.socket);
+                #[cfg(unix)]
+                let _ = std::fs::remove_file(files.endpoint.path());
                 let _ = std::fs::remove_file(&files.pid);
                 std::process::exit(0);
             }
@@ -666,7 +623,7 @@ mod imp {
 
     /// The client's terminal and streams, over the socket.
     struct Remote {
-        s: UnixStream,
+        s: Conn,
         stderr_tty: bool,
     }
 
@@ -720,8 +677,8 @@ mod imp {
 
     /// Run one vault command for a client; its exit code.
     fn run_for(
-        s: &UnixStream,
-        session: Option<i32>,
+        s: &Conn,
+        session: Option<u64>,
         argv: Vec<String>,
         cwd: &str,
         stderr_tty: bool,
