@@ -4,11 +4,11 @@ Open-source password and secrets manager for people and AI agents. One binary fo
 every platform that works as a CLI, as a local service with a web UI, or as a
 self-hosted sync server.
 
-> Status: early development. The cryptographic core, vault format, release pipeline
-> and the vault commands (items, history, generators, one-time codes, search,
-> cross-references, named vaults, templates, attachments, security reports, import,
-> export, merge) are in place; backups and the interactive shell come next. Not ready
-> for real secrets yet.
+> Status: early development. The command-line password manager is complete: items,
+> history, generators, one-time codes, search, cross-references, named vaults,
+> templates, attachments, security reports, import, export, merge, backups, an
+> interactive shell and password changes. The local service with a web UI comes
+> next. Not audited, so not ready for real secrets yet.
 
 ## Why I'm building this
 
@@ -128,7 +128,7 @@ and the state that guards it; `passback security` says so.
 |---|---|
 | `passback-crypto` | KDF, unlock keys, committing AEAD, X-Wing, composite signatures, key hierarchy, self-tests |
 | `passback-format` | The `.pbv` vault file: account header, records, signed commits, Merkle state, rollback/fork checkpoints |
-| `passback-vault` | The unlocked vault: one `.pbv` file, device state and rollback checkpoints, items, generators, one-time codes |
+| `passback-vault` | The unlocked vault: one `.pbv` file, device state and rollback checkpoints, items, generators, one-time codes, search, reports, import/export, merge, backups |
 | `passback-harden` | Process hardening and locked secret memory |
 | `passback` | The binary |
 
