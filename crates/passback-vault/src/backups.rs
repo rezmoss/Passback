@@ -771,6 +771,23 @@ impl Rewind {
         &self.changes
     }
 
+    /// Log what is about to happen in this device's audit log, before [`Rewind::commit`]
+    /// (so a refused log stops it before anything changes).
+    pub fn audit(&mut self, action: &str, client: &str, detail: &str, now_ms: u64) -> Result<()> {
+        let event = passback_format::audit::Event {
+            time_ms: now_ms,
+            action: action.to_owned(),
+            vault: None,
+            item: None,
+            client: client.to_owned(),
+            detail: detail.to_owned(),
+        };
+        // Only the audit head changes; carrying the saved state on keeps the rewind's
+        // compare-and-replace against the entry this plan read.
+        self.device = crate::audit::append(&self.paths, self.file.account(), &event)?;
+        Ok(())
+    }
+
     /// Do it. Restore, in this order: the current file is copied to the backups; the
     /// restored state is saved as *pending* next to the current checkpoints (both
     /// files now open); the restored file is written; the pending state becomes the
@@ -789,6 +806,7 @@ impl Rewind {
             secret_key: self.secret_key.as_ref().map(crate::copy_key),
             checkpoints,
             pending,
+            audit: None,
         };
         if self.restore.is_some() {
             self.device

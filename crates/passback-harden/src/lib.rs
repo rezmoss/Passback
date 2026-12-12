@@ -13,7 +13,8 @@
 //! [`SecureBuf`] holds long-lived secrets in memory that is page-aligned, surrounded
 //! by inaccessible guard pages (so overflows fault instead of reading neighbours),
 //! locked into RAM (`mlock` / `VirtualLock`, never swapped), excluded from core dumps
-//! (`MADV_DONTDUMP` on Linux), and zeroed before release.
+//! (`MADV_DONTDUMP` on Linux), and zeroed before release. [`LockedBytes`] puts keys of
+//! up to 32 bytes in slots of such pages, many keys per page.
 
 #![deny(missing_docs)]
 
@@ -21,7 +22,10 @@ use core::fmt;
 
 pub mod alloc;
 pub mod fs;
+pub mod slots;
 pub mod tty;
+
+pub use slots::LockedBytes;
 
 /// What [`harden_process`] managed to apply.
 #[derive(Debug, Default, Clone)]

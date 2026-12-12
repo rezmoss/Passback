@@ -644,6 +644,7 @@ dependencies = [
  "hmac",
  "ml-dsa",
  "ml-kem",
+ "passback-harden",
  "sha1",
  "sha2",
  "sha3 0.11.0",

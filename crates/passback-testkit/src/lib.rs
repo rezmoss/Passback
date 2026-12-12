@@ -79,11 +79,14 @@ pub enum Surface {
     /// byte picks the format, the rest is the file. Whatever is accepted must be valid
     /// items that serialize (names cleaned, folders well formed).
     ImportFile,
+    /// `audit::parse` (this device's audit log), then a replay of its chain with the
+    /// fixed key and seed signer. Whatever parses must frame back to the same bytes.
+    AuditFile,
 }
 
 impl Surface {
     /// All surfaces.
-    pub const ALL: [Surface; 19] = [
+    pub const ALL: [Surface; 20] = [
         Surface::SealedBox,
         Surface::SealedOpen,
         Surface::Record,
@@ -103,6 +106,7 @@ impl Surface {
         Surface::ChunkHeader,
         Surface::PwnedFile,
         Surface::ImportFile,
+        Surface::AuditFile,
     ];
 
     /// Selector byte to surface.
@@ -249,6 +253,25 @@ pub fn exercise(surface: Surface, data: &[u8]) {
                 let w = std::str::from_utf8(&want).expect("hex");
                 let expect = p.iter().find(|(h, _)| h == w).map(|(_, c)| *c);
                 assert_eq!(got, Ok(expect), "binary search disagrees with a scan of a sorted file");
+            }
+        }
+        Surface::AuditFile => {
+            use passback_format::audit;
+            let Ok(p) = audit::parse(data) else { return };
+            let again: Vec<u8> = p.records.iter().flat_map(|(r, _)| r.framed()).collect();
+            assert_eq!(
+                &data[audit::HEADER_LEN..],
+                &again[..],
+                "an audit log does not frame back"
+            );
+            let key = Key32::from_bytes(FUZZ_KEY);
+            let signer = SigningKey::from_seed(Key32::from_bytes([0x11; 32]));
+            let mut c = audit::Chain::new(p.account_id, p.device_id);
+            for (r, _) in &p.records {
+                let _ = c.open(&key, r);
+                if c.apply(r, signer.public()).is_err() {
+                    break;
+                }
             }
         }
         Surface::ImportFile => {
@@ -407,11 +430,39 @@ pub fn seeds() -> Vec<(Surface, Vec<u8>)> {
             ]
             .concat(),
         ),
+        (Surface::AuditFile, sample_audit_log()),
         (
             Surface::SearchQuery,
             br#"exam "a b" /ex.*le/ -type:note tag:dev folder:Work url:example field:username=us is:favorite"#.to_vec(),
         ),
     ]
+}
+
+/// A valid audit log: an entry, a failed unlock and a signed checkpoint, under the
+/// fixed key and the seed signer.
+pub fn sample_audit_log() -> Vec<u8> {
+    use passback_format::audit;
+    let key = Key32::from_bytes(FUZZ_KEY);
+    let signer = SigningKey::from_seed(Key32::from_bytes([0x11; 32]));
+    let mut c = audit::Chain::new([1; 16], [2; 16]);
+    let mut out = audit::header(&[1; 16], &[2; 16]);
+    let event = audit::Event {
+        time_ms: 1,
+        action: "reveal".into(),
+        vault: Some([3; 16]),
+        item: Some([4; 16]),
+        client: "cli".into(),
+        detail: "field password".into(),
+    };
+    let e = c.entry(&key, &event).expect("entry");
+    c.apply(&e, signer.public()).expect("chain");
+    let f = c.failed(2, "cli").expect("failed");
+    c.apply(&f, signer.public()).expect("chain");
+    let cp = c.checkpoint(&signer).expect("checkpoint");
+    for r in [e, f, cp] {
+        out.extend(r.framed());
+    }
+    out
 }
 
 /// A small valid vault file (password [`FUZZ_PASSWORD`], minimum KDF parameters).
@@ -466,6 +517,12 @@ pub fn sample_device_state() -> Vec<u8> {
             )]
             .into(),
         ),
+        // An audit log head, so mutations reach its parser too.
+        audit: Some(passback_vault::device::AuditHead {
+            count: 2,
+            hash: [5; 32],
+            len: 300,
+        }),
     };
     d.set_account(&SEED_ACCOUNT, &seed_account_key(), &state);
     d.to_bytes().expect("serialize").to_vec()

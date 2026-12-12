@@ -39,6 +39,11 @@ fn session() -> MutexGuard<'static, Option<Session>> {
     SESSION.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// Whether a shell session is running in this process.
+pub(crate) fn active() -> bool {
+    session().is_some()
+}
+
 /// The shell's unlocked vault, taken out for one command (`None` outside a shell, or
 /// when it is locked).
 pub(crate) fn take() -> Option<Vault> {

@@ -74,6 +74,7 @@ fn same_entry(a: &EntryV1, b: &EntryV1) -> bool {
         _ => false,
     };
     pending
+        && a.audit == b.audit
         && a.mac == b.mac
         && a.secret_key.as_deref().map(String::as_str) == b.secret_key.as_deref().map(String::as_str)
         && same_cps(&a.vaults, &b.vaults)
@@ -236,7 +237,18 @@ struct EntryV1 {
     /// A restore in progress (see [`AccountState::pending`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pending: Option<BTreeMap<String, CheckpointV1>>,
+    /// Where this device's audit log stood at its last write (see [`AccountState::audit`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    audit: Option<AuditHeadV1>,
     mac: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct AuditHeadV1 {
+    count: u64,
+    hash: String,
+    len: u64,
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -259,6 +271,28 @@ pub struct AccountState {
     /// and the restored file openable, whichever is on disk. Ordinary saves keep it;
     /// it goes once a session on the restored history saves, or by a rewind.
     pub pending: Option<BTreeMap<Id, Checkpoint>>,
+    /// Where this device's audit log of the account stood after its last write. Kept
+    /// here, under the entry's MAC, so a log with records cut off its end (or
+    /// replaced by an older copy) is detected. Saves never take it from the caller:
+    /// they keep what is on disk; only [`DeviceState::commit_audit`] moves it.
+    pub audit: Option<AuditHead>,
+}
+
+/// What a save does to the audit head.
+enum AuditChange {
+    Set(AuditHead),
+    Forget,
+}
+
+/// A position in an audit log (see `passback_format::audit`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AuditHead {
+    /// Chained records up to here.
+    pub count: u64,
+    /// Chain hash after them.
+    pub hash: [u8; 32],
+    /// File length up to here (checkpoint records included).
+    pub len: u64,
 }
 
 /// The device state file, loaded.
@@ -431,10 +465,22 @@ impl DeviceState {
             Some(s) => Some(SecretKey::parse(s).map_err(|_| DeviceError::Tampered)?),
             None => None,
         };
+        let audit = match &e.audit {
+            Some(a) => Some(AuditHead {
+                count: a.count,
+                hash: hex::decode(&a.hash)
+                    .ok()
+                    .and_then(|h| h.try_into().ok())
+                    .ok_or(DeviceError::Tampered)?,
+                len: a.len,
+            }),
+            None => None,
+        };
         let state = AccountState {
             secret_key,
             checkpoints,
             pending,
+            audit,
         };
         let want = self.mac(account, &state, ak);
         let got = hex::decode(&e.mac).map_err(|_| DeviceError::Tampered)?;
@@ -451,6 +497,11 @@ impl DeviceState {
             secret_key: state.secret_key.as_ref().map(|k| k.to_display()),
             vaults: write_cps(&state.checkpoints),
             pending: state.pending.as_ref().map(write_cps),
+            audit: state.audit.map(|a| AuditHeadV1 {
+                count: a.count,
+                hash: hex::encode(a.hash),
+                len: a.len,
+            }),
             mac: hex::encode(self.mac(account, state, ak)),
         };
         self.accounts.insert(*account, entry);
@@ -492,6 +543,46 @@ impl DeviceState {
         in_history: Option<&dyn Fn(&Checkpoint) -> bool>,
         carry_pending: bool,
     ) -> Result<(), DeviceError> {
+        self.save_entry(account, ak, state, in_history, carry_pending, None)
+    }
+
+    /// Record that this device's audit log of `account` now stands at `head`: same
+    /// locking, re-read and atomic write as [`DeviceState::commit_account`], changing
+    /// only the audit head (the rest of the entry stays as on disk). Refuses to move
+    /// it back (`Stale`): two writers of one log take its lock, so a lower head on
+    /// this call means another session already wrote past it.
+    pub fn commit_audit(&mut self, account: &Id, ak: &AccountKey, head: AuditHead) -> Result<(), DeviceError> {
+        self.save_entry(
+            account,
+            ak,
+            &AccountState::default(),
+            None,
+            true,
+            Some(AuditChange::Set(head)),
+        )
+    }
+
+    /// Forget the audit head (after the log was set aside by `audit reset`).
+    pub fn forget_audit(&mut self, account: &Id, ak: &AccountKey) -> Result<(), DeviceError> {
+        self.save_entry(
+            account,
+            ak,
+            &AccountState::default(),
+            None,
+            true,
+            Some(AuditChange::Forget),
+        )
+    }
+
+    fn save_entry(
+        &mut self,
+        account: &Id,
+        ak: &AccountKey,
+        state: &AccountState,
+        in_history: Option<&dyn Fn(&Checkpoint) -> bool>,
+        carry_pending: bool,
+        audit: Option<AuditChange>,
+    ) -> Result<(), DeviceError> {
         if let Some(dir) = self.path.parent() {
             fsutil::create_private_dir(dir)?;
         }
@@ -519,6 +610,24 @@ impl DeviceState {
         // one written, unopenable. It goes only once this session's history contains
         // it (the restored file was opened and moved on), or by a rewind.
         let mut carried = None;
+        // The audit head always comes from disk (or from `audit` when that is what
+        // this save is for): a session's own copy may be behind the log.
+        let on_disk_audit = fresh.account(account, ak).ok().flatten().and_then(|s| s.audit);
+        if let Some(change) = audit {
+            let new = match change {
+                AuditChange::Set(new) => {
+                    if on_disk_audit.is_some_and(|old| old.count > new.count || old.len > new.len) {
+                        return Err(DeviceError::Stale);
+                    }
+                    Some(new)
+                }
+                AuditChange::Forget => None,
+            };
+            let current = fresh.account(account, ak)?.unwrap_or_default();
+            let with = AccountState { audit: new, ..current };
+            fresh.set_account(account, ak, &with);
+            return fresh.finish_save(self);
+        }
         match in_history {
             Some(in_history) => {
                 if let Some(on_disk) = fresh.account(account, ak)? {
@@ -543,26 +652,31 @@ impl DeviceState {
                 }
             }
         }
-        match carried {
-            Some(pending) if state.pending.is_none() => {
-                let with = AccountState {
-                    secret_key: state.secret_key.as_ref().map(|k| SecretKey::from_bytes(*k.expose())),
-                    checkpoints: state.checkpoints.clone(),
-                    pending: Some(pending),
-                };
-                fresh.set_account(account, ak, &with);
-            }
-            _ => fresh.set_account(account, ak, state),
-        }
-        let bytes = fresh.to_bytes()?;
+        let with = AccountState {
+            secret_key: state.secret_key.as_ref().map(|k| SecretKey::from_bytes(*k.expose())),
+            checkpoints: state.checkpoints.clone(),
+            pending: match carried {
+                Some(pending) if state.pending.is_none() => Some(pending),
+                _ => state.pending.clone(),
+            },
+            audit: on_disk_audit,
+        };
+        fresh.set_account(account, ak, &with);
+        fresh.finish_save(self)
+        // `lock` (taken above) is released when this returns.
+    }
+
+    /// Write `self` (a fresh copy with one entry changed, under the lock) and make it
+    /// `into`'s state.
+    fn finish_save(mut self, into: &mut DeviceState) -> Result<(), DeviceError> {
+        let bytes = self.to_bytes()?;
         if bytes.len() as u64 > MAX_DEVICE_FILE {
-            return Err(DeviceError::Corrupt(self.path.clone()));
+            return Err(DeviceError::Corrupt(into.path.clone()));
         }
-        fsutil::write_atomic(&self.path, &bytes)?;
-        fresh.persisted_id = true;
-        *self = fresh;
+        fsutil::write_atomic(&into.path, &bytes)?;
+        self.persisted_id = true;
+        *into = self;
         Ok(())
-        // `lock` is released on drop.
     }
 
     /// Replace an account's checkpoints with `state` even if that moves them back:
@@ -595,7 +709,8 @@ impl DeviceState {
     fn mac(&self, account: &Id, state: &AccountState, ak: &AccountKey) -> [u8; 32] {
         // Sized up front: the buffer holds the Secret Key and must never be reallocated
         // (a reallocation would leave a copy in freed memory).
-        let pending = state.pending.as_ref().map_or(0, |p| 5 + p.len() * 56);
+        let pending =
+            state.pending.as_ref().map_or(0, |p| 5 + p.len() * 56) + if state.audit.is_some() { 49 } else { 0 };
         let mut w = Writer::with_capacity(16 + 16 + 1 + 16 + 4 + state.checkpoints.len() * 56 + pending);
         w.fixed(&self.device_id).fixed(account);
         match &state.secret_key {
@@ -612,6 +727,9 @@ impl DeviceState {
             for c in p.values() {
                 w.fixed(&c.to_bytes());
             }
+        }
+        if let Some(a) = &state.audit {
+            w.u8(2).u64(a.count).fixed(&a.hash).u64(a.len);
         }
         let input = Zeroizing::new(w.finish());
         let key = hash::hkdf_key(ak.key().expose(), b"", b"passback/v1/device-state-mac");
@@ -697,6 +815,7 @@ mod tests {
             secret_key: None,
             checkpoints: [(v, cp)].into(),
             pending: None,
+            audit: None,
         };
         s.commit_account(account, key, &state, &always).unwrap();
     }
@@ -733,6 +852,7 @@ mod tests {
             secret_key: None,
             checkpoints: cps,
             pending,
+            audit: None,
         };
         // Two sessions read the same entry (say, one with a pending restore).
         let mut first = DeviceState::load(path.clone()).unwrap();
@@ -1121,6 +1241,7 @@ mod tests {
             secret_key: Some(sk),
             checkpoints: BTreeMap::new(),
             pending: None,
+            audit: None,
         };
         let printed = format!("{state:?}");
         assert!(!printed.contains(&text) && !printed.contains("171"), "{printed}");
@@ -1152,6 +1273,7 @@ mod tests {
             secret_key: None,
             checkpoints,
             pending: None,
+            audit: None,
         };
         assert!(matches!(
             state.commit_account(&[1; 16], &ak, &big, &always),

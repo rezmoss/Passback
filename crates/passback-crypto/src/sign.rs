@@ -32,12 +32,29 @@ pub const PUBLIC_KEY_LEN: usize = ED_PK + ML_PK;
 pub const SIGNATURE_LEN: usize = ED_SIG + ML_SIG;
 const ML_CTX: &[u8] = b"passback/v1";
 
-/// A composite signing key.
+/// A composite signing key. Only the seed is kept (in a locked slot); the Ed25519
+/// and ML-DSA keys are expanded from it for each signature and wiped right after,
+/// so no expanded private key sits in ordinary memory while a vault stays unlocked.
 pub struct SigningKey {
     seed: Key32,
-    ed: ed25519_dalek::SigningKey,
-    ml: ml_dsa::SigningKey<MlDsa65>,
     public: VerifyingKey,
+}
+
+/// Both private keys from a seed. Both types wipe themselves on drop.
+fn expand(seed: &Key32) -> (ed25519_dalek::SigningKey, ml_dsa::SigningKey<MlDsa65>) {
+    let mut expanded = Zeroizing::new([0u8; 64]);
+    let mut xof = Shake256::default();
+    xof.update(b"passback/v1/sig-seed");
+    xof.update(seed.expose());
+    xof.finalize_xof().read(&mut expanded[..]);
+
+    let mut ed_seed = Zeroizing::new([0u8; 32]);
+    ed_seed.copy_from_slice(&expanded[..32]);
+    let ed = ed25519_dalek::SigningKey::from_bytes(&ed_seed);
+    let mut ml_seed = Zeroizing::new([0u8; 32]);
+    ml_seed.copy_from_slice(&expanded[32..]);
+    let ml = ml_dsa::SigningKey::<MlDsa65>::from_seed(&(*ml_seed).into());
+    (ed, ml)
 }
 
 /// A composite verifying key (`ed25519_pk || mldsa65_pk`).
@@ -81,19 +98,7 @@ impl SigningKey {
 
     /// Rebuild from a stored seed.
     pub fn from_seed(seed: Key32) -> Self {
-        let mut expanded = Zeroizing::new([0u8; 64]);
-        let mut xof = Shake256::default();
-        xof.update(b"passback/v1/sig-seed");
-        xof.update(seed.expose());
-        xof.finalize_xof().read(&mut expanded[..]);
-
-        let mut ed_seed = Zeroizing::new([0u8; 32]);
-        ed_seed.copy_from_slice(&expanded[..32]);
-        let ed = ed25519_dalek::SigningKey::from_bytes(&ed_seed);
-        let mut ml_seed = Zeroizing::new([0u8; 32]);
-        ml_seed.copy_from_slice(&expanded[32..]);
-        let ml = ml_dsa::SigningKey::<MlDsa65>::from_seed(&(*ml_seed).into());
-
+        let (ed, ml) = expand(&seed);
         let ed_pub = ed.verifying_key();
         let ml_pub = ml.verifying_key();
         let mut bytes = ed_pub.to_bytes().to_vec();
@@ -103,7 +108,7 @@ impl SigningKey {
             ed: ed_pub,
             ml: ml_pub,
         };
-        Self { seed, ed, ml, public }
+        Self { seed, public }
     }
 
     /// The seed, for storage inside an encrypted envelope.
@@ -119,9 +124,9 @@ impl SigningKey {
     /// Sign `msg` under a context label (e.g. `"commit"`, `"device-cert"`).
     pub fn sign(&self, context: &str, msg: &[u8]) -> Result<Vec<u8>> {
         let m = message(context, msg);
-        let ed_sig = self.ed.sign(&m);
-        let ml_sig = self
-            .ml
+        let (ed, ml) = expand(&self.seed);
+        let ed_sig = ed.sign(&m);
+        let ml_sig = ml
             .expanded_key()
             .sign_deterministic(&m, ML_CTX)
             .map_err(|_| Error::Malformed("ml-dsa signing failed"))?;

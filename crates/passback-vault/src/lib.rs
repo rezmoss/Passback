@@ -19,6 +19,7 @@
 #![deny(missing_docs)]
 
 pub mod attachments;
+pub mod audit;
 pub mod backups;
 pub mod device;
 mod fsutil;
@@ -74,6 +75,11 @@ pub enum VaultError {
     /// A vault already exists at this path.
     #[error("a vault already exists at {0}")]
     AlreadyInitialized(PathBuf),
+    /// This device's audit log is damaged (cut short, missing while recorded, edited
+    /// or not matching its head). Nothing is logged or opened past it until it is set
+    /// aside (`audit::reset`).
+    #[error("this device's audit log is damaged ({0}); `passback audit reset` sets it aside and starts a new one")]
+    AuditDamaged(&'static str),
     /// Another Passback process has this vault open.
     #[error("the vault is in use by another Passback process")]
     Busy,
@@ -156,6 +162,7 @@ impl VaultError {
             VaultError::NeedSecretKey | VaultError::WrongFactors => ErrorKind::Auth,
             VaultError::Integrity(_)
             | VaultError::AttachmentCorrupt
+            | VaultError::AuditDamaged(_)
             | VaultError::Device(DeviceError::Tampered | DeviceError::Corrupt(_) | DeviceError::Stale) => {
                 ErrorKind::Integrity
             }
@@ -213,6 +220,11 @@ pub struct Vault {
     poisoned: bool,
     /// The file was written since it was opened or last backed up.
     wrote: bool,
+    /// Who this session's audit entries name (`Vault::set_client`).
+    client: String,
+    /// Items (vault, item) looked up one at a time (`Vault::find`) since
+    /// `Vault::take_touched`.
+    touched: std::sync::Mutex<Vec<(Id, Id)>>,
     #[cfg(test)]
     crash_before_checkpoint: bool,
 }
@@ -369,6 +381,8 @@ impl Vault {
             _lock: lock,
             poisoned: false,
             wrote: false,
+            client: "library".to_owned(),
+            touched: Default::default(),
             #[cfg(test)]
             crash_before_checkpoint: false,
         };
@@ -444,6 +458,8 @@ impl Vault {
             _lock: lock,
             poisoned: false,
             wrote: false,
+            client: "library".to_owned(),
+            touched: Default::default(),
             #[cfg(test)]
             crash_before_checkpoint: false,
         };
@@ -452,6 +468,7 @@ impl Vault {
                 secret_key: v.secret_key.as_ref().map(copy_key),
                 checkpoints: current,
                 pending: None,
+                audit: None,
             };
             let account = v.file.account();
             v.device
@@ -473,6 +490,7 @@ impl Vault {
             secret_key: self.secret_key.as_ref().map(copy_key),
             checkpoints: self.file.checkpoints(),
             pending: None,
+            audit: None,
         };
         let account = self.file.account();
         let file = &self.file;

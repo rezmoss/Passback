@@ -56,6 +56,9 @@ pub enum FormatError {
     /// Two different histories exist for the same sequence number.
     #[error("fork detected at seq {0}")]
     Fork(u64),
+    /// An audit log is damaged, out of order or not an audit log.
+    #[error("audit log: {0}")]
+    Audit(&'static str),
     /// A size or count limit was exceeded.
     #[error("limit exceeded: {0}")]
     Limit(&'static str),

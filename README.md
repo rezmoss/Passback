@@ -77,7 +77,8 @@ release) a way for scripts and AI agents to use a secret without ever seeing it.
 - **Post-quantum from day one:** X-Wing (ML-KEM-768 + X25519) for sharing, and Ed25519 + ML-DSA-65 signatures where both must verify.
 - **Tamper-evident vaults:** every change is a signed, hash-chained commit with a Merkle root. A sync server can't alter, drop, hide or roll back items without detection.
 - **Committing AEAD:** XChaCha20-Poly1305 with key commitment; every ciphertext is bound to its purpose, vault, item and version.
-- **Hardened process:** no core dumps, anti-debugger, locked and guarded secret memory, self-tests at every start.
+- **Hardened process:** no core dumps, anti-debugger, keys in locked and guarded memory, self-tests at every start.
+- **Audit log from day one:** every access on a device is written to an encrypted, hash-chained, signed log; a log that was edited or cut short stops the vault from opening until you look.
 - **No network unless you enable it:** the default binary links no networking code, and there is no telemetry.
 - **Verifiable releases:** reproducible builds, Sigstore signatures, SLSA provenance and an SBOM.
 
@@ -108,6 +109,7 @@ cargo build --release -p passback
 | `passback backup list` / `create` / `restore` / `delete` | Backups of the vault file, made automatically after every change; restoring one keeps your current password |
 | `passback change-password` / `kdf upgrade` | New master password, or stronger Argon2id parameters; local backups follow |
 | `passback secret-key show` / `emergency-kit` | Your Secret Key, and a page to print and keep offline for opening the vault on a new device |
+| `passback audit show` / `reset` | This device's audit log of the vault: every unlock (failed ones too), view, reveal and change, encrypted, hash-chained and signed |
 | `passback device reset` | Trust the vault as it is now on this device, after a backup was restored on purpose elsewhere |
 | `passback version` | Version, target, compiled-in features |
 | `passback selftest` | Run the cryptographic self-tests |

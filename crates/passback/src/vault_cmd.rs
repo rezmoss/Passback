@@ -307,6 +307,9 @@ pub enum VaultCmd {
         #[arg(long, value_name = "FILE")]
         out: PathBuf,
     },
+    /// This device's audit log of the vault: every unlock, read, reveal and change.
+    #[command(subcommand)]
+    Audit(audit::AuditCmd),
 }
 
 /// `vault` subcommands.
@@ -808,6 +811,7 @@ impl std::ops::DerefMut for Held {
 impl Drop for Held {
     fn drop(&mut self) {
         let Some(mut v) = self.0.take() else { return };
+        audit::log_access(&mut v);
         if v.changed()
             && let Err(e) = v.backup(now_ms())
         {
@@ -913,9 +917,33 @@ pub(crate) fn needs_own_lock(cmd: &VaultCmd) -> bool {
 /// key file.
 #[allow(clippy::type_complexity)]
 fn unlock(args: &VaultArgs, input: &mut Input) -> Res<(Vault, Zeroizing<String>, Option<Zeroizing<Vec<u8>>>)> {
+    unlock_logged(args, input, true)
+}
+
+/// [`unlock`]; with `log` false the unlock isn't written to the audit log (only for
+/// `audit reset`, which must get past a damaged log and logs once it is replaced).
+#[allow(clippy::type_complexity)]
+fn unlock_logged(
+    args: &VaultArgs,
+    input: &mut Input,
+    log: bool,
+) -> Res<(Vault, Zeroizing<String>, Option<Zeroizing<Vec<u8>>>)> {
     let mut f = Factors::read(args, input, false)?;
-    let (vault, notices) = f.with(input, |p, u| Vault::open(p.clone(), u))?;
+    let (mut vault, notices) = match f.with(input, |p, u| Vault::open(p.clone(), u)) {
+        Ok(r) => r,
+        Err(e) => {
+            if e.code == 3 {
+                audit::log_failed_unlock(&f.paths);
+            }
+            return Err(e);
+        }
+    };
     tell(&notices);
+    if log {
+        audit::log_unlock(&mut vault)?;
+    } else {
+        vault.set_client(audit::client());
+    }
     Ok((vault, std::mem::take(&mut f.password), f.key_file.take()))
 }
 
@@ -965,6 +993,7 @@ macro_rules! say {
 
 // After `say!`, which they use.
 mod account;
+mod audit;
 mod report;
 mod transfer;
 
@@ -1686,6 +1715,7 @@ pub fn run(cmd: VaultCmd, args: &VaultArgs, json_out: bool) -> Res<()> {
 }
 
 fn run_cmd(cmd: VaultCmd, args: &VaultArgs, json_out: bool, input: &mut Input) -> Res<()> {
+    audit::begin(&cmd);
     match cmd {
         VaultCmd::Init {
             no_secret_key,
@@ -2189,6 +2219,7 @@ fn run_cmd(cmd: VaultCmd, args: &VaultArgs, json_out: bool, input: &mut Input) -
         VaultCmd::Device(c) => account::device(c, args, json_out, input)?,
         VaultCmd::SecretKey(c) => account::secret_key(c, args, json_out, input)?,
         VaultCmd::EmergencyKit { out } => account::emergency_kit(out, args, json_out, input)?,
+        VaultCmd::Audit(c) => audit::run(c, args, json_out, input)?,
         VaultCmd::Rm { item } => {
             let mut v = open(args, input)?;
             let e = v.find(&item)?;

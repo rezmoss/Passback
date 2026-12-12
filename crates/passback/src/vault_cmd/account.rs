@@ -329,9 +329,10 @@ pub(super) fn backup(cmd: BackupCmd, args: &VaultArgs, json_out: bool, input: &m
         BackupCmd::Restore { backup, yes } => {
             needs_yes(yes, input, "restoring a backup")?;
             let mut f = Factors::read(args, input, true)?;
-            let plan = f.with(input, |p, u| Rewind::prepare_restore(p, u, &backup, now_ms()))?;
+            let mut plan = f.with(input, |p, u| Rewind::prepare_restore(p, u, &backup, now_ms()))?;
             let changes = show_changes(plan.changes(), json_out);
             confirm(yes, input, "restoring a backup")?;
+            plan.audit("backup-restore", super::audit::client(), &backup, now_ms())?;
             let saved = plan.commit(now_ms())?;
             let saved = saved.and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()));
             if json_out {
@@ -355,9 +356,10 @@ pub(super) fn device(cmd: DeviceCmd, args: &VaultArgs, json_out: bool, input: &m
     let DeviceCmd::Reset { yes } = cmd;
     needs_yes(yes, input, "resetting this device's checkpoints")?;
     let mut f = Factors::read(args, input, false)?;
-    let plan = f.with(input, Rewind::prepare_reset)?;
+    let mut plan = f.with(input, Rewind::prepare_reset)?;
     let changes = show_changes(plan.changes(), json_out);
     confirm(yes, input, "resetting this device's checkpoints")?;
+    plan.audit("device-reset", super::audit::client(), "", now_ms())?;
     plan.commit(now_ms())?;
     if json_out {
         print_json(json!({"status": "reset", "vaults": changes}))?;

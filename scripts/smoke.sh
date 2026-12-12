@@ -3,7 +3,7 @@
 #   scripts/smoke.sh <path-to-binary> <rust-target> <expected-version>
 # Fails (non-zero) if the binary doesn't start, its self-tests fail, it reports the
 # wrong version/target/features, network code is present, required hardening is
-# missing, or a basic vault journey (init, add, get, generate, one-time code, search, reference, attachment, reports, import, export, backups, password change, emergency kit, wrong password) fails. All comparisons run inside jq so Windows CRLF output can't break them.
+# missing, or a basic vault journey (init, add, get, generate, one-time code, search, reference, attachment, reports, import, export, backups, password change, emergency kit, audit log, wrong password) fails. All comparisons run inside jq so Windows CRLF output can't break them.
 set -euo pipefail
 bin=$1 target=$2 version=$3
 chmod +x "$bin" 2>/dev/null || true
@@ -111,6 +111,9 @@ got=$(printf 'smoke-pw-2\n' | pb get Smoke --field password | tr -d '\r')
 printf 'smoke-pw-2\n' | pb emergency-kit --out "$w/kit.txt" --json >/dev/null || { echo "FAIL: emergency-kit"; exit 1; }
 sk=$(printf 'smoke-pw-2\n' | pb secret-key show --json)
 grep -q "$(printf '%s' "$sk" | jq -r .secret_key)" "$work/kit.txt" || { echo "FAIL: kit lacks the Secret Key"; exit 1; }
+# The audit log verifies and holds the reveal from above.
+aud=$(printf 'smoke-pw-2\n' | pb audit show --json)
+check "$aud" '.verified and ([.log[] | select(.action == "reveal")] | length >= 1)' "audit log"
 set +e
 printf 'wrong-pw\n' | pb list >/dev/null 2>&1
 rc=$?
