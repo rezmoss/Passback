@@ -12,7 +12,7 @@
 //! password's, and they would flood the report.
 
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     io::{Read, Seek, SeekFrom},
 };
 
@@ -883,5 +883,192 @@ mod tests {
         // so it is judged; so is text that only looks like a reference; an empty
         // value and a real reference are not; a PIN is not.
         assert_eq!(picked, ["password", "Wi-Fi Pass", "old password hint", "text password"]);
+    }
+}
+
+/// Why items were grouped as likely duplicates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DuplicateReason {
+    /// The same site (host of the first URL) and username.
+    SameSite,
+    /// The same title (case and surrounding spaces ignored) and username.
+    SameTitle,
+}
+
+impl DuplicateReason {
+    /// Short name for output.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            DuplicateReason::SameSite => "same site and username",
+            DuplicateReason::SameTitle => "same title and username",
+        }
+    }
+}
+
+/// Items that look like the same account, saved more than once.
+#[derive(Debug)]
+pub struct DuplicateGroup {
+    /// What they share (the first rule that joined them).
+    pub reason: DuplicateReason,
+    /// The items (live ones only), oldest first.
+    pub items: Vec<Entry>,
+}
+
+/// The host of a URL, lowercased, without `www.` (no full URL parsing: enough to
+/// see that two logins are for the same site).
+pub fn url_host(url: &str) -> Option<String> {
+    let rest = url.split_once("://").map_or(url, |(_, r)| r);
+    let rest = rest.rsplit_once('@').map_or(rest, |(_, h)| h);
+    let host = rest.split(['/', '?', '#']).next()?;
+    let host = host.rsplit_once(':').map_or(
+        host,
+        |(h, p)| if p.bytes().all(|b| b.is_ascii_digit()) { h } else { host },
+    );
+    let host = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    let host = host.strip_prefix("www.").unwrap_or(&host).to_owned();
+    (!host.is_empty()).then_some(host)
+}
+
+/// Group `items` (live, not internal) that share a site and username, or a title and
+/// username. Items without a username are never grouped.
+pub fn duplicates(items: Vec<Entry>) -> Vec<DuplicateGroup> {
+    let mut items: Vec<Entry> = items
+        .into_iter()
+        .filter(|e| e.item.trashed_at.is_none() && !e.item.kind.is_hidden())
+        .collect();
+    items.sort_by(|a, b| a.item.created.cmp(&b.item.created).then(a.id.cmp(&b.id)));
+    let n = items.len();
+    // Union-find over item positions; the reason of the first join is kept per root.
+    let mut parent: Vec<usize> = (0..n).collect();
+    fn root(p: &mut [usize], mut i: usize) -> usize {
+        while p[i] != i {
+            p[i] = p[p[i]];
+            i = p[i];
+        }
+        i
+    }
+    let mut reason: Vec<Option<DuplicateReason>> = vec![None; n];
+    for rule in [DuplicateReason::SameSite, DuplicateReason::SameTitle] {
+        let mut first: HashMap<(String, String), usize> = HashMap::new();
+        for (i, e) in items.iter().enumerate() {
+            let Some(user) = e
+                .item
+                .username()
+                .map(|u| u.trim().to_lowercase())
+                .filter(|u| !u.is_empty())
+            else {
+                continue;
+            };
+            let key = match rule {
+                DuplicateReason::SameSite => match e.item.urls.first().and_then(|u| url_host(&u.url)) {
+                    Some(h) => h,
+                    None => continue,
+                },
+                DuplicateReason::SameTitle => e.item.title.trim().to_lowercase(),
+            };
+            match first.entry((key, user)) {
+                std::collections::hash_map::Entry::Vacant(v) => {
+                    v.insert(i);
+                }
+                std::collections::hash_map::Entry::Occupied(o) => {
+                    let (a, b) = (root(&mut parent, *o.get()), root(&mut parent, i));
+                    if a != b {
+                        let r = reason[a].or(reason[b]).unwrap_or(rule);
+                        parent[b] = a;
+                        reason[a] = Some(r);
+                    }
+                }
+            }
+        }
+    }
+    let mut groups: HashMap<usize, Vec<usize>> = HashMap::new();
+    for i in 0..n {
+        let r = root(&mut parent, i);
+        groups.entry(r).or_default().push(i);
+    }
+    let mut out: Vec<(usize, DuplicateReason, Vec<usize>)> = groups
+        .into_iter()
+        .filter(|(_, m)| m.len() > 1)
+        .map(|(r, m)| (m[0], reason[r].unwrap_or(DuplicateReason::SameTitle), m))
+        .collect();
+    out.sort_by_key(|(first, _, _)| *first);
+    let mut slots: Vec<Option<Entry>> = items.into_iter().map(Some).collect();
+    out.into_iter()
+        .map(|(_, reason, members)| DuplicateGroup {
+            reason,
+            items: members.into_iter().filter_map(|i| slots[i].take()).collect(),
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod duplicate_tests {
+    use super::*;
+    use crate::item::{Item, ItemType, ItemUrl};
+
+    fn login(id: u8, title: &str, user: &str, url: Option<&str>, created: u64) -> Entry {
+        let mut it = Item::new(ItemType::Login, title, created);
+        if !user.is_empty() {
+            it.set_field("username", Zeroizing::new(user.into()), None).unwrap();
+        }
+        if let Some(u) = url {
+            it.urls.push(ItemUrl {
+                url: u.into(),
+                match_rule: None,
+                extra: Default::default(),
+            });
+        }
+        Entry {
+            vault: [0; 16],
+            id: [id; 16],
+            version: 1,
+            item: it,
+        }
+    }
+
+    #[test]
+    fn hosts_are_compared_without_scheme_port_path_or_www() {
+        for (u, h) in [
+            ("https://www.Example.com/login?x=1", "example.com"),
+            ("http://user:pw@example.com:8443/a", "example.com"),
+            ("example.com", "example.com"),
+            ("https://example.com./", "example.com"),
+            ("https://[::1]:8080/", "[::1]"),
+        ] {
+            assert_eq!(url_host(u).as_deref(), Some(h), "{u}");
+        }
+        assert_eq!(url_host("https:///x"), None);
+    }
+
+    #[test]
+    fn same_site_or_title_with_the_same_username_are_grouped() {
+        let items = vec![
+            login(1, "GitHub", "me", Some("https://github.com/login"), 1),
+            login(2, "github work", "Me ", Some("https://www.github.com"), 2),
+            login(3, "GitHub", "other", Some("https://github.com"), 3),
+            login(4, "Bank", "me", None, 4),
+            login(5, " bank", "ME", Some("https://bank.example"), 5),
+            login(6, "Notes", "", None, 6),
+            login(7, "Notes", "", None, 7),
+        ];
+        let g = duplicates(items);
+        let ids: Vec<Vec<u8>> = g.iter().map(|g| g.items.iter().map(|e| e.id[0]).collect()).collect();
+        assert_eq!(ids, [vec![1, 2], vec![4, 5]]);
+        assert_eq!(g[0].reason, DuplicateReason::SameSite);
+        assert_eq!(g[1].reason, DuplicateReason::SameTitle);
+    }
+
+    #[test]
+    fn groups_chain_across_rules_and_skip_the_trash() {
+        let mut items = vec![
+            login(1, "A", "u", Some("https://a.example"), 1),
+            login(2, "B", "u", Some("https://a.example"), 2),
+            login(3, "b", "u", None, 3),
+            login(4, "A", "u", None, 4),
+        ];
+        items[3].item.trashed_at = Some(9);
+        let g = duplicates(items);
+        assert_eq!(g.len(), 1);
+        assert_eq!(g[0].items.iter().map(|e| e.id[0]).collect::<Vec<_>>(), [1, 2, 3]);
     }
 }

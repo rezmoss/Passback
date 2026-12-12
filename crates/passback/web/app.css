@@ -37,7 +37,7 @@ form { display: flex; gap: 8px; }
 form input { flex: 1; }
 .split { display: grid; grid-template-columns: minmax(240px, 340px) 1fr; gap: 16px; height: calc(100vh - 90px); }
 .list-pane, .detail-pane { background: var(--panel); border: 1px solid var(--line); border-radius: 8px; overflow: auto; }
-.list-pane input { width: calc(100% - 16px); margin: 8px; }
+.list-pane input[type=search] { width: calc(100% - 16px); margin: 8px; }
 .list { list-style: none; margin: 0; padding: 0; }
 .list li { padding: 8px 12px; border-top: 1px solid var(--line); cursor: pointer; }
 .list li:hover, .list li.on { background: var(--select); }
@@ -57,3 +57,21 @@ form input { flex: 1; }
 .facts dt { color: var(--muted); }
 .facts dd { margin: 0; }
 .unconfirmed { color: var(--muted); font-style: italic; }
+.toolbar { display: flex; gap: 6px; margin: 8px; }
+.toolbar input { flex: 1; margin: 0; width: auto; }
+.toggle { display: block; margin: 0 8px 8px; color: var(--muted); font-size: 12px; }
+.buttons { display: flex; gap: 6px; flex-wrap: wrap; margin: 12px 0; }
+.badge { display: inline-block; border: 1px solid var(--line); border-radius: 10px; padding: 0 8px; font-size: 12px; color: var(--muted); }
+.form { display: grid; grid-template-columns: max-content 1fr; gap: 8px 12px; align-items: center; }
+.form textarea { font: inherit; min-height: 80px; color: var(--text); background: var(--panel); border: 1px solid var(--line); border-radius: 6px; padding: 6px 8px; }
+.form select { font: inherit; }
+.frow { display: flex; gap: 6px; align-items: center; margin-bottom: 6px; }
+.frow input[type=text], .frow input[type=password] { flex: 1; }
+.link { color: var(--accent); cursor: pointer; text-decoration: underline; background: none; border: none; padding: 0; }
+.modal { position: fixed; inset: 0; background: rgba(0,0,0,.45); display: flex; align-items: center; justify-content: center; }
+.modal-box { background: var(--panel); border-radius: 8px; padding: 20px; max-width: 90vw; max-height: 90vh; overflow: auto; min-width: 320px; }
+.large { display: flex; flex-wrap: wrap; gap: 8px; font-family: ui-monospace, Menlo, Consolas, monospace; }
+.large div { text-align: center; }
+.large .ch { font-size: 40px; line-height: 1.1; min-width: 32px; }
+.large .pos { font-size: 11px; color: var(--muted); }
+canvas.qr { background: #fff; image-rendering: pixelated; }

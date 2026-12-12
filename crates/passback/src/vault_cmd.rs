@@ -98,6 +98,12 @@ pub enum VaultCmd {
         /// Show cross-references as stored ({REF:...}) instead of resolving them.
         #[arg(long)]
         raw: bool,
+        /// With --field: show the value as a QR code (to scan with a phone).
+        #[arg(long, requires = "field", conflicts_with = "large")]
+        qr: bool,
+        /// With --field: show the value in large type, each character numbered.
+        #[arg(long, requires = "field")]
+        large: bool,
     },
     /// List items (no secret values).
     List {
@@ -208,6 +214,13 @@ pub enum VaultCmd {
         /// `all`: every check) (repeatable).
         #[arg(long = "include", value_name = "CHECK")]
         include: Vec<String>,
+        /// Stop asking for the master password again for this item.
+        #[arg(long, conflicts_with = "reprompt")]
+        no_reprompt: bool,
+        /// Remove a link (the linked item's id, unique prefix or exact title; an id
+        /// also works for an item that is gone) (repeatable).
+        #[arg(long = "unlink", value_name = "ITEM")]
+        unlink: Vec<String>,
     },
     /// Move an item to the trash (restorable).
     Rm {
@@ -281,6 +294,18 @@ pub enum VaultCmd {
         /// The other copy.
         #[arg(value_name = "FILE")]
         file: PathBuf,
+    },
+    /// Items that look like the same account saved more than once (the same site and
+    /// username, or the same title and username).
+    Duplicates,
+    /// Merge a duplicate into the item to keep: fields, URLs, tags, links and notes it
+    /// lacks are added (a field with the same name but another value is added under
+    /// "NAME (from TITLE)"), then the duplicate goes to the trash with its history.
+    MergeItems {
+        /// The item to keep (id, unique prefix or exact title).
+        keep: String,
+        /// The duplicate (id, unique prefix or exact title).
+        duplicate: String,
     },
     /// Change the master password. The Secret Key and key file stay. Backups in the
     /// vault's backups folder are moved to the new password too; other copies of the
@@ -519,6 +544,14 @@ pub struct ItemArgs {
     /// expiry, or all (repeatable).
     #[arg(long = "exclude", value_name = "CHECK")]
     exclude: Vec<String>,
+    /// Ask for the master password again before this item's secrets are revealed or
+    /// copied, or its one-time code shown, even while the vault is unlocked.
+    #[arg(long)]
+    reprompt: bool,
+    /// Link a related item (id, unique prefix or exact title) to this one: shown
+    /// on both (repeatable).
+    #[arg(long = "link", value_name = "ITEM")]
+    links: Vec<String>,
 }
 
 /// A failure with its exit code.
@@ -854,11 +887,13 @@ fn open(args: &VaultArgs, input: &mut Input) -> Res<Held> {
                 crate::held::give_back(v);
                 return Err(e);
             }
+            PASSWORD_NOW.with(|p| p.set(true));
             crate::daemon::approve();
         }
         return Ok(Held(Some(v)));
     }
     let v = Held(Some(unlock(args, input)?.0));
+    PASSWORD_NOW.with(|p| p.set(true));
     crate::daemon::approve();
     Ok(v)
 }
@@ -873,10 +908,12 @@ fn open_confirmed(args: &VaultArgs, input: &mut Input) -> Res<(Held, Zeroizing<S
         let kf = key_file(args)?;
         let password = input.secret("Master password: ")?;
         v.check_password(&password, kf.as_deref().map(|k| k.as_slice()))?;
+        PASSWORD_NOW.with(|p| p.set(true));
         crate::daemon::approve();
         return Ok((v, password, kf));
     }
     let (v, password, kf) = unlock(args, input)?;
+    PASSWORD_NOW.with(|p| p.set(true));
     crate::daemon::approve();
     Ok((Held(Some(v)), password, kf))
 }
@@ -1233,6 +1270,182 @@ fn apply_plain(item: &mut Item, a: &ItemArgs) -> Res<()> {
             item.exclude.push(x);
         }
     }
+    if a.reprompt {
+        item.reprompt = true;
+    }
+    Ok(())
+}
+
+/// A QR code of `value`: its modules as rows of `0`/`1`.
+fn qr_rows(value: &str) -> Res<(usize, Vec<String>)> {
+    let code =
+        qrcode::QrCode::new(value.as_bytes()).map_err(|_| Failure::usage("the value is too long for a QR code"))?;
+    let w = code.width();
+    let colors = code.to_colors();
+    let rows = colors
+        .chunks(w)
+        .map(|r| {
+            r.iter()
+                .map(|c| if *c == qrcode::Color::Dark { '1' } else { '0' })
+                .collect()
+        })
+        .collect();
+    Ok((w, rows))
+}
+
+/// `get --field F --qr` / `--large`: the value for eyes or a phone camera.
+fn show_big(json_out: bool, e: &Entry, field: &str, value: &str, qr: bool) -> Res<()> {
+    if qr {
+        let (size, rows) = qr_rows(value)?;
+        if json_out {
+            return print_json(json!({"id": e.id_hex(), "field": field, "qr": {"size": size, "rows": rows}}));
+        }
+        // Two module rows per text line (upper/lower half blocks), with a quiet zone
+        // of two modules, light on dark terminals as on light ones (explicit colours).
+        let dark = |r: isize, c: isize| -> bool {
+            r >= 0
+                && c >= 0
+                && (r as usize) < size
+                && (c as usize) < size
+                && rows[r as usize].as_bytes()[c as usize] == b'1'
+        };
+        let q = 2isize;
+        let mut r = -q;
+        while r < size as isize + q {
+            let mut line = String::from("\x1b[30;47m");
+            for c in -q..size as isize + q {
+                line.push(match (dark(r, c), dark(r + 1, c)) {
+                    (true, true) => '█',
+                    (true, false) => '▀',
+                    (false, true) => '▄',
+                    (false, false) => ' ',
+                });
+            }
+            line.push_str("\x1b[0m");
+            say!("{line}");
+            r += 2;
+        }
+        return Ok(());
+    }
+    let chars: Vec<char> = value.chars().collect();
+    if json_out {
+        let mut o = json!({"id": e.id_hex(), "field": field});
+        o.as_object_mut().expect("object").insert(
+            "characters".into(),
+            chars.iter().map(|c| Value::String(c.to_string())).collect(),
+        );
+        return print_json(o);
+    }
+    // Groups of 8: the characters spaced out, their positions under them.
+    for (g, chunk) in chars.chunks(8).enumerate() {
+        let top: String = chunk
+            .iter()
+            .map(|c| format!("{:^4}", line(&c.to_string()).to_string()))
+            .collect();
+        let pos: String = (0..chunk.len()).map(|i| format!("{:^4}", g * 8 + i + 1)).collect();
+        say!("{top}");
+        say!("\x1b[2m{pos}\x1b[0m");
+    }
+    Ok(())
+}
+
+/// `keep` with what `dup` has and it lacks (see `merge-items`).
+fn merge_into(keep: &Entry, dup: &Entry) -> Res<Item> {
+    let mut it = keep.item.clone();
+    for f in &dup.item.fields {
+        if it.fields.iter().any(|x| x.label == f.label && x.value == f.value) {
+            continue;
+        }
+        let label = if it.field(&f.label).is_some() {
+            let mut l = format!("{} (from {})", f.label, dup.item.title);
+            l.truncate(l.char_indices().nth(200).map_or(l.len(), |(i, _)| i));
+            l
+        } else {
+            f.label.clone()
+        };
+        // A label taken twice (by the same merge before) is left alone.
+        if it.field(&label).is_some() {
+            continue;
+        }
+        it.set_field(&label, f.value.clone(), Some(f.kind.clone()))
+            .map_err(rng)?;
+    }
+    for u in &dup.item.urls {
+        if !it.urls.iter().any(|x| x.url == u.url) {
+            it.urls.push(u.clone());
+        }
+    }
+    for t in &dup.item.tags {
+        if !it.tags.contains(t) {
+            it.tags.push(t.clone());
+        }
+    }
+    let (kid, did) = (keep.id_hex(), dup.id_hex());
+    for l in &dup.item.links {
+        if *l != kid && *l != did && !it.links.contains(l) {
+            it.links.push(l.clone());
+        }
+    }
+    it.links.retain(|l| *l != did);
+    match (&it.notes, &dup.item.notes) {
+        (_, None) => {}
+        (Some(a), Some(b)) if a == b => {}
+        (None, Some(b)) => it.notes = Some(b.clone()),
+        (Some(a), Some(b)) => {
+            let mut n = zeroize::Zeroizing::new(String::with_capacity(a.len() + b.len() + 64));
+            n.push_str(a);
+            n.push_str("\n\n--- merged from ");
+            n.push_str(&dup.item.title);
+            n.push_str(" ---\n");
+            n.push_str(b);
+            it.notes = Some(n);
+        }
+    }
+    it.favorite |= dup.item.favorite;
+    it.reprompt |= dup.item.reprompt;
+    Ok(it)
+}
+
+/// `--link`: each named item's id, once; never the item itself.
+fn apply_links(item: &mut Item, a: &ItemArgs, v: &Vault, own: Option<&passback_crypto::keys::Id>) -> Res<()> {
+    for l in &a.links {
+        let target = v.find(l)?;
+        if Some(&target.id) == own {
+            return Err(Failure::usage("an item can't be linked to itself"));
+        }
+        let id = target.id_hex();
+        if !item.links.contains(&id) {
+            item.links.push(id);
+        }
+    }
+    if item.links.len() > passback_vault::item::MAX_LINKS {
+        return Err(Failure::usage(format!(
+            "at most {} links per item",
+            passback_vault::item::MAX_LINKS
+        )));
+    }
+    Ok(())
+}
+
+thread_local! {
+    /// Whether the master password was typed (and checked) in this command, as an
+    /// item with re-prompt needs.
+    static PASSWORD_NOW: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// For an item with re-prompt: the master password, again, unless it was typed in
+/// this command (a plain command unlocks with it; an unlocked `shell`, daemon client
+/// or browser doesn't).
+fn reprompt(v: &Vault, e: &Entry, args: &VaultArgs, input: &mut Input) -> Res<()> {
+    if !e.item.reprompt || PASSWORD_NOW.with(|p| p.get()) {
+        return Ok(());
+    }
+    let kf = key_file(args)?;
+    let password = input
+        .secret("Master password (this item asks for it again): ")
+        .map_err(|_| Failure::usage("this item asks for the master password again"))?;
+    v.check_password(&password, kf.as_deref().map(|k| k.as_slice()))?;
+    PASSWORD_NOW.with(|p| p.set(true));
     Ok(())
 }
 
@@ -1605,10 +1818,34 @@ fn full(v: &Vault, e: &Entry, shown: &[ShownField], reveal: bool) -> Value {
             .into(),
     );
     o.insert("created".into(), it.created.into());
+    o.insert("reprompt".into(), it.reprompt.into());
+    let (links, linked_from) = links_of(v, e);
+    o.insert("links".into(), links.into());
+    o.insert("linked_from".into(), linked_from.into());
     out
 }
 
-fn print_item(e: &Entry, shown: &[ShownField], reveal: bool) -> Res<()> {
+/// An item's links (`{id, title}`, title `null` if the item is gone) and the items
+/// that link to it.
+fn links_of(v: &Vault, e: &Entry) -> (Vec<Value>, Vec<Value>) {
+    let all = v.items().unwrap_or_default();
+    let title = |id: &str| all.iter().find(|x| x.id_hex() == id).map(|x| x.item.title.clone());
+    let links = e
+        .item
+        .links
+        .iter()
+        .map(|l| json!({"id": l, "title": title(l)}))
+        .collect();
+    let me = e.id_hex();
+    let from = all
+        .iter()
+        .filter(|x| x.id != e.id && x.item.links.contains(&me))
+        .map(|x| json!({"id": x.id_hex(), "title": x.item.title}))
+        .collect();
+    (links, from)
+}
+
+fn print_item(v: &Vault, e: &Entry, shown: &[ShownField], reveal: bool) -> Res<()> {
     let it = &e.item;
     say!("{}  ({})", line(&it.title), line(it.kind.as_str()));
     say!("id:       {}", e.id_hex());
@@ -1662,6 +1899,19 @@ fn print_item(e: &Entry, shown: &[ShownField], reveal: bool) -> Res<()> {
     }
     for a in &it.attachments {
         say!("attachment: {}  ({} bytes)", line(&a.name), a.size);
+    }
+    if it.reprompt {
+        say!("(asks for the master password again before showing secrets)");
+    }
+    let (links, from) = links_of(v, e);
+    for (what, list) in [("linked:  ", links), ("linked from:", from)] {
+        for l in list {
+            let id = l["id"].as_str().unwrap_or_default();
+            match l["title"].as_str() {
+                Some(t) => say!("{what} {} ({})", line(t), &id[..8.min(id.len())]),
+                None => say!("{what} {} (gone)", &id[..8.min(id.len())]),
+            }
+        }
     }
     match &it.notes {
         Some(n) if reveal => say!("notes:\n{}", Shown(n.as_str(), true)),
@@ -1758,6 +2008,7 @@ pub fn run(cmd: VaultCmd, args: &VaultArgs, json_out: bool) -> Res<()> {
 
 fn run_cmd(cmd: VaultCmd, args: &VaultArgs, json_out: bool, input: &mut Input) -> Res<()> {
     audit::begin(&cmd);
+    PASSWORD_NOW.with(|p| p.set(false));
     match cmd {
         VaultCmd::Init {
             no_secret_key,
@@ -1863,6 +2114,7 @@ fn run_cmd(cmd: VaultCmd, args: &VaultArgs, json_out: bool, input: &mut Input) -
             apply_refs(&mut item, &edit, &v)?;
             apply_generated(&mut item, &edit, &mut v)?;
             apply_section(&mut item, &edit)?;
+            apply_links(&mut item, &edit, &v, None)?;
             validate(&item)?;
             let e = v.add_item(&vault, item, now_ms())?;
             changed(json_out, &e, "added")?;
@@ -1872,13 +2124,20 @@ fn run_cmd(cmd: VaultCmd, args: &VaultArgs, json_out: bool, input: &mut Input) -
             field,
             reveal,
             raw,
+            qr,
+            large,
         } => {
             let v = open(args, input)?;
             let e = v.find(&item)?;
+            if field.is_some() || reveal {
+                reprompt(&v, &e, args, input)?;
+            }
             match field {
                 Some(name) if e.item.field(&name).is_none() && name.eq_ignore_ascii_case("notes") => {
                     let notes = e.item.notes.as_ref().map(|n| n.as_str()).unwrap_or_default();
-                    if json_out {
+                    if qr || large {
+                        show_big(json_out, &e, "notes", notes, qr)?;
+                    } else if json_out {
                         print_json(json!({"id": e.id_hex(), "field": "notes", "value": notes}))?;
                     } else {
                         // Exactly as stored; a newline is added only if the notes lack one.
@@ -1897,7 +2156,9 @@ fn run_cmd(cmd: VaultCmd, args: &VaultArgs, json_out: bool, input: &mut Input) -
                     } else {
                         v.resolve(&e.id, &e.item, f)?.value
                     };
-                    if json_out {
+                    if qr || large {
+                        show_big(json_out, &e, &f.id, &value, qr)?;
+                    } else if json_out {
                         let mut o = json!({
                             "id": e.id_hex(), "field": f.id, "label": f.label, "kind": f.kind.as_str(),
                         });
@@ -1914,7 +2175,7 @@ fn run_cmd(cmd: VaultCmd, args: &VaultArgs, json_out: bool, input: &mut Input) -
                     if json_out {
                         print_json(full(&v, &e, &shown, reveal))?;
                     } else {
-                        print_item(&e, &shown, reveal)?;
+                        print_item(&v, &e, &shown, reveal)?;
                     }
                 }
             }
@@ -2163,6 +2424,7 @@ fn run_cmd(cmd: VaultCmd, args: &VaultArgs, json_out: bool, input: &mut Input) -
             }
             let v = open(args, input)?;
             let e = v.find(&item)?;
+            reprompt(&v, &e, args, input)?;
             let a = passback_vault::attachments::find_attachment(&e.item, &attachment)?;
             let data = v.read_attachment(&e, a)?;
             if to_stdout {
@@ -2191,6 +2453,8 @@ fn run_cmd(cmd: VaultCmd, args: &VaultArgs, json_out: bool, input: &mut Input) -
             archive,
             unarchive,
             include,
+            no_reprompt,
+            unlink,
         } => {
             check_args(&edit)?;
             report::check_names(&include, "--include")?;
@@ -2212,6 +2476,22 @@ fn run_cmd(cmd: VaultCmd, args: &VaultArgs, json_out: bool, input: &mut Input) -
             apply_refs(&mut it, &edit, &v)?;
             apply_generated(&mut it, &edit, &mut v)?;
             apply_section(&mut it, &edit)?;
+            apply_links(&mut it, &edit, &v, Some(&e.id))?;
+            for l in &unlink {
+                let gone = l.trim().to_ascii_lowercase();
+                let id = if gone.len() == 32 && gone.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    gone
+                } else {
+                    v.find(l)?.id_hex()
+                };
+                if !it.links.contains(&id) {
+                    return Err(Failure::usage(format!("the item has no link to {l:?}")));
+                }
+                it.links.retain(|x| *x != id);
+            }
+            if no_reprompt {
+                it.reprompt = false;
+            }
             it.tags.retain(|t| !untag.contains(t));
             it.urls.retain(|u| !remove_url.contains(&u.url));
             if unfavorite {
@@ -2267,6 +2547,62 @@ fn run_cmd(cmd: VaultCmd, args: &VaultArgs, json_out: bool, input: &mut Input) -
                 print_json(json!({ "url": url }))?;
             } else {
                 say!("{url}");
+            }
+        }
+        VaultCmd::Duplicates => {
+            let v = open(args, input)?;
+            let groups = passback_vault::reports::duplicates(v.items()?);
+            if json_out {
+                let g: Vec<Value> = groups
+                    .iter()
+                    .map(|g| {
+                        json!({"reason": g.reason.as_str(), "items": g.items.iter().map(|e| summary(&v, e)).collect::<Vec<_>>()})
+                    })
+                    .collect();
+                print_json(json!({ "groups": g }))?;
+            } else if groups.is_empty() {
+                say!("no duplicates found");
+            } else {
+                for g in &groups {
+                    say!("{}:", g.reason.as_str());
+                    for e in &g.items {
+                        say!(
+                            "  {}  {}  {}",
+                            &e.id_hex()[..8],
+                            line(&e.item.title),
+                            line(list_username(&v, e).as_deref().unwrap_or(""))
+                        );
+                    }
+                }
+                note!("passback: `passback merge-items KEEP DUPLICATE` merges one into the other");
+            }
+        }
+        VaultCmd::MergeItems { keep, duplicate } => {
+            let mut v = open(args, input)?;
+            let k = v.find(&keep)?;
+            let d = v.find(&duplicate)?;
+            if k.id == d.id {
+                return Err(Failure::usage("the item to keep and the duplicate are the same item"));
+            }
+            let merged = merge_into(&k, &d)?;
+            validate(&merged)?;
+            let kept = if merged == k.item {
+                k
+            } else {
+                v.update_item(&k, merged, now_ms())?
+            };
+            let trashed = v.trash(&d, now_ms())?;
+            if !trashed.item.attachments.is_empty() {
+                note!("passback: the duplicate's attachments stay with it in the trash; move them before purging it");
+            }
+            if json_out {
+                print_json(json!({"kept": kept.id_hex(), "version": kept.version, "trashed": trashed.id_hex()}))?;
+            } else {
+                say!(
+                    "merged into {}; {} is in the trash",
+                    line(&kept.item.title),
+                    line(&trashed.item.title)
+                );
             }
         }
         VaultCmd::Rm { item } => {
@@ -2343,6 +2679,7 @@ fn run_cmd(cmd: VaultCmd, args: &VaultArgs, json_out: bool, input: &mut Input) -
         VaultCmd::Totp { item, field } => {
             let mut v = open(args, input)?;
             let e = v.find(&item)?;
+            reprompt(&v, &e, args, input)?;
             let f = match &field {
                 Some(name) => e.item.field(name),
                 None => e.item.fields.iter().find(|f| f.kind == FieldKind::Totp),

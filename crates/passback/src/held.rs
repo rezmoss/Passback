@@ -25,6 +25,8 @@ pub(crate) enum Holder {
 
 struct Slot {
     vault: Option<Vault>,
+    /// A command has the vault out right now (it is still unlocked).
+    out: bool,
     used: Instant,
     lock_after: Duration,
     holder: Holder,
@@ -55,6 +57,7 @@ fn slot() -> MutexGuard<'static, Option<Slot>> {
 pub(crate) fn install(holder: Holder, lock_after: Duration) {
     *slot() = Some(Slot {
         vault: None,
+        out: false,
         used: Instant::now(),
         lock_after,
         holder,
@@ -71,9 +74,9 @@ pub(crate) fn holder() -> Option<Holder> {
     slot().as_ref().map(|s| s.holder)
 }
 
-/// Whether a vault is held unlocked now.
+/// Whether a vault is held unlocked now (in the slot, or out with a command).
 pub(crate) fn unlocked() -> bool {
-    slot().as_ref().is_some_and(|s| s.vault.is_some())
+    slot().as_ref().is_some_and(|s| s.vault.is_some() || s.out)
 }
 
 /// Seconds without use before the vault locks.
@@ -85,8 +88,10 @@ pub(crate) fn lock_after() -> Duration {
 /// when it is locked).
 pub(crate) fn take() -> Option<Vault> {
     let mut g = slot();
-    let v = g.as_mut().and_then(|s| s.vault.take());
+    let s = g.as_mut()?;
+    let v = s.vault.take();
     if v.is_some() {
+        s.out = true;
         TAKEN_AT.with(|t| t.set(epoch()));
     }
     v
@@ -97,11 +102,13 @@ pub(crate) fn give_back(v: Vault) {
     let mut g = slot();
     match g.as_mut() {
         // Locked while this command ran: lock this vault too.
-        Some(_) if TAKEN_AT.with(|t| t.get()) != epoch() => {
+        Some(s) if TAKEN_AT.with(|t| t.get()) != epoch() => {
+            s.out = false;
             drop(g);
             drop(v);
         }
         Some(s) => {
+            s.out = false;
             s.vault = Some(v);
             s.used = Instant::now();
         }
@@ -130,6 +137,8 @@ pub(crate) fn lock_now(why: &str, client: &str) -> bool {
     EPOCH.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     let mut g = slot();
     let Some(s) = g.as_mut() else { return false };
+    // A command that has the vault out locks it when done (the epoch moved).
+    s.out = false;
     match s.vault.take() {
         Some(mut v) => {
             crate::vault_cmd::log_lock(&mut v, why, client);

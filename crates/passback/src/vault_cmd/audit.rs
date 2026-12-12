@@ -74,6 +74,16 @@ pub(crate) fn log_lock(v: &mut Vault, why: &str, client: &str) {
 fn describe(cmd: &VaultCmd) -> (&'static str, String) {
     use VaultCmd as C;
     let (action, detail) = match cmd {
+        C::Get {
+            field: Some(f),
+            qr: true,
+            ..
+        } => ("reveal", format!("field {f} (QR code)")),
+        C::Get {
+            field: Some(f),
+            large: true,
+            ..
+        } => ("reveal", format!("field {f} (large type)")),
         C::Get { field: Some(f), .. } => ("reveal", format!("field {f}")),
         C::Get { reveal: true, .. } => ("reveal", String::new()),
         C::Get { .. } => ("view", String::new()),
@@ -97,6 +107,8 @@ fn describe(cmd: &VaultCmd) -> (&'static str, String) {
         C::Export(_) => ("export", String::new()),
         C::Import(_) => ("import", String::new()),
         C::Merge { .. } => ("merge", String::new()),
+        C::Duplicates => ("duplicates", String::new()),
+        C::MergeItems { .. } => ("merge-items", String::new()),
         C::ChangePassword => ("change-password", String::new()),
         C::Kdf(_) => ("kdf-upgrade", String::new()),
         C::Backup(_) => ("backup-restore", String::new()),

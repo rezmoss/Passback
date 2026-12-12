@@ -94,11 +94,12 @@ cargo build --release -p passback
 | Command | Purpose |
 |---|---|
 | `passback init` | Create a vault (shows the Secret Key once) |
-| `passback add` / `get` / `edit` / `rm` / `restore` / `purge` | Work with items; secrets are read from the terminal or stdin, never from arguments |
+| `passback add` / `get` / `edit` / `rm` / `restore` / `purge` | Work with items; secrets are read from the terminal or stdin, never from arguments. `--reprompt` makes an item ask for the master password again before showing secrets; `--link` relates items; `get --field F --qr` / `--large` shows a value as a QR code or in large type |
 | `passback list` / `search` | Find items; secret values are never searched |
 | `passback folders` / `tags` / `vault` / `mv` | Organize items; several named vaults in one file |
 | `passback attach` / `attachment` / `detach` | Encrypted file attachments (up to 25 MiB each) |
 | `passback history` | Past versions of an item; restore one |
+| `passback duplicates` / `merge-items` | Find items saved twice (same site or title, same username) and merge one into the other |
 | `passback generate` / `strength` | Passwords, passphrases, usernames; strength estimate |
 | `passback totp` | Current one-time code (TOTP, HOTP, Steam) |
 | `passback report health` / `expiry` / `breach` | Weak, reused and old passwords; expiring items; passwords in a downloaded Pwned Passwords file (checked offline) |
@@ -106,7 +107,7 @@ cargo build --release -p passback
 | `passback export` | Encrypted `.pbv` export with its own password and Secret Key; plaintext JSON only on explicit request |
 | `passback merge` | Merge another copy of the vault file changed on another device (field-level, conflicts kept in history) |
 | `passback shell` | Unlock once and run many commands; locks again after a while without use |
-| `passback ui` | Open the web UI in your browser, paired with a one-time link (starts the daemon if needed): search, view, reveal, one-time codes, the audit log and who has access, with lock and kill switch buttons |
+| `passback ui` | Open the web UI in your browser, paired with a one-time link (starts the daemon if needed): search, add, edit, history, trash, reveal and copy, QR codes and large type, one-time codes, attachments, reports and duplicates, the audit log and who has access, with lock and kill switch buttons |
 | `passback serve` / `lock` / `kill` / `daemon status` / `daemon stop` | A background service that keeps the vault unlocked for your user (a local socket or named pipe only your user can use); every terminal session is approved with the master password first; `kill` locks everything and revokes every approval at once |
 | `passback backup list` / `create` / `restore` / `delete` | Backups of the vault file, made automatically after every change; restoring one keeps your current password |
 | `passback change-password` / `kdf upgrade` | New master password, or stronger Argon2id parameters; local backups follow |

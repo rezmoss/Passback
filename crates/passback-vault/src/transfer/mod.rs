@@ -656,6 +656,12 @@ impl Vault {
                 it.item = new;
             }
             let item = &mut it.item;
+            // Links follow the items they point to; links to items not imported go.
+            item.links = item
+                .links
+                .iter()
+                .filter_map(|l| by_source.get(&l.to_ascii_lowercase()).map(|(nid, _)| hex::encode(nid)))
+                .collect();
             if item.kind.is_hidden() {
                 return Err(VaultError::State("an import can't create internal items"));
             }

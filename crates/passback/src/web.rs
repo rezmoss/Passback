@@ -34,14 +34,23 @@ const PAIR_MS: u64 = 60_000;
 const SESSION_MAX_MS: u64 = 12 * 60 * 60 * 1000;
 /// Longest request head.
 const MAX_HEAD: usize = 16 * 1024;
-/// Longest request body.
-const MAX_BODY: usize = 64 * 1024;
+/// Longest request body (an item with long notes).
+const MAX_BODY: usize = 1 << 20;
 /// Most browser sessions at once (the oldest goes).
 const MAX_SESSIONS: usize = 16;
 
 const INDEX: &[u8] = include_bytes!("../web/index.html");
 const APP_JS: &[u8] = include_bytes!("../web/app.js");
 const APP_CSS: &[u8] = include_bytes!("../web/app.css");
+
+/// What a command run for the page may read: the master password (unlock or
+/// re-prompt), values for its secret prompts in order, and its stdin (notes).
+#[derive(Default)]
+pub(crate) struct WebInput {
+    pub(crate) password: Option<Zeroizing<String>>,
+    pub(crate) answers: std::collections::VecDeque<Zeroizing<String>>,
+    pub(crate) stdin: Option<Zeroizing<Vec<u8>>>,
+}
 
 /// Paired browsers and the pending pairing code, by SHA-256 of their secrets.
 #[derive(Default)]
@@ -266,6 +275,7 @@ fn reason(status: u16) -> &'static str {
         415 => "Unsupported Media Type",
         421 => "Misdirected Request",
         423 => "Locked",
+        428 => "Precondition Required",
         431 => "Request Header Fields Too Large",
         501 => "Not Implemented",
         _ => "Internal Server Error",
@@ -377,6 +387,14 @@ fn serve(mut s: TcpStream, port: u16) -> std::io::Result<()> {
     route(&mut s, post, &req, &body, &token)
 }
 
+/// The master password the page sent for a re-prompt item, if any.
+fn reprompt_input(body: &Value) -> WebInput {
+    WebInput {
+        password: body["password"].as_str().map(|p| Zeroizing::new(p.to_owned())),
+        ..Default::default()
+    }
+}
+
 fn is_item_id(s: &str) -> bool {
     s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
@@ -385,18 +403,47 @@ fn is_field_id(s: &str) -> bool {
     s == "notes" || (s.len() == 13 && s.starts_with('f') && s[1..].bytes().all(|b| b.is_ascii_hexdigit()))
 }
 
-/// Run a command and answer with its JSON (or its error).
-fn command(s: &mut TcpStream, argv: &[&str], password: Option<Zeroizing<String>>) -> std::io::Result<()> {
-    if password.is_none() && !crate::held::unlocked() {
+/// Run a command and answer with its JSON (or its error). `download`: send stdout
+/// as a file with this name instead.
+fn command(s: &mut TcpStream, argv: &[&str], input: WebInput, download: Option<&str>) -> std::io::Result<()> {
+    if input.password.is_none() && !crate::held::unlocked() {
         return error(s, 423, "locked");
     }
     let argv = argv.iter().map(|a| (*a).to_owned()).collect();
-    let (code, out, err) = crate::daemon::run_web(argv, password);
+    let (code, out, err) = crate::daemon::run_web(argv, input);
     if code == 0 {
+        if let Some(name) = download {
+            // Plain characters only, no leading dots (no hidden or `..` names).
+            let safe: String = name
+                .chars()
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() || ".-_ ".contains(c) {
+                        c
+                    } else {
+                        '_'
+                    }
+                })
+                .collect();
+            let safe = match safe.trim_start_matches('.') {
+                "" => "attachment".to_owned(),
+                rest => rest.to_owned(),
+            };
+            return respond(
+                s,
+                200,
+                "application/octet-stream",
+                &out,
+                &[("Content-Disposition", format!("attachment; filename=\"{safe}\""))],
+            );
+        }
         if out.is_empty() {
             return json_reply(s, 200, &json!({"ok": true}), &[]);
         }
         return respond(s, 200, "application/json", &out, &[]);
+    }
+    let msg = err.lines().next().unwrap_or("failed").trim_start_matches("passback: ");
+    if msg.contains("asks for the master password again") {
+        return json_reply(s, 428, &json!({"error": msg, "reprompt": true}), &[]);
     }
     let status = match code {
         2 => 400,
@@ -405,9 +452,103 @@ fn command(s: &mut TcpStream, argv: &[&str], password: Option<Zeroizing<String>>
         5 => 404,
         _ => 500,
     };
-    let msg = err.lines().next().unwrap_or("failed").trim_start_matches("passback: ");
     error(s, status, msg)
 }
+
+/// A string from the request body, or an error answer.
+fn text_of<'a>(v: &'a Value, what: &str) -> Result<&'a str, String> {
+    let t = v.as_str().ok_or_else(|| format!("{what} must be text"))?;
+    if t.len() > 64 * 1024 || t.chars().any(|c| c.is_control() && c != '\n' && c != '\t') {
+        return Err(format!("{what} is too long or has control characters"));
+    }
+    Ok(t)
+}
+
+fn label_of(v: &Value) -> Result<String, String> {
+    let l = text_of(v, "a field name")?.trim();
+    if l.is_empty() || l.len() > 200 || l.contains('=') || l.contains('\n') {
+        return Err("a field name must be 1 to 200 characters, without = or line breaks".into());
+    }
+    Ok(l.to_owned())
+}
+
+/// The command line and inputs for one item change from the page (`add`, or
+/// `edit ID`). Every value goes as `--option=value`, so none can turn into an option.
+fn item_argv(head: &[&str], b: &Value) -> Result<(Vec<String>, WebInput), String> {
+    let mut argv: Vec<String> = head.iter().map(|s| (*s).to_owned()).collect();
+    let mut input = WebInput::default();
+    let mut opt = |name: &str, v: &str| argv.push(format!("--{name}={v}"));
+    for (key, name) in [("title", "title"), ("folder", "folder"), ("expires", "expires")] {
+        if !b[key].is_null() {
+            opt(name, text_of(&b[key], key)?);
+        }
+    }
+    for (key, name) in [
+        ("tags_add", "tag"),
+        ("tags_remove", "untag"),
+        ("urls_add", "url"),
+        ("urls_remove", "remove-url"),
+        ("links_add", "link"),
+        ("links_remove", "unlink"),
+    ] {
+        for x in b[key].as_array().into_iter().flatten() {
+            let t = text_of(x, key)?;
+            if key.starts_with("links") && !is_item_id(t) {
+                return Err("a link must be an item id".into());
+            }
+            opt(name, t);
+        }
+    }
+    for x in b["unset"].as_array().into_iter().flatten() {
+        let id = text_of(x, "unset")?;
+        if !is_field_id(id) || id == "notes" {
+            return Err("unknown field".into());
+        }
+        opt("unset", id);
+    }
+    for f in b["set"].as_array().into_iter().flatten() {
+        let label = label_of(&f["label"])?;
+        let value = text_of(&f["value"], "a value")?;
+        if f["secret"] == true {
+            opt("secret", &label);
+            input.answers.push_back(Zeroizing::new(value.to_owned()));
+        } else {
+            opt("field", &format!("{label}={value}"));
+        }
+    }
+    for (key, on, off) in [
+        ("favorite", "favorite", "unfavorite"),
+        ("reprompt", "reprompt", "no-reprompt"),
+    ] {
+        match b[key].as_bool() {
+            Some(true) => argv.push(format!("--{on}")),
+            Some(false) if head[0] == "edit" => argv.push(format!("--{off}")),
+            _ => {}
+        }
+    }
+    if !b["notes"].is_null() {
+        let n = text_of(&b["notes"], "notes")?;
+        argv.push("--notes-file=-".into());
+        input.stdin = Some(Zeroizing::new(n.as_bytes().to_vec()));
+    }
+    argv.push("--json".into());
+    Ok((argv, input))
+}
+
+/// Item types the page may create (templates stay a CLI feature).
+const TYPES: &[&str] = &[
+    "login",
+    "note",
+    "card",
+    "identity",
+    "ssh-key",
+    "api-credential",
+    "database",
+    "server",
+    "wifi",
+    "software-license",
+    "document",
+];
 
 fn route(s: &mut TcpStream, post: bool, req: &Request, body: &Value, token: &str) -> std::io::Result<()> {
     let parts: Vec<&str> = req.path.trim_start_matches("/api/").split('/').collect();
@@ -417,8 +558,11 @@ fn route(s: &mut TcpStream, post: bool, req: &Request, body: &Value, token: &str
             let Some(pw) = body["password"].as_str() else {
                 return error(s, 400, "password missing");
             };
-            let pw = Zeroizing::new(pw.to_owned());
-            command(s, &["list", "--json"], Some(pw))
+            let input = WebInput {
+                password: Some(Zeroizing::new(pw.to_owned())),
+                ..Default::default()
+            };
+            command(s, &["list", "--json"], input, None)
         }
         (true, ["lock"]) => {
             crate::daemon::lock("web");
@@ -438,24 +582,122 @@ fn route(s: &mut TcpStream, post: bool, req: &Request, body: &Value, token: &str
         },
         (false, ["items"]) => {
             let q = req.query_param("q").unwrap_or_default();
-            if q.trim().is_empty() {
-                command(s, &["list", "--json"], None)
+            let trash = req.query_param("trash").is_some();
+            if trash {
+                command(s, &["list", "--trash", "--json"], WebInput::default(), None)
+            } else if q.trim().is_empty() {
+                command(s, &["list", "--json"], WebInput::default(), None)
             } else if q.len() > 1024 {
                 error(s, 400, "query too long")
             } else {
-                command(s, &["search", "--json", "--", &q], None)
+                command(s, &["search", "--json", "--", &q], WebInput::default(), None)
             }
         }
-        (false, ["items", id]) if is_item_id(id) => command(s, &["get", id, "--json"], None),
+        (true, ["items"]) => {
+            let kind = body["type"].as_str().unwrap_or_default();
+            if !TYPES.contains(&kind) {
+                return error(s, 400, "unknown item type");
+            }
+            if body["title"].as_str().is_none_or(|t| t.trim().is_empty()) {
+                return error(s, 400, "a title is needed");
+            }
+            match item_argv(&["add", kind], body) {
+                Ok((argv, input)) => {
+                    let argv: Vec<&str> = argv.iter().map(String::as_str).collect();
+                    command(s, &argv, input, None)
+                }
+                Err(e) => error(s, 400, &e),
+            }
+        }
+        (false, ["items", id]) if is_item_id(id) => command(s, &["get", id, "--json"], WebInput::default(), None),
+        (true, ["items", id, "edit"]) if is_item_id(id) => match item_argv(&["edit", id], body) {
+            Ok((argv, input)) => {
+                let argv: Vec<&str> = argv.iter().map(String::as_str).collect();
+                command(s, &argv, input, None)
+            }
+            Err(e) => error(s, 400, &e),
+        },
+        (true, ["items", id, action @ ("trash" | "restore" | "purge")]) if is_item_id(id) => {
+            let cmd = match *action {
+                "trash" => "rm",
+                other => other,
+            };
+            command(s, &[cmd, id, "--json"], WebInput::default(), None)
+        }
+        (false, ["items", id, "history"]) if is_item_id(id) => {
+            command(s, &["history", id, "--json"], WebInput::default(), None)
+        }
+        (true, ["items", id, "history", n, "restore"]) if is_item_id(id) && n.parse::<u64>().is_ok() => {
+            command(s, &["history", id, "--restore", n, "--json"], WebInput::default(), None)
+        }
         (true, ["items", id, "reveal"]) if is_item_id(id) => {
             let field = body["field"].as_str().unwrap_or_default();
             if !is_field_id(field) {
                 return error(s, 400, "unknown field");
             }
-            command(s, &["get", id, "--field", field, "--json"], None)
+            let mode = match body["show"].as_str() {
+                Some("qr") => Some("--qr"),
+                Some("large") => Some("--large"),
+                _ => None,
+            };
+            let mut argv = vec!["get", id, "--field", field, "--json"];
+            argv.extend(mode);
+            command(s, &argv, reprompt_input(body), None)
         }
         // POST: an HOTP code moves its counter.
-        (true, ["items", id, "totp"]) if is_item_id(id) => command(s, &["totp", id, "--json"], None),
+        (true, ["items", id, "totp"]) if is_item_id(id) => {
+            command(s, &["totp", id, "--json"], reprompt_input(body), None)
+        }
+        (true, ["items", id, "attachment"]) if is_item_id(id) => {
+            let att = body["attachment"].as_str().unwrap_or_default();
+            if !is_item_id(att) {
+                return error(s, 400, "unknown attachment");
+            }
+            let name = body["name"].as_str().unwrap_or("attachment").to_owned();
+            command(
+                s,
+                &["attachment", id, att, "--out", "-"],
+                reprompt_input(body),
+                Some(&name),
+            )
+        }
+        (true, ["items", keep, "merge"]) if is_item_id(keep) => {
+            let dup = body["duplicate"].as_str().unwrap_or_default();
+            if !is_item_id(dup) {
+                return error(s, 400, "unknown item");
+            }
+            command(s, &["merge-items", keep, dup, "--json"], WebInput::default(), None)
+        }
+        (false, ["duplicates"]) => command(s, &["duplicates", "--json"], WebInput::default(), None),
+        (false, ["reports", kind @ ("health" | "expiry")]) => {
+            command(s, &["report", kind, "--json"], WebInput::default(), None)
+        }
+        (true, ["generate"]) => {
+            let mut argv: Vec<String> = Vec::new();
+            match body["kind"].as_str() {
+                Some("passphrase") => {
+                    let words = body["words"].as_u64().unwrap_or(6).clamp(3, 20);
+                    argv.extend(["generate".into(), "passphrase".into(), format!("--words={words}")]);
+                }
+                _ => {
+                    let length = body["length"].as_u64().unwrap_or(20).clamp(8, 128);
+                    argv.extend(["generate".into(), "password".into(), format!("--length={length}")]);
+                    if body["symbols"] == false {
+                        argv.push("--no-symbols".into());
+                    }
+                }
+            }
+            argv.push("--json".into());
+            let argv: Vec<&str> = argv.iter().map(String::as_str).collect();
+            // Generating needs no vault: run even while locked.
+            let (code, out, err) =
+                crate::daemon::run_web(argv.iter().map(|a| (*a).to_owned()).collect(), WebInput::default());
+            if code == 0 {
+                respond(s, 200, "application/json", &out, &[])
+            } else {
+                error(s, 400, err.lines().next().unwrap_or("failed"))
+            }
+        }
         (false, ["audit"]) => {
             let last = req
                 .query_param("last")
@@ -463,7 +705,12 @@ fn route(s: &mut TcpStream, post: bool, req: &Request, body: &Value, token: &str
                 .unwrap_or(200)
                 .clamp(1, 10_000)
                 .to_string();
-            command(s, &["audit", "show", "--json", "--last", &last], None)
+            command(
+                s,
+                &["audit", "show", "--json", "--last", &last],
+                WebInput::default(),
+                None,
+            )
         }
         _ => error(s, 404, "not found"),
     }

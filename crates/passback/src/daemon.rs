@@ -912,7 +912,7 @@ mod imp {
     struct Capture {
         out: Zeroizing<Vec<u8>>,
         err: String,
-        password: Option<Zeroizing<String>>,
+        input: crate::web::WebInput,
     }
 
     impl crate::io::Term for Capture {
@@ -930,13 +930,24 @@ mod imp {
             Ok(())
         }
         fn secret(&mut self, prompt: &str) -> std::io::Result<Zeroizing<String>> {
-            match (prompt.starts_with("Master password"), self.password.take()) {
-                (true, Some(p)) => Ok(p),
-                _ => Err(std::io::Error::other("the vault is locked; unlock it on the page")),
+            if prompt.starts_with("Master password") {
+                return self
+                    .input
+                    .password
+                    .take()
+                    .ok_or_else(|| std::io::Error::other("the master password is needed"));
             }
+            self.input
+                .answers
+                .pop_front()
+                .ok_or_else(|| std::io::Error::other("a value is missing"))
         }
-        fn stdin_all(&mut self, _: u64) -> std::io::Result<Zeroizing<Vec<u8>>> {
-            Ok(Zeroizing::new(Vec::new()))
+        fn stdin_all(&mut self, limit: u64) -> std::io::Result<Zeroizing<Vec<u8>>> {
+            let data = self.input.stdin.take().unwrap_or_default();
+            if data.len() as u64 > limit {
+                return Err(std::io::Error::other("too large"));
+            }
+            Ok(data)
         }
         fn stderr_is_terminal(&self) -> bool {
             false
@@ -945,14 +956,14 @@ mod imp {
 
     /// Run a vault command for a paired browser: exit code, stdout, stderr. `argv`
     /// is built by the web server from checked values, never copied from a request.
-    pub(crate) fn run_web(argv: Vec<String>, password: Option<Zeroizing<String>>) -> (u8, Zeroizing<Vec<u8>>, String) {
+    pub(crate) fn run_web(argv: Vec<String>, input: crate::web::WebInput) -> (u8, Zeroizing<Vec<u8>>, String) {
         let Some(ctx) = super::CONTEXT.get() else {
             return (1, Zeroizing::new(Vec::new()), "no daemon".into());
         };
         let term = Box::new(Capture {
             out: Zeroizing::new(Vec::new()),
             err: String::new(),
-            password,
+            input,
         });
         let _g = COMMAND.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         CURRENT.with(|c| c.set(super::Caller::Web));

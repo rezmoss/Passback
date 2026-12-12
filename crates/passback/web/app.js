@@ -49,7 +49,7 @@ async function api(method, path, body) {
 }
 
 function show(section) {
-  for (const s of ["message", "unlock", "items", "audit", "dashboard"]) $(s).hidden = s !== section;
+  for (const s of ["message", "unlock", "items", "reports", "audit", "dashboard"]) $(s).hidden = s !== section;
   for (const t of document.querySelectorAll(".tab")) t.classList.toggle("on", t.dataset.view === section);
 }
 
@@ -118,6 +118,7 @@ function open(which) {
   show(which);
   if (which === "items") loadItems();
   if (which === "audit") loadAudit();
+  if (which === "reports") loadReports();
   if (which === "dashboard") loadDashboard();
 }
 
@@ -127,7 +128,8 @@ let searchTimer = null;
 
 async function loadItems() {
   const q = $("query").value.trim();
-  const r = await api("GET", "/api/items" + (q ? "?q=" + encodeURIComponent(q) : ""));
+  const trash = $("show-trash").checked;
+  const r = await api("GET", "/api/items" + (trash ? "?trash=1" : q ? "?q=" + encodeURIComponent(q) : ""));
   if (common(r)) return;
   const list = $("list");
   clear(list);
@@ -135,7 +137,7 @@ async function loadItems() {
     list.append(el("li", { class: "muted" }, r.data.error || "search failed"));
     return;
   }
-  if (!r.data.length) list.append(el("li", { class: "muted" }, q ? "Nothing matches." : "No items yet."));
+  if (!r.data.length) list.append(el("li", { class: "muted" }, trash ? "The trash is empty." : q ? "Nothing matches." : "No items yet."));
   for (const it of r.data) {
     const li = el(
       "li",
@@ -176,7 +178,10 @@ async function loadItem(id) {
   }
   const it = r.data;
   d.append(el("h1", {}, it.title || "(untitled)"));
-  d.append(el("p", { class: "muted" }, [it.type, it.folder].filter(Boolean).join(" · ")));
+  const meta = el("p", { class: "muted" }, [it.type, it.folder].filter(Boolean).join(" · ") + " ");
+  if (it.reprompt) meta.append(el("span", { class: "badge", title: "Asks for the master password again" }, "re-prompt"));
+  if (it.trashed) meta.append(el("span", { class: "badge" }, "in the trash"));
+  d.append(meta);
   if (it.tags && it.tags.length) d.append(el("p", { class: "tags" }, ...it.tags.map((t) => el("span", {}, t))));
   const grid = el("div", { class: "fields" });
   for (const f of it.fields || []) {
@@ -190,6 +195,8 @@ async function loadItem(id) {
     } else {
       value.textContent = f.value === null ? "" : f.value;
     }
+    actions.append(el("button", { type: "button", title: "Large type", onclick: () => big(id, f.id, "large") }, "Aa"));
+    actions.append(el("button", { type: "button", title: "QR code", onclick: () => big(id, f.id, "qr") }, "QR"));
     if (f.kind === "totp") {
       actions.append(el("button", { type: "button", onclick: () => totp(id, value) }, "Code"));
     }
@@ -207,16 +214,416 @@ async function loadItem(id) {
     );
   }
   d.append(grid);
+  const links = (it.links || []).concat((it.linked_from || []).map((l) => Object.assign({ from: true }, l)));
+  if (links.length) {
+    d.append(el("h2", {}, "Linked items"));
+    d.append(
+      el(
+        "ul",
+        {},
+        ...links.map((l) =>
+          el(
+            "li",
+            {},
+            l.title === null
+              ? el("span", { class: "muted" }, l.id.slice(0, 8) + " (gone)")
+              : el("button", { type: "button", class: "link", onclick: () => loadItem(l.id) }, l.title),
+            l.from ? el("span", { class: "muted" }, " (links here)") : null
+          )
+        )
+      )
+    );
+  }
   if (it.attachments && it.attachments.length) {
     d.append(el("h2", {}, "Attachments"));
-    d.append(el("ul", {}, ...it.attachments.map((a) => el("li", {}, a.name + " (" + a.size + " bytes)"))));
+    d.append(
+      el(
+        "ul",
+        {},
+        ...it.attachments.map((a) =>
+          el("li", {}, a.name + " (" + a.size + " bytes) ", el("button", { type: "button", onclick: () => download(id, a) }, "Download"))
+        )
+      )
+    );
   }
+  const buttons = el("div", { class: "buttons" });
+  if (it.trashed) {
+    buttons.append(el("button", { type: "button", onclick: () => act(id, "restore") }, "Restore"));
+    buttons.append(
+      el(
+        "button",
+        { type: "button", class: "danger", onclick: () => confirm("Purge this item? Its content is erased for good.") && act(id, "purge") },
+        "Purge"
+      )
+    );
+  } else {
+    buttons.append(el("button", { type: "button", onclick: () => editItem(it) }, "Edit"));
+    buttons.append(el("button", { type: "button", onclick: () => act(id, "trash") }, "Move to trash"));
+  }
+  buttons.append(el("button", { type: "button", onclick: () => showHistory(id) }, "History"));
+  d.append(buttons);
   d.append(el("p", { class: "muted" }, "Updated " + new Date(it.updated).toISOString().slice(0, 16).replace("T", " ") + " UTC · version " + it.version));
 }
 
-async function reveal(id, field, node, copy) {
-  const r = await api("POST", "/api/items/" + id + "/reveal", { field });
+async function act(id, action) {
+  const r = await api("POST", "/api/items/" + id + "/" + action, {});
   if (common(r)) return;
+  if (r.status !== 200) return alert(r.data.error || action + " failed");
+  if (action === "purge") {
+    current = null;
+    clear($("detail"));
+  } else {
+    loadItem(id);
+  }
+  loadItems();
+}
+
+/** A sensitive call; asks for the master password if the item wants it again. */
+async function guarded(path, body) {
+  let r = await api("POST", path, body);
+  if (r.status === 428 && r.data.reprompt) {
+    const pw = await askPassword("This item asks for the master password again.");
+    if (pw === null) return null;
+    r = await api("POST", path, Object.assign({ password: pw }, body));
+  }
+  if (common(r)) return null;
+  return r;
+}
+
+function askPassword(why) {
+  return new Promise((resolve) => {
+    const input = el("input", { type: "password", autocomplete: "off", placeholder: "Master password" });
+    const done = (v) => {
+      closeModal();
+      resolve(v);
+    };
+    const form = el("form", {}, input, el("button", { type: "submit" }, "OK"), el("button", { type: "button", onclick: () => done(null) }, "Cancel"));
+    form.addEventListener("submit", (ev) => {
+      ev.preventDefault();
+      done(input.value);
+    });
+    openModal(el("p", {}, why), form);
+    input.focus();
+  });
+}
+
+function openModal(...kids) {
+  const box = $("modal-box");
+  clear(box);
+  for (const k of kids) box.append(k);
+  $("modal").hidden = false;
+}
+
+function closeModal() {
+  clear($("modal-box"));
+  $("modal").hidden = true;
+}
+
+async function big(id, field, show) {
+  const r = await guarded("/api/items/" + id + "/reveal", { field, show });
+  if (!r) return;
+  if (r.status !== 200) return alert(r.data.error || "cannot show this value");
+  const close = el("button", { type: "button", onclick: closeModal }, "Close");
+  if (show === "qr") {
+    const size = r.data.qr.size;
+    const scale = 8;
+    const quiet = 4;
+    const c = el("canvas", { class: "qr" });
+    c.width = c.height = (size + 2 * quiet) * scale;
+    const g = c.getContext("2d");
+    g.fillStyle = "#fff";
+    g.fillRect(0, 0, c.width, c.height);
+    g.fillStyle = "#000";
+    r.data.qr.rows.forEach((row, y) => {
+      for (let x = 0; x < row.length; x++) if (row[x] === "1") g.fillRect((x + quiet) * scale, (y + quiet) * scale, scale, scale);
+    });
+    openModal(c, el("div", { class: "buttons" }, close));
+  } else {
+    const wrap = el("div", { class: "large" });
+    r.data.characters.forEach((ch, i) => wrap.append(el("div", {}, el("div", { class: "ch" }, ch), el("div", { class: "pos" }, String(i + 1)))));
+    openModal(wrap, el("div", { class: "buttons" }, close));
+  }
+  setTimeout(closeModal, HIDE_AFTER_MS);
+}
+
+async function download(id, a) {
+  const res = await fetch("/api/items/" + id + "/attachment", {
+    method: "POST",
+    credentials: "same-origin",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ attachment: a.id, name: a.name }),
+  });
+  if (res.status === 428) {
+    const pw = await askPassword("This item asks for the master password again.");
+    if (pw === null) return;
+    return downloadWith(id, a, pw);
+  }
+  return saveBlob(res, a.name);
+}
+
+async function downloadWith(id, a, pw) {
+  const res = await fetch("/api/items/" + id + "/attachment", {
+    method: "POST",
+    credentials: "same-origin",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ attachment: a.id, name: a.name, password: pw }),
+  });
+  return saveBlob(res, a.name);
+}
+
+async function saveBlob(res, name) {
+  if (res.status !== 200) {
+    let msg = "download failed";
+    try {
+      msg = (await res.json()).error || msg;
+    } catch (e) {
+      /* keep the default */
+    }
+    return alert(msg);
+  }
+  const url = URL.createObjectURL(await res.blob());
+  const a = el("a", { download: name });
+  a.href = url;
+  document.body.append(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 10000);
+}
+
+async function showHistory(id) {
+  const r = await api("GET", "/api/items/" + id + "/history");
+  if (common(r)) return;
+  if (r.status !== 200) return alert(r.data.error || "no history");
+  const rows = el("tbody");
+  for (const v of r.data.slice().reverse()) {
+    const can = !v.deleted && !v.erased;
+    rows.append(
+      el(
+        "tr",
+        {},
+        el("td", { class: "mono" }, String(v.version)),
+        el("td", { class: "mono" }, new Date(v.time_ms).toISOString().slice(0, 16).replace("T", " ")),
+        el("td", {}, v.deleted ? "(deleted)" : v.erased ? "(erased)" : v.title || ""),
+        el(
+          "td",
+          {},
+          can
+            ? el(
+                "button",
+                {
+                  type: "button",
+                  onclick: async () => {
+                    const x = await api("POST", "/api/items/" + id + "/history/" + v.version + "/restore", {});
+                    if (common(x)) return;
+                    closeModal();
+                    loadItem(id);
+                    loadItems();
+                  },
+                },
+                "Restore"
+              )
+            : null
+        )
+      )
+    );
+  }
+  openModal(
+    el("h1", {}, "History"),
+    el("table", { class: "table" }, el("thead", {}, el("tr", {}, el("th", {}, "Version"), el("th", {}, "Time (UTC)"), el("th", {}, "Title"), el("th"))), rows),
+    el("div", { class: "buttons" }, el("button", { type: "button", onclick: closeModal }, "Close"))
+  );
+}
+
+// ---------------------------------------------------------------- editing
+
+const TYPES = ["login", "note", "card", "identity", "ssh-key", "api-credential", "database", "server", "wifi", "software-license", "document"];
+
+function lines(text) {
+  return text
+    .split("\n")
+    .map((x) => x.trim())
+    .filter(Boolean);
+}
+
+/** The form for a new item (`it` null) or an edit. Secrets show "unchanged" until typed. */
+function editItem(it) {
+  const isNew = !it;
+  it = it || { type: "login", title: "", folder: null, tags: [], urls: [], favorite: false, reprompt: false, fields: [], links: [] };
+  const type = el("select", {}, ...TYPES.map((t) => el("option", { value: t }, t)));
+  type.value = it.type;
+  if (!isNew) type.disabled = true;
+  const title = el("input", { type: "text" });
+  title.value = it.title;
+  const folder = el("input", { type: "text", placeholder: "Work/Servers" });
+  folder.value = it.folder || "";
+  const tags = el("input", { type: "text", placeholder: "comma separated" });
+  tags.value = (it.tags || []).join(", ");
+  const urls = el("textarea", { placeholder: "one per line" });
+  urls.value = (it.urls || []).join("\n");
+  const fav = el("input", { type: "checkbox" });
+  fav.checked = !!it.favorite;
+  const rep = el("input", { type: "checkbox" });
+  rep.checked = !!it.reprompt;
+  const notes = el("textarea", { placeholder: isNew ? "" : it.has_notes ? "unchanged (type to replace)" : "" });
+  const rows = el("div");
+  const fieldRow = (f) => {
+    const label = el("input", { type: "text", placeholder: "name" });
+    label.value = f.label || "";
+    const secret = el("input", { type: "checkbox", title: "secret" });
+    secret.checked = !!f.concealed;
+    const value = el("input", { type: f.concealed ? "password" : "text", placeholder: f.id && f.concealed ? "unchanged" : "value", autocomplete: "off" });
+    value.value = f.concealed ? "" : f.value || "";
+    secret.addEventListener("change", () => (value.type = secret.checked ? "password" : "text"));
+    const gen = el(
+      "button",
+      {
+        type: "button",
+        title: "Generate a password",
+        onclick: async () => {
+          const r = await api("POST", "/api/generate", { kind: "password", length: 20 });
+          if (r.status === 200) {
+            value.value = r.data.value;
+            secret.checked = true;
+            value.type = "password";
+          }
+        },
+      },
+      "Generate"
+    );
+    const row = el("div", { class: "frow" }, label, value, el("label", {}, secret, " secret"), gen);
+    row.append(el("button", { type: "button", onclick: () => row.remove() }, "×"));
+    row._field = { orig: f, label, value, secret };
+    rows.append(row);
+  };
+  for (const f of it.fields || []) fieldRow(f);
+  if (isNew) {
+    fieldRow({ label: "username" });
+    fieldRow({ label: "password", concealed: true });
+  }
+  const addField = el("button", { type: "button", onclick: () => fieldRow({}) }, "Add field");
+  const err = el("p", { class: "error" });
+  const save = el("button", { type: "submit" }, isNew ? "Add" : "Save");
+  const form = el(
+    "form",
+    { class: "form" },
+    el("span", {}, "Type"), type,
+    el("span", {}, "Title"), title,
+    el("span", {}, "Folder"), folder,
+    el("span", {}, "Tags"), tags,
+    el("span", {}, "URLs"), urls,
+    el("span", {}, "Fields"), el("div", {}, rows, addField),
+    el("span", {}, "Notes"), notes,
+    el("span", {}, ""), el("label", {}, fav, " favorite"),
+    el("span", {}, ""), el("label", {}, rep, " ask for the master password again before showing secrets"),
+    el("span", {}, ""), el("div", { class: "buttons" }, save, el("button", { type: "button", onclick: () => (isNew ? clear($("detail")) : loadItem(it.id)) }, "Cancel")),
+    el("span", {}, ""), err
+  );
+  form.addEventListener("submit", async (ev) => {
+    ev.preventDefault();
+    const body = {};
+    const oldTags = it.tags || [];
+    const newTags = tags.value.split(",").map((t) => t.trim()).filter(Boolean);
+    const oldUrls = it.urls || [];
+    const newUrls = lines(urls.value);
+    if (isNew || title.value !== it.title) body.title = title.value;
+    if (isNew ? folder.value.trim() : folder.value.trim() !== (it.folder || "")) body.folder = folder.value.trim();
+    body.tags_add = newTags.filter((t) => !oldTags.includes(t));
+    body.tags_remove = oldTags.filter((t) => !newTags.includes(t));
+    body.urls_add = newUrls.filter((u) => !oldUrls.includes(u));
+    body.urls_remove = oldUrls.filter((u) => !newUrls.includes(u));
+    if (isNew ? fav.checked : fav.checked !== !!it.favorite) body.favorite = fav.checked;
+    if (isNew ? rep.checked : rep.checked !== !!it.reprompt) body.reprompt = rep.checked;
+    if (notes.value !== "") body.notes = notes.value;
+    body.set = [];
+    body.unset = [];
+    const kept = new Set();
+    for (const row of rows.children) {
+      const f = row._field;
+      const label = f.label.value.trim();
+      if (!label) continue;
+      const o = f.orig;
+      if (o.id) kept.add(o.id);
+      const typed = f.value.value;
+      const renamed = o.id && label !== o.label;
+      if (o.id && !renamed && typed === "" && o.concealed) continue; // secret left unchanged
+      if (o.id && !renamed && !o.concealed && typed === (o.value || "") && f.secret.checked === !!o.concealed) continue;
+      if (renamed) body.unset.push(o.id);
+      if (typed === "" && !o.id) continue;
+      body.set.push({ label, value: typed, secret: f.secret.checked });
+    }
+    for (const f of it.fields || []) if (!kept.has(f.id)) body.unset.push(f.id);
+    if (isNew) body.type = type.value;
+    const r = await api("POST", isNew ? "/api/items" : "/api/items/" + it.id + "/edit", body);
+    if (common(r)) return;
+    if (r.status !== 200) {
+      err.textContent = r.data.error || "could not save";
+      return;
+    }
+    await loadItems();
+    loadItem(r.data.id || it.id);
+  });
+  const d = $("detail");
+  clear(d);
+  d.append(el("h1", {}, isNew ? "New item" : "Edit " + it.title), form);
+  title.focus();
+}
+
+// ---------------------------------------------------------------- reports
+
+async function loadReports() {
+  const [h, x, d] = await Promise.all([api("GET", "/api/reports/health"), api("GET", "/api/reports/expiry"), api("GET", "/api/duplicates")]);
+  if (common(h) || common(x) || common(d)) return;
+  const open1 = (id, text) => el("button", { type: "button", class: "link", onclick: () => { open("items"); loadItem(id); } }, text);
+  const hb = $("rep-health");
+  clear(hb);
+  for (const f of (h.data.findings || [])) {
+    const detail = f.check === "weak" ? "strength " + f.score + " of 4" : f.check === "reused" ? "used in " + f.size + " places" : f.check === "old" ? f.days + " days unchanged" : "";
+    hb.append(el("tr", {}, el("td", {}, open1(f.id, f.title)), el("td", {}, f.check), el("td", {}, f.field || ""), el("td", {}, detail)));
+  }
+  if (!hb.children.length) hb.append(el("tr", {}, el("td", { class: "muted", colspan: "4" }, "Nothing found.")));
+  const xb = $("rep-expiry");
+  clear(xb);
+  for (const f of (x.data.findings || [])) {
+    xb.append(el("tr", {}, el("td", {}, open1(f.id, f.title)), el("td", {}, f.field || "expiry date"), el("td", {}, f.date + (f.days_left < 0 ? " (past)" : " (in " + f.days_left + " days)"))));
+  }
+  if (!xb.children.length) xb.append(el("tr", {}, el("td", { class: "muted", colspan: "3" }, "Nothing expires soon.")));
+  const db = $("rep-dups");
+  clear(db);
+  const groups = d.data.groups || [];
+  if (!groups.length) db.append(el("p", { class: "muted" }, "No duplicates found."));
+  for (const g of groups) {
+    const keep = g.items[0];
+    const ul = el("ul");
+    for (const it of g.items) {
+      const li = el("li", {}, open1(it.id, it.title), el("span", { class: "muted" }, " " + (it.username || "")));
+      if (it.id !== keep.id) {
+        li.append(
+          " ",
+          el(
+            "button",
+            {
+              type: "button",
+              onclick: async () => {
+                if (!confirm("Merge “" + it.title + "” into “" + keep.title + "”? It goes to the trash, its history kept.")) return;
+                const r = await api("POST", "/api/items/" + keep.id + "/merge", { duplicate: it.id });
+                if (common(r)) return;
+                if (r.status !== 200) return alert(r.data.error || "merge failed");
+                loadReports();
+              },
+            },
+            "Merge into the first"
+          )
+        );
+      }
+      ul.append(li);
+    }
+    db.append(el("p", {}, g.reason), ul);
+  }
+}
+
+async function reveal(id, field, node, copy) {
+  const r = await guarded("/api/items/" + id + "/reveal", { field });
+  if (!r) return;
   if (r.status !== 200) {
     node.textContent = r.data.error || "cannot reveal";
     return;
@@ -239,8 +646,8 @@ async function reveal(id, field, node, copy) {
 }
 
 async function totp(id, node) {
-  const r = await api("POST", "/api/items/" + id + "/totp", {});
-  if (common(r)) return;
+  const r = await guarded("/api/items/" + id + "/totp", {});
+  if (!r) return;
   node.classList.remove("masked");
   node.textContent = r.status === 200 ? r.data.code + (r.data.remaining ? "  (" + r.data.remaining + " s)" : "") : r.data.error;
   setTimeout(() => {
@@ -360,6 +767,11 @@ async function start() {
 document.addEventListener("DOMContentLoaded", () => {
   for (const t of document.querySelectorAll(".tab")) t.addEventListener("click", () => open(t.dataset.view));
   $("unlock-form").addEventListener("submit", unlock);
+  $("new-item").addEventListener("click", () => editItem(null));
+  $("show-trash").addEventListener("change", loadItems);
+  $("modal").addEventListener("click", (ev) => {
+    if (ev.target === $("modal")) closeModal();
+  });
   $("query").addEventListener("input", () => {
     clearTimeout(searchTimer);
     searchTimer = setTimeout(loadItems, 200);

@@ -375,6 +375,14 @@ pub struct Item {
     /// `breach`, `expiry`, or `all`). Names this build doesn't know are kept.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub exclude: Vec<String>,
+    /// Re-prompt: revealing or copying this item's secrets, or getting its one-time
+    /// code, asks for the master password again even while the vault is unlocked.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub reprompt: bool,
+    /// Related items, by id (32 hex digits). Links to items that are gone are kept
+    /// and ignored.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub links: Vec<String>,
     /// Created (ms since the epoch, author's clock).
     pub created: u64,
     /// Last updated (ms since the epoch, author's clock).
@@ -536,6 +544,9 @@ fn is_date(s: &str) -> bool {
 /// Property names [`Item`], [`Field`] and [`ItemUrl`] write themselves. Their
 /// `extra` maps (keys from newer versions) must not use them: the JSON would then
 /// have the key twice, and the item could never be read back.
+/// Most links one item may have.
+pub const MAX_LINKS: usize = 64;
+
 const ITEM_KEYS: &[&str] = &[
     "v",
     "type",
@@ -552,6 +563,8 @@ const ITEM_KEYS: &[&str] = &[
     "trashed_at",
     "archived",
     "exclude",
+    "reprompt",
+    "links",
     "created",
     "updated",
 ];
@@ -621,6 +634,8 @@ impl Item {
             trashed_at: None,
             archived: false,
             exclude: vec![],
+            reprompt: false,
+            links: vec![],
             created: now_ms,
             updated: now_ms,
             extra: Map::new(),
@@ -675,6 +690,18 @@ impl Item {
         }
         for t in &self.tags {
             check_name(t, "tags must be non-empty, without control characters")?;
+        }
+        if self.links.len() > MAX_LINKS {
+            return Err(ItemError::Invalid("too many links"));
+        }
+        let mut seen = std::collections::HashSet::new();
+        for l in &self.links {
+            if l.len() != 32 || !l.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)) {
+                return Err(ItemError::Invalid("a link is not an item id"));
+            }
+            if !seen.insert(l) {
+                return Err(ItemError::Invalid("the same link twice"));
+            }
         }
         for x in &self.exclude {
             check_name(x, "report exclusions must be non-empty, without control characters")?;
@@ -997,6 +1024,8 @@ mod tests {
         it.trashed_at = Some(1);
         it.archived = true;
         it.exclude = vec!["weak".into()];
+        it.reprompt = true;
+        it.links = vec!["12".repeat(16)];
         it.set_field("u", z("x"), None).unwrap();
         let sec = it.section_named("S").unwrap();
         it.fields[0].section = Some(sec);

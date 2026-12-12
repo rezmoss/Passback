@@ -354,3 +354,234 @@ fn a_link_needs_an_approved_terminal_or_the_password() {
     assert_eq!(common::code(&wrong), 3);
     assert!(!common::text(&wrong.stdout).contains("code="));
 }
+
+fn paired(h: &Home) -> Browser {
+    let (port, code) = link(h);
+    let mut b = Browser { port, cookie: None };
+    assert_eq!(b.pair(&code).status, 200);
+    b
+}
+
+/// What breaks without it: an item made or changed on the page loses a value, puts
+/// a secret where a plain field should be, or lets a value turn into an option.
+#[test]
+fn items_are_added_edited_trashed_and_restored_from_the_page() {
+    let h = seeded();
+    let _d = start(&h);
+    let b = paired(&h);
+    let add = b.post(
+        "/api/items",
+        r#"{"type":"login","title":"--title","folder":"Work","tags_add":["t1"],"urls_add":["https://x.example"],
+            "set":[{"label":"username","value":"--reveal","secret":false},
+                   {"label":"password","value":"PB-CANARY-new","secret":true}],
+            "notes":"line one\nline two","reprompt":false}"#,
+    );
+    assert_eq!(add.status, 200, "{}", add.body);
+    let id = add.json()["id"].as_str().unwrap().to_owned();
+    let it = h.json(&[PW], &["get", &id, "--reveal"]);
+    assert_eq!(it["title"], "--title", "a value that looks like an option is a value");
+    assert_eq!(it["folder"], "Work");
+    assert_eq!(it["notes"], "line one\nline two");
+    let field = |it: &Value, l: &str| {
+        it["fields"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|f| f["label"] == l)
+            .cloned()
+            .unwrap()
+    };
+    assert_eq!(field(&it, "username")["value"], "--reveal");
+    assert_eq!(
+        (
+            field(&it, "password")["value"].clone(),
+            field(&it, "password")["concealed"].clone()
+        ),
+        (Value::from("PB-CANARY-new"), Value::Bool(true))
+    );
+    // Edit: rename, swap a tag, a new secret value, drop the username.
+    let uid = field(&it, "username")["id"].as_str().unwrap().to_owned();
+    let edit = b.post(
+        &format!("/api/items/{id}/edit"),
+        &format!(
+            r#"{{"title":"Renamed","tags_add":["t2"],"tags_remove":["t1"],"unset":["{uid}"],
+                "set":[{{"label":"password","value":"PB-CANARY-newer","secret":true}}],"reprompt":true}}"#
+        ),
+    );
+    assert_eq!(edit.status, 200, "{}", edit.body);
+    let it = h.json(&[PW], &["get", &id, "--reveal"]);
+    assert_eq!(
+        (it["title"].as_str(), it["tags"].clone(), it["reprompt"].clone()),
+        (Some("Renamed"), serde_json::json!(["t2"]), Value::Bool(true))
+    );
+    assert_eq!(field(&it, "password")["value"], "PB-CANARY-newer");
+    assert!(
+        it["fields"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|f| f["label"] != "username")
+    );
+    // Bad input is refused before any command: type, field names, links, field ids.
+    for (path, body) in [
+        ("/api/items", r#"{"type":"template","title":"x"}"#.to_owned()),
+        ("/api/items", r#"{"type":"login","title":" "}"#.to_owned()),
+        (
+            "/api/items",
+            r#"{"type":"login","title":"x","set":[{"label":"a=b","value":"v"}]}"#.to_owned(),
+        ),
+        (
+            &format!("/api/items/{id}/edit"),
+            r#"{"links_add":["--json"]}"#.to_owned(),
+        ),
+        (&format!("/api/items/{id}/edit"), r#"{"unset":["--all"]}"#.to_owned()),
+    ] {
+        assert_eq!(b.post(path, &body).status, 400, "{path} {body}");
+    }
+    // History, trash, restore, purge.
+    let hist = b.get(&format!("/api/items/{id}/history")).json();
+    assert_eq!(hist.as_array().unwrap().len(), 2);
+    assert_eq!(b.post(&format!("/api/items/{id}/history/1/restore"), "{}").status, 200);
+    assert_eq!(h.json(&[PW], &["get", &id])["title"], "--title");
+    assert_eq!(b.post(&format!("/api/items/{id}/trash"), "{}").status, 200);
+    assert_eq!(b.get("/api/items?trash=1").json()[0]["id"], id.as_str());
+    assert_eq!(b.post(&format!("/api/items/{id}/restore"), "{}").status, 200);
+    assert_eq!(b.post(&format!("/api/items/{id}/trash"), "{}").status, 200);
+    assert_eq!(b.post(&format!("/api/items/{id}/purge"), "{}").status, 200);
+    assert_eq!(b.get(&format!("/api/items/{id}")).status, 404);
+}
+
+/// What breaks without it: a re-prompt item's secret, QR code or attachment comes
+/// out of an unlocked page without the password.
+#[test]
+fn reprompt_items_need_the_password_on_the_page_too() {
+    let h = seeded();
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("key.txt");
+    std::fs::write(&file, b"PB-CANARY-file").unwrap();
+    h.json(
+        &[PW, "PB-CANARY-guarded"],
+        &[
+            "add",
+            "login",
+            "--title",
+            "Guarded",
+            "--secret",
+            "password",
+            "--reprompt",
+        ],
+    );
+    h.json(&[PW], &["attach", "Guarded", file.to_str().unwrap()]);
+    let _d = start(&h);
+    let b = paired(&h);
+    let it = h.json(&[PW], &["get", "Guarded"]);
+    let (id, att) = (
+        it["id"].as_str().unwrap().to_owned(),
+        it["attachments"][0]["id"].as_str().unwrap().to_owned(),
+    );
+    let fid = it["fields"][0]["id"].as_str().unwrap().to_owned();
+    for (path, body) in [
+        (format!("/api/items/{id}/reveal"), format!(r#"{{"field":"{fid}"}}"#)),
+        (
+            format!("/api/items/{id}/reveal"),
+            format!(r#"{{"field":"{fid}","show":"qr"}}"#),
+        ),
+        (
+            format!("/api/items/{id}/attachment"),
+            format!(r#"{{"attachment":"{att}","name":"key.txt"}}"#),
+        ),
+    ] {
+        let r = b.post(&path, &body);
+        assert_eq!(r.status, 428, "{path}: {}", r.body);
+        assert!(!r.body.contains("CANARY"));
+        let wrong = b.post(&path, &body.replacen('{', r#"{"password":"nope","#, 1));
+        assert_eq!(wrong.status, 401, "{path}");
+        assert!(!wrong.body.contains("CANARY"));
+        let right = b.post(&path, &body.replacen('{', &format!(r#"{{"password":"{PW}","#), 1));
+        assert_eq!(right.status, 200, "{path}: {}", right.body);
+    }
+    let dl = b.post(
+        &format!("/api/items/{id}/attachment"),
+        &format!(r#"{{"attachment":"{att}","name":"../k\"ey.txt","password":"{PW}"}}"#),
+    );
+    assert_eq!(dl.body, "PB-CANARY-file");
+    assert!(dl.headers.contains("Content-Type: application/octet-stream"));
+    assert!(
+        dl.headers
+            .contains(r#"Content-Disposition: attachment; filename="_k_ey.txt""#),
+        "{}",
+        dl.headers
+    );
+    let qr = b.post(
+        &format!("/api/items/{id}/reveal"),
+        &format!(r#"{{"field":"{fid}","show":"qr","password":"{PW}"}}"#),
+    );
+    assert!(qr.json()["qr"]["size"].as_u64().unwrap() >= 21);
+}
+
+/// What breaks without it: reports, duplicates and merging aren't reachable from
+/// the page, or the generator needs an unlocked vault.
+#[test]
+fn reports_duplicates_merge_and_the_generator_from_the_page() {
+    let h = seeded();
+    h.json(
+        &[PW, "x"],
+        &[
+            "add",
+            "login",
+            "--title",
+            "Bank",
+            "--field",
+            "username=me",
+            "--url",
+            "https://bank.example",
+            "--secret",
+            "password",
+        ],
+    );
+    h.json(
+        &[PW, "y"],
+        &[
+            "add",
+            "login",
+            "--title",
+            "bank 2",
+            "--field",
+            "username=me",
+            "--url",
+            "https://bank.example",
+            "--secret",
+            "password",
+        ],
+    );
+    let _d = start(&h);
+    let b = paired(&h);
+    let health = b.get("/api/reports/health");
+    assert_eq!(health.status, 200);
+    assert!(!health.body.contains("PB-CANARY"));
+    assert_eq!(b.get("/api/reports/expiry").status, 200);
+    let d = b.get("/api/duplicates").json();
+    let g = &d["groups"][0]["items"];
+    let (keep, dup) = (
+        g[0]["id"].as_str().unwrap().to_owned(),
+        g[1]["id"].as_str().unwrap().to_owned(),
+    );
+    assert_eq!(
+        b.post(
+            &format!("/api/items/{keep}/merge"),
+            &format!(r#"{{"duplicate":"{dup}"}}"#)
+        )
+        .status,
+        200
+    );
+    assert_eq!(b.get("/api/duplicates").json()["groups"], serde_json::json!([]));
+    assert_eq!(b.post("/api/lock", "{}").status, 200);
+    let made = b.post("/api/generate", r#"{"kind":"password","length":32,"symbols":false}"#);
+    assert_eq!(made.status, 200, "generating needs no vault: {}", made.body);
+    let v = made.json()["value"].as_str().unwrap().to_owned();
+    assert!(v.len() == 32 && v.bytes().all(|c| c.is_ascii_alphanumeric()));
+    assert_eq!(
+        b.post("/api/generate", r#"{"kind":"passphrase","words":5}"#).status,
+        200
+    );
+}
