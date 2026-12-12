@@ -656,6 +656,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "passback-daemon"
+version = "0.1.0-alpha.4"
+dependencies = [
+ "base64",
+ "serde",
+ "serde_json",
+ "zeroize",
+]
+
+[[package]]
 name = "passback-format"
 version = "0.1.0-alpha.4"
 dependencies = [
@@ -691,6 +701,7 @@ name = "passback-testkit"
 version = "0.1.0-alpha.4"
 dependencies = [
  "passback-crypto",
+ "passback-daemon",
  "passback-format",
  "passback-vault",
 ]

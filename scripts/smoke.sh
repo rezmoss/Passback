@@ -3,7 +3,7 @@
 #   scripts/smoke.sh <path-to-binary> <rust-target> <expected-version>
 # Fails (non-zero) if the binary doesn't start, its self-tests fail, it reports the
 # wrong version/target/features, network code is present, required hardening is
-# missing, or a basic vault journey (init, add, get, generate, one-time code, search, reference, attachment, reports, import, export, backups, password change, emergency kit, audit log, wrong password) fails. All comparisons run inside jq so Windows CRLF output can't break them.
+# missing, or a basic vault journey (init, add, get, generate, one-time code, search, reference, attachment, reports, import, export, backups, password change, emergency kit, audit log, daemon, wrong password) fails. All comparisons run inside jq so Windows CRLF output can't break them.
 set -euo pipefail
 bin=$1 target=$2 version=$3
 chmod +x "$bin" 2>/dev/null || true
@@ -18,7 +18,7 @@ check() { # check <json> <jq filter> <message> [--arg name value]...
 v=$("$bin" version --json)
 check "$v" '.version == $v' "version is not $version" --arg v "$version"
 check "$v" '.target == $t' "target is not $target" --arg t "$target"
-check "$v" '.features == ["cli"]' "default features changed"
+check "$v" '.features == ["cli", "daemon"]' "default features changed"
 
 s=$("$bin" security --json)
 check "$s" '.selftest == "passed"' "self-test not passed"
@@ -114,6 +114,22 @@ grep -q "$(printf '%s' "$sk" | jq -r .secret_key)" "$work/kit.txt" || { echo "FA
 # The audit log verifies and holds the reveal from above.
 aud=$(printf 'smoke-pw-2\n' | pb audit show --json)
 check "$aud" '.verified and ([.log[] | select(.action == "reveal")] | length >= 1)' "audit log"
+# The daemon (Unix): commands run there once it serves the vault; the kill switch
+# locks it; stop ends it.
+case "$target" in
+  *-windows-*) ;;
+  *)
+    "$bin" serve --vault "$w/data/vault.pbv" 2>/dev/null || { echo "FAIL: serve"; exit 1; }
+    got=$(printf 'smoke-pw-2\n' | pb get Smoke --field password | tr -d '\r')
+    [ "$got" = "PB-SMOKE-secret" ] || { echo "FAIL: get through the daemon"; exit 1; }
+    st=$("$bin" daemon status --json --vault "$w/data/vault.pbv")
+    check "$st" '.running and .unlocked' "daemon status"
+    "$bin" kill --vault "$w/data/vault.pbv" >/dev/null || { echo "FAIL: kill"; exit 1; }
+    st=$("$bin" daemon status --json --vault "$w/data/vault.pbv")
+    check "$st" '.running and (.unlocked | not) and .killed' "kill switch"
+    "$bin" daemon stop --vault "$w/data/vault.pbv" >/dev/null || { echo "FAIL: daemon stop"; exit 1; }
+    ;;
+esac
 set +e
 printf 'wrong-pw\n' | pb list >/dev/null 2>&1
 rc=$?

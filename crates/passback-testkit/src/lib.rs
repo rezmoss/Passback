@@ -82,11 +82,15 @@ pub enum Surface {
     /// `audit::parse` (this device's audit log), then a replay of its chain with the
     /// fixed key and seed signer. Whatever parses must frame back to the same bytes.
     AuditFile,
+    /// `passback_daemon::proto::read` (a frame from a local client or the daemon): as
+    /// a client message and as a daemon message. Whatever decodes must encode back to
+    /// a message that decodes the same.
+    DaemonFrame,
 }
 
 impl Surface {
     /// All surfaces.
-    pub const ALL: [Surface; 20] = [
+    pub const ALL: [Surface; 21] = [
         Surface::SealedBox,
         Surface::SealedOpen,
         Surface::Record,
@@ -107,6 +111,7 @@ impl Surface {
         Surface::PwnedFile,
         Surface::ImportFile,
         Surface::AuditFile,
+        Surface::DaemonFrame,
     ];
 
     /// Selector byte to surface.
@@ -274,6 +279,19 @@ pub fn exercise(surface: Surface, data: &[u8]) {
                 }
             }
         }
+        Surface::DaemonFrame => {
+            use passback_daemon::proto::{self, ClientMsg, DaemonMsg};
+            if let Ok(Some(m)) = proto::read::<ClientMsg>(&mut &data[..]) {
+                let mut again = Vec::new();
+                proto::write(&mut again, &m).expect("encodes");
+                assert_eq!(proto::read::<ClientMsg>(&mut &again[..]).unwrap(), Some(m));
+            }
+            if let Ok(Some(m)) = proto::read::<DaemonMsg>(&mut &data[..]) {
+                let mut again = Vec::new();
+                proto::write(&mut again, &m).expect("encodes");
+                assert_eq!(proto::read::<DaemonMsg>(&mut &again[..]).unwrap(), Some(m));
+            }
+        }
         Surface::ImportFile => {
             use passback_vault::transfer::Format;
             let Some((sel, file)) = data.split_first() else { return };
@@ -431,6 +449,19 @@ pub fn seeds() -> Vec<(Surface, Vec<u8>)> {
             .concat(),
         ),
         (Surface::AuditFile, sample_audit_log()),
+        (Surface::DaemonFrame, {
+            let mut f = Vec::new();
+            passback_daemon::proto::write(
+                &mut f,
+                &passback_daemon::proto::ClientMsg::Run {
+                    argv: vec!["get".into(), "Mail".into(), "--field".into(), "password".into()],
+                    cwd: "/home/u".into(),
+                    stderr_tty: true,
+                },
+            )
+            .expect("encodes");
+            f
+        }),
         (
             Surface::SearchQuery,
             br#"exam "a b" /ex.*le/ -type:note tag:dev folder:Work url:example field:username=us is:favorite"#.to_vec(),

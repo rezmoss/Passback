@@ -106,6 +106,7 @@ cargo build --release -p passback
 | `passback export` | Encrypted `.pbv` export with its own password and Secret Key; plaintext JSON only on explicit request |
 | `passback merge` | Merge another copy of the vault file changed on another device (field-level, conflicts kept in history) |
 | `passback shell` | Unlock once and run many commands; locks again after a while without use |
+| `passback serve` / `lock` / `kill` / `daemon status` / `daemon stop` | A background service that keeps the vault unlocked for your user (local socket only); every terminal session is approved with the master password first; `kill` locks everything and revokes every approval at once (Linux and macOS for now) |
 | `passback backup list` / `create` / `restore` / `delete` | Backups of the vault file, made automatically after every change; restoring one keeps your current password |
 | `passback change-password` / `kdf upgrade` | New master password, or stronger Argon2id parameters; local backups follow |
 | `passback secret-key show` / `emergency-kit` | Your Secret Key, and a page to print and keep offline for opening the vault on a new device |
@@ -117,7 +118,8 @@ cargo build --release -p passback
 | `passback self-hash` | SHA-256 of the executable, for checking against release checksums |
 | `passback bench-kdf` | Calibrate Argon2id for this machine |
 
-Add `--json` to any command for machine-readable output.
+Add `--json` to any command for machine-readable output. While `passback serve`
+runs, vault commands for its vault run there; `--no-daemon` runs one here instead.
 
 **Portable mode:** put an empty file named `passback.portable` next to the binary, and
 the vault, its device state and backups live in `data/` beside it (a USB stick, say).

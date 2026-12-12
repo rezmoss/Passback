@@ -1,0 +1,105 @@
+//! Where a command's input and output go: this process's own terminal and standard
+//! streams, or, while the daemon runs a command for a client, that client.
+//!
+//! Commands never touch stdin, stdout, stderr or the terminal directly: they call
+//! the functions here. A thread running a command for someone else installs a
+//! [`Term`] for the length of that command ([`with_term`]).
+
+use std::{
+    cell::RefCell,
+    io::{self, IsTerminal, Read, Write},
+};
+
+use zeroize::Zeroizing;
+
+/// A command's terminal and standard streams.
+pub(crate) trait Term {
+    /// Write to standard output.
+    fn out(&mut self, data: &[u8]) -> io::Result<()>;
+    /// Write to standard error.
+    fn err(&mut self, data: &[u8]) -> io::Result<()>;
+    /// Ask for a secret on the terminal, without echo.
+    fn secret(&mut self, prompt: &str) -> io::Result<Zeroizing<String>>;
+    /// All of standard input, at most `limit + 1` bytes (so the caller can tell
+    /// "too large" from "exactly the limit").
+    fn stdin_all(&mut self, limit: u64) -> io::Result<Zeroizing<Vec<u8>>>;
+    /// Whether standard error is a terminal.
+    fn stderr_is_terminal(&self) -> bool;
+}
+
+/// This process's own terminal and streams.
+struct Local;
+
+impl Term for Local {
+    fn out(&mut self, data: &[u8]) -> io::Result<()> {
+        let mut o = io::stdout().lock();
+        o.write_all(data).and_then(|()| o.flush())
+    }
+
+    fn err(&mut self, data: &[u8]) -> io::Result<()> {
+        let mut e = io::stderr().lock();
+        e.write_all(data).and_then(|()| e.flush())
+    }
+
+    fn secret(&mut self, prompt: &str) -> io::Result<Zeroizing<String>> {
+        passback_harden::tty::read_secret(prompt)
+    }
+
+    fn stdin_all(&mut self, limit: u64) -> io::Result<Zeroizing<Vec<u8>>> {
+        // One pre-sized buffer, never reallocated: no partial copies of a secret are
+        // left in freed memory.
+        let mut buf = Zeroizing::new(Vec::with_capacity(limit as usize + 1));
+        io::stdin().lock().take(limit + 1).read_to_end(&mut buf)?;
+        Ok(buf)
+    }
+
+    fn stderr_is_terminal(&self) -> bool {
+        io::stderr().is_terminal()
+    }
+}
+
+thread_local! {
+    static TERM: RefCell<Option<Box<dyn Term>>> = const { RefCell::new(None) };
+}
+
+/// Run `f` with `term` as this thread's terminal, then hand `term` back.
+pub(crate) fn with_term<R>(term: Box<dyn Term>, f: impl FnOnce() -> R) -> (R, Box<dyn Term>) {
+    let previous = TERM.with(|t| t.borrow_mut().replace(term));
+    let r = f();
+    let term = TERM
+        .with(|t| std::mem::replace(&mut *t.borrow_mut(), previous))
+        .expect("installed above");
+    (r, term)
+}
+
+fn on<R>(f: impl FnOnce(&mut dyn Term) -> R) -> R {
+    TERM.with(|t| match t.borrow_mut().as_mut() {
+        Some(term) => f(term.as_mut()),
+        None => f(&mut Local),
+    })
+}
+
+/// Write to this command's standard output.
+pub(crate) fn out(data: &[u8]) -> io::Result<()> {
+    on(|t| t.out(data))
+}
+
+/// Write to this command's standard error.
+pub(crate) fn err(data: &[u8]) -> io::Result<()> {
+    on(|t| t.err(data))
+}
+
+/// Ask for a secret on this command's terminal.
+pub(crate) fn secret(prompt: &str) -> io::Result<Zeroizing<String>> {
+    on(|t| t.secret(prompt))
+}
+
+/// All of this command's standard input (at most `limit + 1` bytes).
+pub(crate) fn stdin_all(limit: u64) -> io::Result<Zeroizing<Vec<u8>>> {
+    on(|t| t.stdin_all(limit))
+}
+
+/// Whether this command's standard error is a terminal.
+pub(crate) fn stderr_is_terminal() -> bool {
+    on(|t| t.stderr_is_terminal())
+}

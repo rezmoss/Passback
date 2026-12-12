@@ -262,8 +262,7 @@ fn confirm(yes: bool, input: &Input, what: &str) -> Res<()> {
 }
 
 fn input_terminal(prompt: &str) -> Res<zeroize::Zeroizing<String>> {
-    passback_harden::tty::read_secret(prompt)
-        .map_err(|e| Failure::usage(format!("cannot read from the terminal ({e})")))
+    crate::io::secret(prompt).map_err(|e| Failure::usage(format!("cannot read from the terminal ({e})")))
 }
 
 fn show_changes(changes: &[VaultChange], json_out: bool) -> serde_json::Value {
@@ -332,7 +331,7 @@ pub(super) fn backup(cmd: BackupCmd, args: &VaultArgs, json_out: bool, input: &m
             let mut plan = f.with(input, |p, u| Rewind::prepare_restore(p, u, &backup, now_ms()))?;
             let changes = show_changes(plan.changes(), json_out);
             confirm(yes, input, "restoring a backup")?;
-            plan.audit("backup-restore", super::audit::client(), &backup, now_ms())?;
+            plan.audit("backup-restore", &super::audit::client(), &backup, now_ms())?;
             let saved = plan.commit(now_ms())?;
             let saved = saved.and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()));
             if json_out {
@@ -359,7 +358,7 @@ pub(super) fn device(cmd: DeviceCmd, args: &VaultArgs, json_out: bool, input: &m
     let mut plan = f.with(input, Rewind::prepare_reset)?;
     let changes = show_changes(plan.changes(), json_out);
     confirm(yes, input, "resetting this device's checkpoints")?;
-    plan.audit("device-reset", super::audit::client(), "", now_ms())?;
+    plan.audit("device-reset", &super::audit::client(), "", now_ms())?;
     plan.commit(now_ms())?;
     if json_out {
         print_json(json!({"status": "reset", "vaults": changes}))?;

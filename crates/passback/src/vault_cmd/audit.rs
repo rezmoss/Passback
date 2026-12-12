@@ -35,9 +35,39 @@ thread_local! {
     static ACCESS: RefCell<Option<(&'static str, String)>> = const { RefCell::new(None) };
 }
 
+thread_local! {
+    /// Who the daemon is running the current command for.
+    static REMOTE_CLIENT: RefCell<Option<String>> = const { RefCell::new(None) };
+}
+
+/// Name the client the daemon is running commands for on this thread (`None` when
+/// done).
+pub(crate) fn set_remote_client(name: Option<String>) {
+    REMOTE_CLIENT.with(|c| *c.borrow_mut() = name);
+}
+
 /// Who is asking, for audit entries.
-pub(super) fn client() -> &'static str {
-    if crate::shell::active() { "shell" } else { "cli" }
+pub(super) fn client() -> String {
+    if let Some(c) = REMOTE_CLIENT.with(|c| c.borrow().clone()) {
+        return c;
+    }
+    match crate::held::holder() {
+        Some(crate::held::Holder::Shell) => "shell".into(),
+        Some(crate::held::Holder::Daemon) => "daemon".into(),
+        None => "cli".into(),
+    }
+}
+
+/// Log that the vault is being locked (`why`: idle, manual, exit...) by `client`.
+/// Never reads the held slot (it is called with it locked).
+pub(crate) fn log_lock(v: &mut Vault, why: &str, client: &str) {
+    v.set_client(&clean(client));
+    if let Err(e) = v.audit("lock", None, None, &clean(why), now_ms()) {
+        note!(
+            "passback: warning: the lock could not be written to the audit log: {}",
+            line(&e.to_string())
+        );
+    }
 }
 
 /// Label and detail of `cmd`'s accesses. Details name fields or files, never values.
@@ -97,6 +127,7 @@ pub(super) fn begin(cmd: &VaultCmd) {
 /// Log the running command's accesses (called when its vault is put away).
 pub(super) fn log_access(v: &mut Vault) {
     let (action, detail) = ACCESS.with(|a| a.borrow().clone()).unwrap_or(("access", String::new()));
+    v.set_client(&client());
     let touched = v.take_touched();
     let now = now_ms();
     let result = if touched.is_empty() {
@@ -117,15 +148,27 @@ pub(super) fn log_access(v: &mut Vault) {
 /// Log an unlock. A log that can't be written stops the command here, before it
 /// reads anything.
 pub(super) fn log_unlock(v: &mut Vault) -> Res<()> {
-    v.set_client(client());
+    v.set_client(&client());
     v.audit("unlock", None, None, "", now_ms())?;
     Ok(())
+}
+
+/// Log a wrong password typed to use a vault that is already unlocked (shell,
+/// daemon): nothing was accessed.
+pub(super) fn log_refused(v: &mut Vault) {
+    v.set_client(&client());
+    if let Err(e) = v.audit("unlock-refused", None, None, "", now_ms()) {
+        note!(
+            "passback: warning: the refused attempt could not be written to the audit log: {}",
+            line(&e.to_string())
+        );
+    }
 }
 
 /// Log a failed unlock of the vault at `paths` (best effort: the attempt already
 /// failed; a log that can't take it is reported, not fatal).
 pub(super) fn log_failed_unlock(paths: &passback_vault::paths::Paths) {
-    if let Err(e) = audit::record_failed_unlock(paths, client(), now_ms()) {
+    if let Err(e) = audit::record_failed_unlock(paths, &client(), now_ms()) {
         note!(
             "passback: warning: the failed unlock could not be written to the audit log: {}",
             line(&e.to_string())
@@ -138,7 +181,7 @@ pub(super) fn run(cmd: AuditCmd, args: &VaultArgs, json_out: bool, input: &mut I
         AuditCmd::Reset => {
             // Unlocked without logging (the log may be what is damaged); the unlock is
             // the first record of the new log, and the reset the second.
-            let mut v = match crate::shell::take() {
+            let mut v = match crate::held::take() {
                 Some(v) => Held(Some(v)),
                 None => Held(Some(unlock_logged(args, input, false)?.0)),
             };

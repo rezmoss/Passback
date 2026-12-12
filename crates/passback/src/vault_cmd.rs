@@ -13,7 +13,7 @@
 
 use std::{
     collections::VecDeque,
-    io::{IsTerminal, Read},
+    io::Read,
     path::{Path, PathBuf},
 };
 
@@ -605,7 +605,11 @@ fn utf8(buf: Zeroizing<Vec<u8>>, what: &str) -> Res<Zeroizing<String>> {
 }
 
 fn read_all_stdin() -> Res<Zeroizing<String>> {
-    utf8(read_bounded(std::io::stdin(), MAX_STDIN, "stdin")?, "stdin")
+    let buf = crate::io::stdin_all(MAX_STDIN).map_err(|e| Failure::other(format!("cannot read stdin: {e}")))?;
+    if buf.len() as u64 > MAX_STDIN {
+        return Err(Failure::usage(format!("stdin is larger than {} KiB", MAX_STDIN / 1024)));
+    }
+    utf8(buf, "stdin")
 }
 
 impl Input {
@@ -671,7 +675,7 @@ impl Input {
                     prompt.trim_end_matches([':', ' '])
                 ))
             }),
-            None => passback_harden::tty::read_secret(prompt).map_err(|e| {
+            None => crate::io::secret(prompt).map_err(|e| {
                 Failure::usage(format!(
                     "cannot read from the terminal ({e}); use --password-stdin in scripts"
                 ))
@@ -820,15 +824,35 @@ impl Drop for Held {
                 line(&e.to_string())
             );
         }
-        crate::shell::give_back(v);
+        crate::held::give_back(v);
     }
 }
 
 fn open(args: &VaultArgs, input: &mut Input) -> Res<Held> {
-    if let Some(v) = crate::shell::take() {
+    if let Some(mut v) = crate::held::take() {
+        // The held vault (shell, daemon) without the password only for an approved
+        // daemon client or the shell's own terminal. A script (`--password-stdin`)
+        // gives the password on every run: it is checked, not skipped. A refusal goes
+        // back untouched: nothing was accessed (only the failed attempt is logged).
+        if input.stdin.is_some() || !crate::daemon::approved() {
+            let checked = key_file(args).and_then(|kf| {
+                let password = input.secret("Master password: ")?;
+                Ok(v.check_password(&password, kf.as_deref().map(|k| k.as_slice()))?)
+            });
+            if let Err(e) = checked {
+                if e.code == 3 {
+                    audit::log_refused(&mut v);
+                }
+                crate::held::give_back(v);
+                return Err(e);
+            }
+            crate::daemon::approve();
+        }
         return Ok(Held(Some(v)));
     }
-    Ok(Held(Some(unlock(args, input)?.0)))
+    let v = Held(Some(unlock(args, input)?.0));
+    crate::daemon::approve();
+    Ok(v)
 }
 
 /// [`open`] for a sensitive step (show the Secret Key, change the password): the
@@ -836,14 +860,16 @@ fn open(args: &VaultArgs, input: &mut Input) -> Res<Held> {
 /// is already unlocked. Returns it with the key file.
 #[allow(clippy::type_complexity)]
 fn open_confirmed(args: &VaultArgs, input: &mut Input) -> Res<(Held, Zeroizing<String>, Option<Zeroizing<Vec<u8>>>)> {
-    if let Some(v) = crate::shell::take() {
+    if let Some(v) = crate::held::take() {
         let v = Held(Some(v));
         let kf = key_file(args)?;
         let password = input.secret("Master password: ")?;
         v.check_password(&password, kf.as_deref().map(|k| k.as_slice()))?;
+        crate::daemon::approve();
         return Ok((v, password, kf));
     }
     let (v, password, kf) = unlock(args, input)?;
+    crate::daemon::approve();
     Ok((Held(Some(v)), password, kf))
 }
 
@@ -896,6 +922,20 @@ impl Factors {
     }
 }
 
+/// Whether a `generate` command keeps anything in the vault (and so unlocks it).
+pub(crate) fn generate_saves(cmd: &VaultCmd) -> bool {
+    match cmd {
+        VaultCmd::Generate { what, out, .. } => match what {
+            None => out.save,
+            Some(GenCmd::Password { out, .. } | GenCmd::Passphrase { out, .. } | GenCmd::Username { out, .. }) => {
+                out.save
+            }
+            Some(GenCmd::History { .. } | GenCmd::ClearHistory) => true,
+        },
+        _ => false,
+    }
+}
+
 /// Unlock the vault at the start of `shell` (prompting on the terminal).
 pub(crate) fn unlock_for_shell(args: &VaultArgs) -> Res<Vault> {
     let mut input = Input { stdin: None };
@@ -939,10 +979,11 @@ fn unlock_logged(
         }
     };
     tell(&notices);
+    crate::held::fresh();
     if log {
         audit::log_unlock(&mut vault)?;
     } else {
-        vault.set_client(audit::client());
+        vault.set_client(&audit::client());
     }
     Ok((vault, std::mem::take(&mut f.password), f.key_file.take()))
 }
@@ -950,13 +991,10 @@ fn unlock_logged(
 /// Write one line to stdout. A failed write (closed pipe, full disk) is exit 1,
 /// never a panic or a silent success.
 fn write_out(args: std::fmt::Arguments<'_>) -> Res<()> {
-    use std::io::Write;
-    let mut stdout = std::io::stdout().lock();
-    stdout
-        .write_fmt(args)
-        .and_then(|()| stdout.write_all(b"\n"))
-        .and_then(|()| stdout.flush())
-        .map_err(|e| Failure::other(format!("cannot write output: {e}")))
+    let mut text = Zeroizing::new(String::new());
+    std::fmt::Write::write_fmt(&mut *text, args).map_err(|_| Failure::other("cannot format output"))?;
+    text.push('\n');
+    crate::io::out(text.as_bytes()).map_err(|e| Failure::other(format!("cannot write output: {e}")))
 }
 
 /// Text from a vault shown on the terminal: control characters (and, for notes,
@@ -992,24 +1030,20 @@ macro_rules! say {
 }
 
 // After `say!`, which they use.
-mod account;
+pub(crate) mod account;
 mod audit;
+pub(crate) use audit::{log_lock, set_remote_client};
 mod report;
 mod transfer;
 
 /// Print JSON and wipe it (output may hold revealed secrets). A failed write is an
 /// error: a script must never get exit 0 without the data.
 fn print_json(mut v: Value) -> Res<()> {
-    use std::io::Write;
     let out = passback_vault::item::to_json_zeroizing(&v, true);
     passback_vault::item::wipe(&mut v);
-    let out = out.map_err(|e| Failure::other(e.to_string()))?;
-    let mut stdout = std::io::stdout().lock();
-    stdout
-        .write_all(&out)
-        .and_then(|()| stdout.write_all(b"\n"))
-        .and_then(|()| stdout.flush())
-        .map_err(|e| Failure::other(format!("cannot write output: {e}")))
+    let mut out = out.map_err(|e| Failure::other(e.to_string()))?;
+    out.push(b'\n');
+    crate::io::out(&out).map_err(|e| Failure::other(format!("cannot write output: {e}")))
 }
 
 fn parse_type(s: &str) -> Res<ItemType> {
@@ -1394,7 +1428,7 @@ fn print_generated(json_out: bool, kind: &str, g: &Generated, saved: bool) -> Re
         return print_json(o);
     }
     say!("{}", g.value.as_str());
-    if std::io::stderr().is_terminal() {
+    if crate::io::stderr_is_terminal() {
         note!("passback: {:.1} bits of entropy", g.entropy_bits);
     }
     if saved {
@@ -2124,11 +2158,7 @@ fn run_cmd(cmd: VaultCmd, args: &VaultArgs, json_out: bool, input: &mut Input) -
             let a = passback_vault::attachments::find_attachment(&e.item, &attachment)?;
             let data = v.read_attachment(&e, a)?;
             if to_stdout {
-                use std::io::Write;
-                let mut so = std::io::stdout().lock();
-                so.write_all(&data)
-                    .and_then(|()| so.flush())
-                    .map_err(|err| Failure::other(format!("cannot write to stdout: {err}")))?;
+                crate::io::out(&data).map_err(|err| Failure::other(format!("cannot write to stdout: {err}")))?;
             } else {
                 // Written in a private staging folder and linked into place: never
                 // readable by anyone else, not even for a moment, and never replacing
@@ -2341,7 +2371,7 @@ fn run_cmd(cmd: VaultCmd, args: &VaultArgs, json_out: bool, input: &mut Input) -
             } else {
                 say!("{}", code.code.as_str());
                 if let Some(left) = code.remaining
-                    && std::io::stderr().is_terminal()
+                    && crate::io::stderr_is_terminal()
                 {
                     note!("passback: valid for {left} more second(s)");
                 }

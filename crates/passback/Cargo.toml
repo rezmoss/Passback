@@ -13,12 +13,13 @@ name = "passback"
 path = "src/main.rs"
 
 [features]
-default = ["cli"]
+default = ["cli", "daemon"]
 # Terminal interface. Always useful; listed so minimal builds can be explicit.
 cli = []
+# Local service (`serve`): a Unix socket / named pipe for this user only, no network.
+daemon = []
 # Later phases. Each one compiles its code in only when enabled, so a hardened
 # build can leave out whole subsystems. They add no code yet.
-daemon = []
 web-ui = ["daemon"]
 server = []
 browser = ["daemon"]
@@ -27,8 +28,10 @@ full = ["cli", "daemon", "web-ui", "server", "browser", "agent"]
 
 [dependencies]
 passback-crypto = { path = "../passback-crypto" }
+passback-daemon = { path = "../passback-daemon" }
 passback-format = { path = "../passback-format" }
 passback-harden = { path = "../passback-harden" }
+passback-platform = { path = "../passback-platform" }
 passback-vault = { path = "../passback-vault" }
 clap = { version = "4.6", features = ["derive"] }
 serde = { version = "1", features = ["derive"] }
