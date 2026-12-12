@@ -3,7 +3,7 @@
 #   scripts/smoke.sh <path-to-binary> <rust-target> <expected-version>
 # Fails (non-zero) if the binary doesn't start, its self-tests fail, it reports the
 # wrong version/target/features, network code is present, required hardening is
-# missing, or a basic vault journey (init, add, get, generate, one-time code, search, reference, attachment, reports, import, export, wrong password) fails. All comparisons run inside jq so Windows CRLF output can't break them.
+# missing, or a basic vault journey (init, add, get, generate, one-time code, search, reference, attachment, reports, import, export, backups, password change, emergency kit, wrong password) fails. All comparisons run inside jq so Windows CRLF output can't break them.
 set -euo pipefail
 bin=$1 target=$2 version=$3
 chmod +x "$bin" 2>/dev/null || true
@@ -91,6 +91,26 @@ check "$exp" '.items >= 3 and (.secret_key | startswith("PB1-"))' "export failed
 printf '%s' "$(printf '%s' "$exp" | jq -r .secret_key)" > "$work/export.sk"
 dry=$("$bin" import passback "$w/out.pbv" --dry-run --password-stdin --export-secret-key-file "$w/export.sk" --json <<< 'export-pw')
 check "$dry" '.count >= 3' "export did not open with its own password and Secret Key"
+# Backups are made after every change; a password change retires the old password;
+# restoring a backup keeps the new one; the emergency kit holds the Secret Key.
+bl=$("$bin" backup list --vault "$w/data/vault.pbv" --json)
+check "$bl" '.backups | length >= 1' "no automatic backup"
+first=$(printf '%s' "$bl" | jq -r '.backups[0].name')
+kdf=$("$bin" kdf show --vault "$w/data/vault.pbv" --json)
+check "$kdf" '.m_mib == 64 and .below_default' "kdf show"
+printf 'smoke-pw\nsmoke-pw-2\n' | pb change-password --json >/dev/null || { echo "FAIL: change-password"; exit 1; }
+set +e
+printf 'smoke-pw\n' | pb list >/dev/null 2>&1
+rc=$?
+set -e
+[ "$rc" -eq 3 ] || { echo "FAIL: old password after change exit $rc, want 3"; exit 1; }
+rs=$(printf 'smoke-pw-2\n' | pb backup restore "$first" --yes --json)
+check "$rs" '.status == "restored"' "backup restore"
+got=$(printf 'smoke-pw-2\n' | pb get Smoke --field password | tr -d '\r')
+[ "$got" = "PB-SMOKE-secret" ] || { echo "FAIL: restored vault does not open with the new password"; exit 1; }
+printf 'smoke-pw-2\n' | pb emergency-kit --out "$w/kit.txt" --json >/dev/null || { echo "FAIL: emergency-kit"; exit 1; }
+sk=$(printf 'smoke-pw-2\n' | pb secret-key show --json)
+grep -q "$(printf '%s' "$sk" | jq -r .secret_key)" "$work/kit.txt" || { echo "FAIL: kit lacks the Secret Key"; exit 1; }
 set +e
 printf 'wrong-pw\n' | pb list >/dev/null 2>&1
 rc=$?
