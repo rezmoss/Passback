@@ -21,6 +21,7 @@
 pub mod attachments;
 pub mod audit;
 pub mod backups;
+mod binding;
 pub mod device;
 mod fsutil;
 pub mod generate;
@@ -171,9 +172,9 @@ impl VaultError {
             VaultError::Integrity(_)
             | VaultError::AttachmentCorrupt
             | VaultError::AuditDamaged(_)
-            | VaultError::Device(DeviceError::Tampered | DeviceError::Corrupt(_) | DeviceError::Stale) => {
-                ErrorKind::Integrity
-            }
+            | VaultError::Device(
+                DeviceError::Tampered | DeviceError::Corrupt(_) | DeviceError::Stale | DeviceError::Bound,
+            ) => ErrorKind::Integrity,
             VaultError::NotInitialized(_)
             | VaultError::NoSuchVault
             | VaultError::NoSuchBackup
@@ -331,6 +332,9 @@ fn pick_secret_key(bytes: &[u8], given: Option<SecretKey>, device: &DeviceState)
     let header = peek(bytes)?;
     let provided = given.is_some();
     let needs_sk = header.factors & factor_mask::SECRET_KEY != 0;
+    if let Some(k) = &given {
+        binding::remember_given(header.account_id(), k);
+    }
     let sk = given
         .or_else(|| device.secret_key(header.account_id()))
         .filter(|_| needs_sk);
@@ -621,6 +625,26 @@ impl Vault {
             pin,
             now_ms,
         )
+    }
+
+    /// Bind this vault's Secret Key on this device to the device's hardware (see
+    /// `binding`): a copy of the device-state folder then doesn't carry it to another
+    /// machine. Whether a new binding key was made (false: this device had one).
+    pub fn bind_device(&mut self) -> Result<bool> {
+        self.usable()?;
+        let new = self.device.bind()?;
+        if self.device.binding().is_none() {
+            return Err(VaultError::State("this device's binding key doesn't work"));
+        }
+        self.save_checkpoints()?;
+        Ok(new)
+    }
+
+    /// Whether this vault's Secret Key is stored bound to this device's hardware,
+    /// and the hardware (`enclave`).
+    pub fn device_binding(&self) -> (bool, Option<String>) {
+        let account = self.file.account().account_id();
+        (self.device.is_bound(account), self.device.binding().map(str::to_owned))
     }
 
     /// Turn quick unlock off for this vault on this device. Whether it was on.

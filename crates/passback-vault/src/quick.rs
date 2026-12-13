@@ -148,14 +148,8 @@ impl Backend {
 
     /// The backend for a new enrolment.
     fn pick(kind: Kind) -> Result<Self, QuickError> {
-        #[cfg(test)]
-        if tests::SOFTWARE.with(std::cell::Cell::get) {
-            return Ok(Backend::Software);
-        }
-        // Debug builds only (never a release): the CLI tests' way to quick unlock on
-        // machines without a Secure Enclave.
-        #[cfg(debug_assertions)]
-        if std::env::var_os("PASSBACK_TEST_QUICK").is_some_and(|v| v == "software") {
+        #[cfg(any(debug_assertions, test))]
+        if software_requested() {
             return Ok(Backend::Software);
         }
         #[cfg(target_os = "macos")]
@@ -178,6 +172,21 @@ impl Backend {
             ))
         }
     }
+}
+
+/// Whether tests asked for the software backend (quick unlock and device binding):
+/// unit tests by a thread-local, the CLI tests of debug builds by
+/// `PASSBACK_TEST_QUICK=software`. Release builds never do.
+pub(crate) fn software_requested() -> bool {
+    #[cfg(test)]
+    if tests::SOFTWARE.with(std::cell::Cell::get) {
+        return true;
+    }
+    #[cfg(debug_assertions)]
+    if std::env::var_os("PASSBACK_TEST_QUICK").is_some_and(|v| v == "software") {
+        return true;
+    }
+    false
 }
 
 /// Whether quick unlock of `kind` can be turned on here (and why not).

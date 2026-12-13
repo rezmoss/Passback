@@ -44,6 +44,13 @@ pub enum DeviceError {
     /// beyond this session's state; writing would lower it.
     #[error("another Passback session already saw a newer state of this vault; reopen it")]
     Stale,
+    /// A Secret Key here is sealed to a hardware key that doesn't open on this
+    /// machine: the device state was copied from another one, or its key is gone.
+    #[error(
+        "this device's copy of the Secret Key is bound to another machine's Secure Enclave (device state copied \
+         from another Mac?); give the Secret Key from your emergency kit"
+    )]
+    Bound,
     /// This location only holds a note that the device state was moved.
     #[error("device state was moved to {0}")]
     Moved(PathBuf),
@@ -232,6 +239,9 @@ struct FileV1 {
     /// settings (see `crate::quick`), so editing one only breaks it.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     quick: BTreeMap<String, QuickV1>,
+    /// The hardware key Secret Keys are sealed to (see `crate::binding`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    binding: Option<crate::binding::BindingV1>,
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -376,6 +386,7 @@ pub struct DeviceState {
     device_id: Id,
     accounts: BTreeMap<Id, EntryV1>,
     quick: BTreeMap<Id, QuickV1>,
+    binding: Option<crate::binding::BindingV1>,
     /// Whether `device_id` came from the file (true) or was generated because the
     /// file didn't exist yet (false, so another process may persist first).
     persisted_id: bool,
@@ -480,6 +491,7 @@ impl DeviceState {
                     device_id,
                     accounts: BTreeMap::new(),
                     quick: BTreeMap::new(),
+                    binding: None,
                     persisted_id: false,
                     resolved,
                 })
@@ -516,6 +528,7 @@ impl DeviceState {
             device_id,
             accounts,
             quick,
+            binding: f.binding,
             persisted_id: true,
             resolved: false,
         })
@@ -528,12 +541,66 @@ impl DeviceState {
 
     /// The stored Secret Key for an account, *before* unlocking (it's needed to
     /// unlock). Unverified: a wrong value just makes unlocking fail.
+    /// `None` too when it is sealed to a hardware key that doesn't open here
+    /// (opening then reports [`DeviceError::Bound`]).
     pub fn secret_key(&self, account: &Id) -> Option<SecretKey> {
+        let text = self.accounts.get(account)?.secret_key.as_deref()?;
+        self.read_secret_key(account, text).ok()
+    }
+
+    /// A stored Secret Key: plain, or sealed to this device's binding key.
+    fn read_secret_key(&self, account: &Id, text: &str) -> Result<SecretKey, DeviceError> {
+        if text.starts_with(crate::binding::PREFIX) {
+            let b = self.binding.as_ref().ok_or(DeviceError::Bound)?;
+            return crate::binding::unseal(b, &self.device_id, account, text);
+        }
+        SecretKey::parse(text).map_err(|_| DeviceError::Tampered)
+    }
+
+    /// How a Secret Key is stored: sealed while this device has a binding key that
+    /// opens here, plain otherwise.
+    fn store_secret_key(&self, account: &Id, sk: &SecretKey) -> Result<Zeroizing<String>, DeviceError> {
+        match &self.binding {
+            Some(b) if crate::binding::usable(b, &self.device_id) => {
+                crate::binding::seal(b, &self.device_id, account, sk)
+            }
+            _ => Ok(sk.to_display()),
+        }
+    }
+
+    /// The hardware backing this device's binding (`enclave`, `software`), if any
+    /// and if it opens here.
+    pub fn binding(&self) -> Option<&str> {
+        self.binding
+            .as_ref()
+            .filter(|b| crate::binding::usable(b, &self.device_id))
+            .map(|b| b.backend())
+    }
+
+    /// Whether `account`'s Secret Key is stored sealed to the binding key.
+    pub fn is_bound(&self, account: &Id) -> bool {
         self.accounts
-            .get(account)?
-            .secret_key
-            .as_deref()
-            .and_then(|s| SecretKey::parse(s).ok())
+            .get(account)
+            .and_then(|e| e.secret_key.as_deref())
+            .is_some_and(|t| t.starts_with(crate::binding::PREFIX))
+    }
+
+    /// Give this device a binding key (once; a key that doesn't open here is
+    /// replaced). Secret Keys are sealed to it as their accounts are next saved.
+    /// Whether a new key was made.
+    pub fn bind(&mut self) -> Result<bool, DeviceError> {
+        let device = self.device_id;
+        self.update(|fresh| {
+            if fresh
+                .binding
+                .as_ref()
+                .is_some_and(|b| crate::binding::usable(b, &device))
+            {
+                return Ok(false);
+            }
+            fresh.binding = Some(crate::binding::create(&device)?);
+            Ok(true)
+        })?
     }
 
     /// Verified state of an account, or `None` if this device has no entry for it.
@@ -544,7 +611,13 @@ impl DeviceState {
         let checkpoints = parse_cps(&e.vaults)?;
         let pending = e.pending.as_ref().map(parse_cps).transpose()?;
         let secret_key = match &e.secret_key {
-            Some(s) => Some(SecretKey::parse(s).map_err(|_| DeviceError::Tampered)?),
+            Some(s) => match self.read_secret_key(account, s) {
+                Ok(k) => Some(k),
+                // Sealed to a key that doesn't open here: the Secret Key the user
+                // typed, if any, stands in (the MAC below checks it is this one).
+                Err(DeviceError::Bound) => Some(crate::binding::given(account).ok_or(DeviceError::Bound)?),
+                Err(e) => return Err(e),
+            },
             None => None,
         };
         let audit = match &e.audit {
@@ -574,9 +647,13 @@ impl DeviceState {
 
     /// Replace an account's entry in memory only. Use [`DeviceState::commit_account`]
     /// to persist.
-    pub fn set_account(&mut self, account: &Id, ak: &AccountKey, state: &AccountState) {
+    pub fn set_account(&mut self, account: &Id, ak: &AccountKey, state: &AccountState) -> Result<(), DeviceError> {
         let entry = EntryV1 {
-            secret_key: state.secret_key.as_ref().map(|k| k.to_display()),
+            secret_key: state
+                .secret_key
+                .as_ref()
+                .map(|k| self.store_secret_key(account, k))
+                .transpose()?,
             vaults: write_cps(&state.checkpoints),
             pending: state.pending.as_ref().map(write_cps),
             audit: state.audit.map(|a| AuditHeadV1 {
@@ -587,6 +664,7 @@ impl DeviceState {
             mac: hex::encode(self.mac(account, state, ak)),
         };
         self.accounts.insert(*account, entry);
+        Ok(())
     }
 
     /// Persist an account's state safely next to other processes and vaults: lock the
@@ -707,7 +785,7 @@ impl DeviceState {
             };
             let current = fresh.account(account, ak)?.unwrap_or_default();
             let with = AccountState { audit: new, ..current };
-            fresh.set_account(account, ak, &with);
+            fresh.set_account(account, ak, &with)?;
             return fresh.finish_save(self);
         }
         match in_history {
@@ -743,7 +821,7 @@ impl DeviceState {
             },
             audit: on_disk_audit,
         };
-        fresh.set_account(account, ak, &with);
+        fresh.set_account(account, ak, &with)?;
         fresh.finish_save(self)
         // `lock` (taken above) is released when this returns.
     }
@@ -751,6 +829,16 @@ impl DeviceState {
     /// Write `self` (a fresh copy with one entry changed, under the lock) and make it
     /// `into`'s state.
     fn finish_save(mut self, into: &mut DeviceState) -> Result<(), DeviceError> {
+        // A binding key that doesn't open here (copied from another machine, or its
+        // key is gone) protects nothing on this one: Secret Keys saved from now on
+        // are stored plain (see `store_secret_key`), and it goes.
+        if self
+            .binding
+            .as_ref()
+            .is_some_and(|b| !crate::binding::usable(b, &self.device_id))
+        {
+            self.binding = None;
+        }
         let bytes = self.to_bytes()?;
         if bytes.len() as u64 > MAX_DEVICE_FILE {
             return Err(DeviceError::Corrupt(into.path.clone()));
@@ -791,6 +879,21 @@ impl DeviceState {
         &mut self,
         f: impl FnOnce(&mut BTreeMap<Id, Option<QuickEntry>>) -> R,
     ) -> Result<R, DeviceError> {
+        self.update(|fresh| {
+            let mut view: BTreeMap<Id, Option<QuickEntry>> =
+                fresh.quick.iter().map(|(k, v)| (*k, QuickEntry::from_v1(v))).collect();
+            let r = f(&mut view);
+            fresh.quick = view
+                .into_iter()
+                .filter_map(|(k, v)| v.map(|v| (k, v.to_v1())))
+                .collect();
+            r
+        })
+    }
+
+    /// Change device-wide parts (quick unlock, binding) under the lock, on a fresh
+    /// read, and write.
+    fn update<R>(&mut self, f: impl FnOnce(&mut DeviceState) -> R) -> Result<R, DeviceError> {
         if let Some(dir) = self.path.parent() {
             fsutil::create_private_dir(dir)?;
         }
@@ -808,13 +911,7 @@ impl DeviceState {
         if !fresh.persisted_id {
             fresh.device_id = self.device_id;
         }
-        let mut view: BTreeMap<Id, Option<QuickEntry>> =
-            fresh.quick.iter().map(|(k, v)| (*k, QuickEntry::from_v1(v))).collect();
-        let r = f(&mut view);
-        fresh.quick = view
-            .into_iter()
-            .filter_map(|(k, v)| v.map(|v| (k, v.to_v1())))
-            .collect();
+        let r = f(&mut fresh);
         fresh.finish_save(self)?;
         Ok(r)
     }
@@ -826,6 +923,7 @@ impl DeviceState {
             device_id: hex::encode(self.device_id),
             accounts: self.accounts.iter().map(|(k, e)| (hex::encode(k), e.clone())).collect(),
             quick: self.quick.iter().map(|(k, e)| (hex::encode(k), e.clone())).collect(),
+            binding: self.binding.clone(),
         };
         // Serialize into a buffer that is allocated once and never grows: a reallocation
         // would leave a copy of the Secret Keys in freed memory. Anything larger than

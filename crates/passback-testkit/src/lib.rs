@@ -555,7 +555,8 @@ pub fn sample_device_state() -> Vec<u8> {
             len: 300,
         }),
     };
-    d.set_account(&SEED_ACCOUNT, &seed_account_key(), &state);
+    d.set_account(&SEED_ACCOUNT, &seed_account_key(), &state)
+        .expect("seed device state");
     d.to_bytes().expect("serialize").to_vec()
 }
 

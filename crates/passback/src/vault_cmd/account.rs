@@ -69,6 +69,13 @@ pub enum BackupCmd {
 /// `device` subcommands.
 #[derive(Subcommand, Debug)]
 pub enum DeviceCmd {
+    /// Bind the copy of the Secret Key this device keeps to its Secure Enclave
+    /// (macOS): a copy of this device's state folder (a backup, another Mac set up
+    /// from this one) then doesn't hold it, and opening the vault there needs the
+    /// Secret Key from the emergency kit. Asks for the master password.
+    Bind,
+    /// Whether this device's copy of the Secret Key is bound to its hardware.
+    Status,
     /// Trust the vault file as it is now on this device. Use it after a backup was
     /// restored on purpose on another device (this device then reports a rollback),
     /// or when this device's state for the vault was damaged. Never use it when you
@@ -92,6 +99,7 @@ pub(super) fn stdin_lines(cmd: &super::VaultCmd) -> Option<usize> {
     use super::VaultCmd as C;
     match cmd {
         C::ChangePassword => Some(2),
+        C::Device(DeviceCmd::Bind | DeviceCmd::Status) => Some(1),
         C::Kdf(KdfCmd::Show) | C::Backup(BackupCmd::List | BackupCmd::Create | BackupCmd::Delete { .. }) => None,
         _ => Some(1),
     }
@@ -352,7 +360,42 @@ pub(super) fn backup(cmd: BackupCmd, args: &VaultArgs, json_out: bool, input: &m
 }
 
 pub(super) fn device(cmd: DeviceCmd, args: &VaultArgs, json_out: bool, input: &mut Input) -> Res<()> {
-    let DeviceCmd::Reset { yes } = cmd;
+    let yes = match cmd {
+        DeviceCmd::Reset { yes } => yes,
+        DeviceCmd::Bind => {
+            let (mut v, _, _) = open_confirmed(args, input)?;
+            if v.secret_key().is_none() {
+                return Err(Failure::usage(
+                    "this vault doesn't use a Secret Key; there is nothing to bind",
+                ));
+            }
+            v.bind_device()?;
+            if json_out {
+                print_json(json!({"status": "bound"}))?;
+            } else {
+                say!(
+                    "this device's copy of the Secret Key is now sealed to its Secure Enclave; keep the emergency kit: \
+                     on another machine (even one set up from this one) you'll need it"
+                );
+            }
+            return Ok(());
+        }
+        DeviceCmd::Status => {
+            let (v, _, _) = open_confirmed(args, input)?;
+            let (bound, hw) = v.device_binding();
+            if json_out {
+                print_json(json!({"bound": bound, "hardware": hw}))?;
+            } else if bound {
+                say!(
+                    "the Secret Key on this device is bound to its {}",
+                    hw.as_deref().unwrap_or("hardware")
+                );
+            } else {
+                say!("the Secret Key on this device is stored unbound (`passback device bind` binds it)");
+            }
+            return Ok(());
+        }
+    };
     needs_yes(yes, input, "resetting this device's checkpoints")?;
     let mut f = Factors::read(args, input, false)?;
     let mut plan = f.with(input, Rewind::prepare_reset)?;

@@ -112,6 +112,8 @@ fn describe(cmd: &VaultCmd) -> (&'static str, String) {
         C::ChangePassword => ("change-password", String::new()),
         C::Kdf(_) => ("kdf-upgrade", String::new()),
         C::Backup(_) => ("backup-restore", String::new()),
+        C::Device(super::account::DeviceCmd::Bind) => ("device-bind", String::new()),
+        C::Device(super::account::DeviceCmd::Status) => ("device-status", String::new()),
         C::Device(_) => ("device-reset", String::new()),
         C::SecretKey(_) => ("secret-key-show", String::new()),
         C::EmergencyKit { .. } => ("emergency-kit", String::new()),

@@ -109,6 +109,7 @@ cargo build --release -p passback
 | `passback shell` | Unlock once and run many commands; locks again after a while without use |
 | `passback ui` | Open the web UI in your browser, paired with a one-time link (starts the daemon if needed): search, add, edit, history, trash, reveal and copy, QR codes and large type, one-time codes, attachments, reports and duplicates, the audit log and who has access, with lock and kill switch buttons |
 | `passback serve` / `lock` / `kill` / `daemon status` / `daemon stop` | A background service that keeps the vault unlocked for your user (a local socket or named pipe only your user can use); every terminal session is approved with the master password first; `kill` locks everything and revokes every approval at once |
+| `passback device bind` / `status` / `reset` | Seal this Mac's copy of the Secret Key to its Secure Enclave, so a copy of the device state doesn't carry it elsewhere; trust the vault as it is after a restore elsewhere |
 | `passback backup list` / `create` / `restore` / `delete` | Backups of the vault file, made automatically after every change; restoring one keeps your current password |
 | `passback change-password` / `kdf upgrade` | New master password, or stronger Argon2id parameters; local backups follow |
 | `passback secret-key show` / `emergency-kit` | Your Secret Key, and a page to print and keep offline for opening the vault on a new device |

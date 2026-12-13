@@ -28,6 +28,9 @@ pub enum Guard {
     TouchId,
     /// An application password (the quick-unlock PIN), checked by the Enclave.
     Pin,
+    /// Nothing: usable by any process of this user on this Mac, never elsewhere
+    /// (binds data to this device without asking anyone).
+    Device,
 }
 
 /// Why an Enclave operation failed.
@@ -114,6 +117,7 @@ pub fn create(guard: Guard, pin: Option<&[u8]>) -> Result<Created, EnclaveError>
     let flag = match guard {
         Guard::TouchId => ACCESS_BIOMETRY_CURRENT_SET,
         Guard::Pin => ACCESS_APPLICATION_PASSWORD,
+        Guard::Device => 0,
     };
     // SAFETY: as in `available`; `ctx` is an LAContext we own until released below.
     unsafe {
@@ -139,6 +143,31 @@ pub fn create(guard: Guard, pin: Option<&[u8]>) -> Result<Created, EnclaveError>
     }
 }
 
+/// The public half of an Enclave key from [`create`] (uncompressed P-256, 65
+/// bytes), so data can be sealed to it without the Enclave (see [`agree_with`]).
+pub fn public_key(blob: &[u8]) -> Result<Vec<u8>, EnclaveError> {
+    // SAFETY: as in `open`.
+    unsafe {
+        let ctx = context(Guard::Device, None, None)?;
+        let key = rebuild(blob, &ctx, Guard::Device)?;
+        public_bytes(key.0)
+    }
+}
+
+/// Agree with a public key (from [`public_key`]) using a fresh software key: the
+/// secret and the fresh key's public half, which [`open`] needs to get the same
+/// secret back from the Enclave.
+pub fn agree_with(public: &[u8]) -> Result<(Vec<u8>, Zeroizing<[u8; 32]>), EnclaveError> {
+    // SAFETY: as in `open`.
+    unsafe {
+        let public = public_from(public)?;
+        let eph = software_key()?;
+        let peer = public_bytes(eph.0)?;
+        let secret = exchange(eph.0, public.0, Guard::Device)?;
+        Ok((peer, secret))
+    }
+}
+
 /// Use an Enclave key from [`create`]: the ECDH secret it guards. With
 /// [`Guard::TouchId`] the system shows the Touch ID prompt with `reason`.
 pub fn open(
@@ -151,6 +180,18 @@ pub fn open(
     // SAFETY: as in `create`; `blob` and `peer` are copied into CFData objects.
     unsafe {
         let ctx = context(guard, pin, Some(reason))?;
+        let key = rebuild(blob, &ctx, guard)?;
+        let public = public_from(peer)?;
+        exchange(key.0, public.0, guard)
+    }
+}
+
+// ---- helpers -------------------------------------------------------------------
+
+/// The Enclave key in `blob`, under the access context `ctx`.
+unsafe fn rebuild(blob: &[u8], ctx: &Cf, guard: Guard) -> Result<Cf, EnclaveError> {
+    // SAFETY: CF dictionary and Security calls with live objects; results owned.
+    unsafe {
         let attrs = dict();
         CFDictionarySetValue(attrs.0, kSecAttrKeyType, kSecAttrKeyTypeECSECPrimeRandom);
         CFDictionarySetValue(attrs.0, kSecAttrKeyClass, kSecAttrKeyClassPrivate);
@@ -164,21 +205,27 @@ pub fn open(
         if key.0.is_null() {
             return Err(error(err, guard));
         }
-        let pattrs = dict();
-        CFDictionarySetValue(pattrs.0, kSecAttrKeyType, kSecAttrKeyTypeECSECPrimeRandom);
-        CFDictionarySetValue(pattrs.0, kSecAttrKeyClass, kSecAttrKeyClassPublic);
-        let pdata = data(peer);
+        Ok(key)
+    }
+}
+
+/// A P-256 public key from its uncompressed bytes.
+unsafe fn public_from(bytes: &[u8]) -> Result<Cf, EnclaveError> {
+    // SAFETY: as in `rebuild`.
+    unsafe {
+        let attrs = dict();
+        CFDictionarySetValue(attrs.0, kSecAttrKeyType, kSecAttrKeyTypeECSECPrimeRandom);
+        CFDictionarySetValue(attrs.0, kSecAttrKeyClass, kSecAttrKeyClassPublic);
+        let d = data(bytes);
         let mut err: CFErrorRef = ptr::null_mut();
-        let public = Cf(SecKeyCreateWithData(pdata.0, pattrs.0, &mut err));
+        let public = Cf(SecKeyCreateWithData(d.0, attrs.0, &mut err));
         if public.0.is_null() {
             let _ = Cf(err);
             return Err(EnclaveError::Failed("stored public key is malformed".into()));
         }
-        exchange(key.0, public.0, guard)
+        Ok(public)
     }
 }
-
-// ---- helpers -------------------------------------------------------------------
 
 type CFTypeRef = *const c_void;
 type CFErrorRef = *mut c_void;
@@ -258,6 +305,10 @@ unsafe fn context(guard: Guard, pin: Option<&[u8]>, reason: Option<&str>) -> Res
                     return Err(EnclaveError::Failed("cannot set the PIN".into()));
                 }
                 wipe_data(&d);
+                let no_ui: extern "C" fn(Id, Sel, i8) = std::mem::transmute(objc_msgSend as *const c_void);
+                no_ui(ctx.0 as Id, sel(c"setInteractionNotAllowed:"), 1);
+            }
+            Guard::Device => {
                 let no_ui: extern "C" fn(Id, Sel, i8) = std::mem::transmute(objc_msgSend as *const c_void);
                 no_ui(ctx.0 as Id, sel(c"setInteractionNotAllowed:"), 1);
             }
@@ -576,5 +627,21 @@ mod tests {
             *open(&c.blob, &c.peer, Guard::Pin, Some(b"pin-123456"), "test").unwrap(),
             *c.secret
         );
+    }
+
+    /// A device key: sealing needs only its public half, opening needs the Enclave,
+    /// with no prompt.
+    #[test]
+    fn a_device_key_opens_what_was_agreed_with_its_public_half() {
+        if !available() {
+            eprintln!("no Secure Enclave here; skipped");
+            return;
+        }
+        let c = create(Guard::Device, None).unwrap();
+        let public = public_key(&c.blob).unwrap();
+        let (peer, secret) = agree_with(&public).unwrap();
+        assert_eq!(*open(&c.blob, &peer, Guard::Device, None, "").unwrap(), *secret);
+        let other = create(Guard::Device, None).unwrap();
+        assert_ne!(*open(&other.blob, &peer, Guard::Device, None, "").unwrap(), *secret);
     }
 }
