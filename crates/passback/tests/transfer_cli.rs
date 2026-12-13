@@ -238,3 +238,78 @@ fn merge_combines_a_copy_changed_on_another_device() {
     std::fs::write(&junk, "hello").unwrap();
     assert_eq!(code(&a.run(&["wrong"], &["merge", junk.to_str().unwrap()])), 2);
 }
+
+const KXC_KDBX4: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../passback-vault/tests/fixtures/keepassxc-kdbx4.kdbx"
+);
+const KXC_KDBX3_KF: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../passback-vault/tests/fixtures/keepassxc-kdbx3-keyfile.kdbx"
+);
+const KXC_KEY: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../passback-vault/tests/fixtures/keepassxc-kdbx3.key"
+);
+
+/// KeePass databases through the CLI. What breaks without it: the database password
+/// lines end up in the wrong place, a wrong one is not exit 3 or changes the vault,
+/// the key file is ignored, or an exported KDBX doesn't import back.
+#[test]
+fn keepass_databases_import_and_export() {
+    let h = Home::new();
+    h.init(&[]);
+    // stdin: the database's password first (the file is opened before the vault).
+    let before = h.vault_bytes();
+    let out = h.run(&["wrong", PW], &["import", "kdbx", KXC_KDBX4]);
+    assert_eq!(code(&out), 3, "{}", text(&out.stderr));
+    assert_eq!(h.vault_bytes(), before, "a refused import changed the vault");
+    let dry = h.json(&["fixture-pw"], &["import", "kdbx", KXC_KDBX4, "--dry-run"]);
+    assert_eq!(dry["count"], 2);
+    assert_eq!(h.vault_bytes(), before);
+    let done = h.json(&["fixture-pw", PW], &["import", "kdbx", KXC_KDBX4]);
+    assert_eq!(done["count"], 2);
+    let got = h.run(&[PW], &["get", "Mail & Co", "--field", "password"]);
+    assert_eq!(text(&got.stdout), "PB-CANARY-mail\n");
+    assert!(!text(&done.to_string().into_bytes()).contains("CANARY"));
+
+    // Key file: needed, and an empty password means "the key file alone" only when
+    // the database has no password (this one has both).
+    let out = h.run(&["fixture-pw"], &["import", "kdbx", KXC_KDBX3_KF, "--dry-run"]);
+    assert_eq!(code(&out), 3);
+    let kf = h.json(
+        &["fixture-pw"],
+        &["import", "kdbx", KXC_KDBX3_KF, "--dry-run", "--kdbx-key-file", KXC_KEY],
+    );
+    assert_eq!(kf["count"], 2);
+    assert_eq!(
+        code(&h.run(&[PW], &["import", "csv", KXC_KEY, "--kdbx-key-file", KXC_KEY])),
+        2
+    );
+
+    // Export as KDBX, import into another vault: the same items.
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("out.kdbx");
+    let f = file.to_str().unwrap();
+    let ex = h.json(
+        &[PW, "kp-pass"],
+        &[&["export", "--format", "kdbx", "--out", f][..], &KDF].concat(),
+    );
+    assert_eq!((ex["format"].as_str(), ex["items"].as_u64()), (Some("kdbx"), Some(2)));
+    assert!(
+        !std::fs::read(&file)
+            .unwrap()
+            .windows(14)
+            .any(|w| w == b"PB-CANARY-mail")
+    );
+    assert_eq!(
+        code(&h.run(&[PW, "kp-pass"], &["export", "--format", "kdbx", "--out", f])),
+        2,
+        "never overwritten"
+    );
+    let other = Home::new();
+    other.init(&[]);
+    other.json(&["kp-pass", PW], &["import", "kdbx", f]);
+    let got = other.run(&[PW], &["get", "db1", "--field", "password"]);
+    assert_eq!(text(&got.stdout), "PB-CANARY-db1 ünïcödé\n");
+}

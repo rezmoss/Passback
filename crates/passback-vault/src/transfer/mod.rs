@@ -16,6 +16,7 @@
 
 pub mod bitwarden;
 pub mod csvs;
+pub mod kdbx;
 pub mod keepass;
 pub mod onepassword;
 pub mod proton;
@@ -96,6 +97,9 @@ pub enum ImportError {
     /// Over a size or count limit.
     #[error("the import is too large: {0}")]
     TooLarge(&'static str),
+    /// Wrong password or key file for an encrypted export (KeePass database).
+    #[error("wrong password or key file for this KeePass database")]
+    WrongKey,
 }
 
 pub(crate) fn bad(format: &'static str, why: impl Into<String>) -> ImportError {
@@ -838,6 +842,47 @@ impl Vault {
         Ok((Zeroizing::new(out.to_bytes()?), sk, count))
     }
 
+    /// A KeePass database (KDBX 4, Argon2id with `kdf`, ChaCha20) of the selected
+    /// vaults' current items and attachments, protected by `password`: folders become
+    /// groups (each vault its own group when there are several), secret fields
+    /// protected values. Trashed items are left out. The count of items written.
+    pub fn export_kdbx(&self, only: Option<Id>, password: &str, kdf: KdfParams) -> Result<(Zeroizing<Vec<u8>>, usize)> {
+        self.usable()?;
+        kdf.validate()?;
+        let selection = self.export_selection(only)?;
+        let several = selection.len() > 1;
+        let mut items = Vec::new();
+        let mut files = Vec::new();
+        for (src, name, entries) in &selection {
+            for e in entries.iter().filter(|e| e.item.trashed_at.is_none()) {
+                let mut item = e.item.clone();
+                if several {
+                    item.folder = Some(match &item.folder {
+                        Some(f) => format!("{}/{f}", name.replace('/', "_")),
+                        None => name.replace('/', "_"),
+                    });
+                }
+                let mut these = Vec::new();
+                for att in &e.item.attachments {
+                    match crate::attachments::read_from(&self.file, src, &e.id, att)? {
+                        Some(data) => these.push((att.name.clone(), data)),
+                        None => crate::attachments::proven_erased(&self.file, src, att)?,
+                    }
+                }
+                items.push((e.id, item));
+                files.push(these);
+            }
+        }
+        let out: Vec<kdbx::OutEntry<'_>> = items
+            .iter()
+            .zip(files)
+            .map(|((id, item), files)| kdbx::OutEntry { uuid: *id, item, files })
+            .collect();
+        let count = out.len();
+        let data = kdbx::write(&out, password, kdf)?;
+        Ok((data, count))
+    }
+
     /// Plaintext JSON of the selected vaults' current items, attachments in base64.
     /// Everything in it is readable by anyone who gets the file.
     pub fn export_json(&self, only: Option<Id>) -> Result<(Zeroizing<Vec<u8>>, usize)> {
@@ -1099,6 +1144,9 @@ pub enum Format {
     KeepassXml,
     /// KeePassXC CSV export.
     KeepassCsv,
+    /// KeePass database (`.kdbx`, KDBX 3.1 or 4.x; needs its password or key file:
+    /// see [`kdbx::read`]).
+    Kdbx,
     /// 1Password `.1pux` export.
     OnePassword,
     /// Proton Pass export (zip or JSON, unencrypted).
@@ -1115,12 +1163,13 @@ pub enum Format {
 
 impl Format {
     /// Every format with its CLI name.
-    pub const ALL: [(&'static str, Format); 11] = [
+    pub const ALL: [(&'static str, Format); 12] = [
         ("passback", Format::Passback),
         ("passback-json", Format::PassbackJson),
         ("bitwarden", Format::Bitwarden),
         ("keepass-xml", Format::KeepassXml),
         ("keepass-csv", Format::KeepassCsv),
+        ("kdbx", Format::Kdbx),
         ("1password", Format::OnePassword),
         ("proton", Format::Proton),
         ("lastpass", Format::Lastpass),
@@ -1145,6 +1194,7 @@ impl Format {
             Format::Passback => Err(ImportError::Unsupported(
                 "a Passback .pbv export needs its password".into(),
             )),
+            Format::Kdbx => Err(ImportError::Unsupported("a KeePass database needs its password".into())),
             Format::PassbackJson => read_json(data),
             Format::Bitwarden => bitwarden::read(data),
             Format::KeepassXml => keepass::read_xml(data),

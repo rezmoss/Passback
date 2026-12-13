@@ -82,6 +82,10 @@ pub enum Surface {
     /// `audit::parse` (this device's audit log), then a replay of its chain with the
     /// fixed key and seed signer. Whatever parses must frame back to the same bytes.
     AuditFile,
+    /// `transfer::kdbx::check_header` (a KeePass database's outer header and KDF
+    /// parameters, everything read before the key): must never panic; accepted
+    /// files are KDBX 3 or 4.
+    KdbxHeader,
     /// `passback_daemon::proto::read` (a frame from a local client or the daemon): as
     /// a client message and as a daemon message. Whatever decodes must encode back to
     /// a message that decodes the same.
@@ -90,7 +94,7 @@ pub enum Surface {
 
 impl Surface {
     /// All surfaces.
-    pub const ALL: [Surface; 21] = [
+    pub const ALL: [Surface; 22] = [
         Surface::SealedBox,
         Surface::SealedOpen,
         Surface::Record,
@@ -112,6 +116,7 @@ impl Surface {
         Surface::ImportFile,
         Surface::AuditFile,
         Surface::DaemonFrame,
+        Surface::KdbxHeader,
     ];
 
     /// Selector byte to surface.
@@ -299,13 +304,18 @@ pub fn exercise(surface: Surface, data: &[u8]) {
             let formats: Vec<Format> = Format::ALL
                 .iter()
                 .map(|(_, f)| *f)
-                .filter(|f| *f != Format::Passback)
+                .filter(|f| *f != Format::Passback && *f != Format::Kdbx)
                 .collect();
             let format = formats[*sel as usize % formats.len()];
             if let Ok(set) = format.read(file) {
                 for it in &set.items {
                     it.item.to_json().expect("an imported item is valid");
                 }
+            }
+        }
+        Surface::KdbxHeader => {
+            if let Ok(major) = passback_vault::transfer::kdbx::check_header(data) {
+                assert!(major == 3 || major == 4);
             }
         }
         Surface::SearchQuery => {
@@ -449,6 +459,10 @@ pub fn seeds() -> Vec<(Surface, Vec<u8>)> {
             .concat(),
         ),
         (Surface::AuditFile, sample_audit_log()),
+        (
+            Surface::KdbxHeader,
+            include_bytes!("../../passback-vault/tests/fixtures/keepassxc-kdbx4.kdbx").to_vec(),
+        ),
         (Surface::DaemonFrame, {
             let mut f = Vec::new();
             passback_daemon::proto::write(

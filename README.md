@@ -103,8 +103,8 @@ cargo build --release -p passback
 | `passback generate` / `strength` | Passwords, passphrases, usernames; strength estimate |
 | `passback totp` | Current one-time code (TOTP, HOTP, Steam) |
 | `passback report health` / `expiry` / `breach` | Weak, reused and old passwords; expiring items; passwords in a downloaded Pwned Passwords file (checked offline) |
-| `passback import` | Import from Bitwarden, 1Password (.1pux), KeePass (XML, KeePassXC CSV), Proton Pass, LastPass, Chrome, Firefox, any CSV, or a Passback export; all items in one change or none |
-| `passback export` | Encrypted `.pbv` export with its own password and Secret Key; plaintext JSON only on explicit request |
+| `passback import` | Import from Bitwarden, 1Password (.1pux), KeePass (`.kdbx` 3.1/4.x with password and/or key file, XML, KeePassXC CSV), Proton Pass, LastPass, Chrome, Firefox, any CSV, or a Passback export; all items in one change or none |
+| `passback export` | Encrypted `.pbv` export with its own password and Secret Key; a KeePass `.kdbx` (KDBX 4) that opens in KeePass and KeePassXC; plaintext JSON only on explicit request |
 | `passback merge` | Merge another copy of the vault file changed on another device (field-level, conflicts kept in history) |
 | `passback shell` | Unlock once and run many commands; locks again after a while without use |
 | `passback ui` | Open the web UI in your browser, paired with a one-time link (starts the daemon if needed): search, add, edit, history, trash, reveal and copy, QR codes and large type, one-time codes, attachments, reports and duplicates, the audit log and who has access, with lock and kill switch buttons |

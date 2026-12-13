@@ -39,16 +39,22 @@ pub(crate) struct Node {
 }
 
 impl Node {
-    fn child(&self, name: &str) -> Option<&Node> {
+    pub(crate) fn name(&self) -> &str {
+        &self.name
+    }
+    pub(crate) fn text(&self) -> &str {
+        &self.text
+    }
+    pub(crate) fn child(&self, name: &str) -> Option<&Node> {
         self.children.iter().find(|c| c.name == name)
     }
     fn children<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a Node> + 'a {
         self.children.iter().filter(move |c| c.name == name)
     }
-    fn text_of(&self, name: &str) -> &str {
+    pub(crate) fn text_of(&self, name: &str) -> &str {
         self.child(name).map_or("", |c| c.text.as_str())
     }
-    fn attr(&self, name: &str) -> Option<&str> {
+    pub(crate) fn attr(&self, name: &str) -> Option<&str> {
         self.attrs.iter().find(|(k, _)| k == name).map(|(_, v)| v.as_str())
     }
 }
@@ -170,7 +176,8 @@ fn gunzip(data: &[u8]) -> Result<Zeroizing<Vec<u8>>, ImportError> {
 
 fn binary(n: &Node) -> Result<Zeroizing<Vec<u8>>, ImportError> {
     let raw = base64_decode(&n.text, F)?;
-    if n.attr("Compressed").is_some_and(|c| c.eq_ignore_ascii_case("true")) {
+    // An empty attachment is written as an empty element, compressed or not.
+    if !raw.is_empty() && n.attr("Compressed").is_some_and(|c| c.eq_ignore_ascii_case("true")) {
         gunzip(&raw)
     } else {
         Ok(raw)
@@ -181,6 +188,73 @@ fn binary(n: &Node) -> Result<Zeroizing<Vec<u8>>, ImportError> {
 pub fn read_xml(data: &[u8]) -> Result<ImportSet, ImportError> {
     let text = std::str::from_utf8(data).map_err(|_| bad(F, "not UTF-8"))?;
     let doc = parse(text.trim_start_matches('\u{feff}'), F)?;
+    if doc
+        .children
+        .iter()
+        .flat_map(all_values)
+        .any(|v| v.attr("Protected").is_some_and(|p| p.eq_ignore_ascii_case("true")))
+    {
+        return Err(ImportError::Unsupported(
+            "this KeePass XML has encrypted (protected) values; export it from KeePass as \"KeePass XML (2.x)\", or \
+             import the .kdbx file itself (`passback import kdbx`)"
+                .into(),
+        ));
+    }
+    read_doc(&doc, &[])
+}
+
+/// Every `Value` element under `n`, in document order.
+fn all_values(n: &Node) -> Vec<&Node> {
+    let mut out = Vec::new();
+    let mut stack = vec![n];
+    while let Some(n) = stack.pop() {
+        if n.name == "Value" {
+            out.push(n);
+        }
+        stack.extend(n.children.iter().rev());
+    }
+    out
+}
+
+/// Replace every protected value (`<Value Protected="True">`, and protected pool
+/// binaries; base64) in document order with `open(bytes)`, as KDBX files store them: XORed with one inner stream
+/// that runs through the whole document, history included.
+pub(crate) fn unprotect(
+    doc: &mut Node,
+    open: &mut dyn FnMut(&mut [u8]),
+    format: &'static str,
+) -> Result<(), ImportError> {
+    fn walk(n: &mut Node, open: &mut dyn FnMut(&mut [u8]), format: &'static str) -> Result<(), ImportError> {
+        let protected = n
+            .attrs
+            .iter()
+            .position(|(k, v)| k == "Protected" && v.eq_ignore_ascii_case("true"));
+        if let Some(i) = protected {
+            let mut raw = base64_decode(&n.text, format)?;
+            open(&mut raw);
+            n.attrs.remove(i);
+            if n.name == "Value" {
+                let text = std::str::from_utf8(&raw).map_err(|_| bad(format, "a protected value isn't UTF-8"))?;
+                n.text = Zeroizing::new(text.to_owned());
+                n.attrs.push(("ProtectInMemory".into(), "True".into()));
+            } else {
+                // A protected pool binary (KDBX 3 `Meta/Binaries`): back to plain base64.
+                use base64::Engine;
+                n.text = Zeroizing::new(base64::engine::general_purpose::STANDARD.encode(&raw));
+            }
+        }
+        for c in &mut n.children {
+            walk(c, open, format)?;
+        }
+        Ok(())
+    }
+    walk(doc, open, format)
+}
+
+/// Read a KeePass document (XML export, or the XML inside a KDBX file). `inner`:
+/// a KDBX 4 file's binaries (its inner header), which `Ref`s index; empty for XML
+/// and KDBX 3, whose binaries are in `Meta/Binaries`.
+pub(crate) fn read_doc(doc: &Node, inner: &[Zeroizing<Vec<u8>>]) -> Result<ImportSet, ImportError> {
     if doc.name != "KeePassFile" {
         return Err(bad(F, "no KeePassFile element"));
     }
@@ -196,9 +270,12 @@ pub fn read_xml(data: &[u8]) -> Result<ImportSet, ImportError> {
     let mut set = ImportSet::default();
     // The binary pool indexed by ID once (first wins, as KeePass reads it).
     let mut pool = std::collections::HashMap::new();
+    for (i, data) in inner.iter().enumerate() {
+        pool.insert(i.to_string(), Bin::Raw(data));
+    }
     for b in bin_node.into_iter().flat_map(|p| p.children("Binary")) {
         if let Some(id) = b.attr("ID") {
-            pool.entry(id.to_owned()).or_insert(b);
+            pool.entry(id.to_owned()).or_insert(Bin::Xml(b));
         }
     }
     let mut ctx = Ctx {
@@ -216,8 +293,15 @@ pub fn read_xml(data: &[u8]) -> Result<ImportSet, ImportError> {
     Ok(set)
 }
 
+/// A pool binary: in the XML (base64, maybe gzip), or a KDBX 4 inner-header one.
+#[derive(Clone, Copy)]
+enum Bin<'a> {
+    Xml(&'a Node),
+    Raw(&'a [u8]),
+}
+
 struct Ctx<'a> {
-    binaries: std::collections::HashMap<String, &'a Node>,
+    binaries: std::collections::HashMap<String, Bin<'a>>,
     recycle: String,
     history: usize,
     /// Pool binaries decoded so far, by ID: each is decoded (and decompressed) once,
@@ -249,14 +333,6 @@ fn entry(e: &Node, path: &[String], ctx: &mut Ctx<'_>) -> Result<super::ImportIt
         .children("String")
         .filter_map(|s| Some((s.child("Key")?.text.as_str(), s.child("Value")?)))
         .collect();
-    if strings
-        .iter()
-        .any(|(_, v)| v.attr("Protected").is_some_and(|p| p.eq_ignore_ascii_case("true")))
-    {
-        return Err(ImportError::Unsupported(
-            "this KeePass XML has encrypted (protected) values; export it from KeePass as \"KeePass XML (2.x)\"".into(),
-        ));
-    }
     let get = |k: &str| {
         strings
             .iter()
@@ -340,7 +416,15 @@ fn entry(e: &Node, path: &[String], ctx: &mut Ctx<'_>) -> Result<super::ImportIt
                         .binaries
                         .get(r)
                         .ok_or_else(|| bad(F, "an attachment refers to a missing binary"))?;
-                    let data = binary(pool)?;
+                    let data = match pool {
+                        Bin::Xml(n) => binary(n)?,
+                        Bin::Raw(d) => {
+                            if d.len() as u64 > MAX_ATTACHMENT {
+                                return Err(ImportError::TooLarge("an attachment is larger than 25 MiB"));
+                            }
+                            Zeroizing::new(d.to_vec())
+                        }
+                    };
                     ctx.budget.take(data.len())?;
                     ctx.decoded.insert(r.to_owned(), data);
                 }
