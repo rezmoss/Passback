@@ -59,16 +59,37 @@ pub fn own_session() -> Option<i32> {
 /// `None` if it is gone or can't be told.
 #[cfg(target_os = "macos")]
 pub fn started(pid: i32) -> Option<u64> {
-    // SAFETY: an all-zero proc_bsdinfo is valid; the call fills at most its size.
-    let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
-    let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
-    // SAFETY: `info` is valid for `size` bytes of writes.
-    let n = unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDTBSDINFO, 0, (&raw mut info).cast(), size) };
-    (n == size).then(|| {
-        info.pbi_start_tvsec
-            .wrapping_mul(1_000_000)
-            .wrapping_add(info.pbi_start_tvusec)
-    })
+    // `sysctl(KERN_PROC_PID)`, not `proc_pidinfo`: the latter is refused (EPERM) for
+    // processes of other users, and a session leader is often root's (`login`, sshd).
+    // The start time is `kp_proc.p_un.p_starttime`, the first field of `kinfo_proc`
+    // (a `timeval`: i64 seconds, i32 microseconds). libc has no `kinfo_proc` for Apple.
+    #[repr(C, align(8))]
+    struct KinfoProc([u8; 648]);
+    if pid <= 0 {
+        return None;
+    }
+    let mut info = KinfoProc([0; 648]);
+    let mut len = std::mem::size_of::<KinfoProc>();
+    let mut mib = [libc::CTL_KERN, libc::KERN_PROC, libc::KERN_PROC_PID, pid];
+    // SAFETY: `mib` names 4 valid ints; `info` is valid for `len` bytes of writes and
+    // `len` is updated to the bytes written; no new value is set.
+    let r = unsafe {
+        libc::sysctl(
+            mib.as_mut_ptr(),
+            4,
+            (&raw mut info).cast(),
+            &raw mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    // A pid that doesn't exist gives success with nothing written.
+    if r != 0 || len != std::mem::size_of::<KinfoProc>() {
+        return None;
+    }
+    let sec = i64::from_ne_bytes(info.0[0..8].try_into().ok()?);
+    let usec = i32::from_ne_bytes(info.0[8..12].try_into().ok()?);
+    Some((sec as u64).wrapping_mul(1_000_000).wrapping_add(usec as u64))
 }
 
 /// See the macOS `started`: field 22 of `/proc/<pid>/stat` (clock ticks since boot).
@@ -432,5 +453,21 @@ mod tests {
         kill(pid).unwrap();
         child.wait().unwrap();
         assert!(!alive(pid));
+    }
+
+    /// What breaks without it: a session whose leader belongs to another user (root's
+    /// `login` or sshd, a CI runner) gets no key, so it can never be approved.
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn the_start_of_another_users_process_is_known() {
+        let me = std::process::id() as i32;
+        assert!(started(me).is_some());
+        assert_eq!(started(me), started(me), "stable");
+        // pid 1 (launchd, init) is root's on every system we run on.
+        assert!(started(1).is_some(), "pid 1");
+        assert_ne!(started(1), started(me));
+        assert_eq!(started(0), None);
+        assert_eq!(started(i32::MAX), None, "no such process");
+        assert!(session_key(me).is_some());
     }
 }

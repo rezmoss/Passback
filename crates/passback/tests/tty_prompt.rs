@@ -507,6 +507,7 @@ fn strength_and_totp_seed_prompts_hide_what_is_typed() {
     );
 }
 
+#[cfg(debug_assertions)]
 const PIN_PROMPT: &str = "Quick unlock PIN (empty for the master password): ";
 
 /// Quick unlock with a PIN at the terminal (software backend: debug builds only;
