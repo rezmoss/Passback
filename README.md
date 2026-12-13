@@ -6,9 +6,11 @@ self-hosted sync server.
 
 > Status: early development. The command-line password manager is complete: items,
 > history, generators, one-time codes, search, cross-references, named vaults,
-> templates, attachments, security reports, import, export, merge, backups, an
-> interactive shell and password changes. The local service with a web UI comes
-> next. Not audited, so not ready for real secrets yet.
+> templates, attachments, security reports, import, export (also KeePass `.kdbx`),
+> merge, backups, an interactive shell and password changes. The local service is
+> here too: a daemon with per-terminal approval, an embedded web UI, a tamper-evident
+> audit log, a kill switch, and quick unlock (Touch ID or PIN on Macs, passkeys in
+> the web UI). Windows Hello comes next. Not audited, so not ready for real secrets yet.
 
 ## Why I'm building this
 
@@ -164,7 +166,9 @@ installed binary.
 XChaCha20-Poly1305, X-Wing, RFC 4226, RFC 6238), pinned vectors, property and tamper tests.
 `fuzz/` holds libFuzzer targets for every decoder. `formal/verify.sh` runs ProVerif
 models of two-secret unlock, hybrid sharing and composite signatures, each with a
-broken twin that must show an attack.
+broken twin that must show an attack. `scripts/smoke.sh` checks a release binary end
+to end; `scripts/web-journey/run.sh` drives the web UI in headless Chromium (Node 20+,
+run by hand).
 
 ## Contributing
 

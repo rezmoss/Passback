@@ -1,0 +1,10 @@
+{
+  "name": "passback-web-journey",
+  "private": true,
+  "type": "module",
+  "description": "Headless-browser journey through the Passback web UI (run by hand: scripts/web-journey/run.sh)",
+  "license": "MIT OR Apache-2.0",
+  "devDependencies": {
+    "playwright": "1.64.0"
+  }
+}
