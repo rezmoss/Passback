@@ -64,7 +64,7 @@ pub(crate) fn pair_url() -> Option<String> {
     }
     let port = state(|s| s.web_port)?;
     let code = state(|s| s.web.new_pairing(now_ms()).ok())?;
-    Some(format!("http://127.0.0.1:{port}/#code={code}"))
+    Some(format!("http://localhost:{port}/#code={code}"))
 }
 
 struct State {
@@ -117,6 +117,22 @@ pub(crate) fn dashboard() -> serde_json::Value {
         "browser_sessions": web,
         "quick_unlock": quick_kind(),
     })
+}
+
+/// What the page needs for passkey unlock: the WebAuthn relying party, the PRF
+/// input, the user handle, and the enrolled passkey (all hex; nothing secret).
+pub(crate) fn passkey_info() -> Option<serde_json::Value> {
+    let ctx = CONTEXT.get()?;
+    let env = passback_vault::paths::Env::from_process();
+    let paths = passback_vault::paths::Paths::resolve(ctx.args.vault.as_deref(), &env).ok()?;
+    let i = passback_vault::passkey_info(&paths).ok()?;
+    Some(serde_json::json!({
+        "rp_id": "localhost",
+        "salt": hex::encode(i.salt),
+        "user_id": hex::encode(i.account),
+        "credential_id": i.credential_id.map(hex::encode),
+        "expires_ms": i.status.map(|s| s.expires_ms),
+    }))
 }
 
 /// The quick unlock on for the daemon's vault on this device (`touch-id`, `pin`), so
@@ -965,7 +981,7 @@ mod imp {
             Ok(())
         }
         fn secret(&mut self, prompt: &str) -> std::io::Result<Zeroizing<String>> {
-            if prompt == crate::vault_cmd::PIN_PROMPT {
+            if prompt == crate::vault_cmd::PIN_PROMPT || prompt == crate::vault_cmd::PASSKEY_PROMPT {
                 // Empty (Touch ID, or no PIN): quick unlock steps aside.
                 return Ok(self.input.quick.take().unwrap_or_default());
             }
@@ -993,6 +1009,9 @@ mod imp {
         }
         fn quick_allowed(&self) -> bool {
             self.input.quick.is_some()
+        }
+        fn quick_passkey(&self) -> bool {
+            self.input.passkey
         }
     }
 

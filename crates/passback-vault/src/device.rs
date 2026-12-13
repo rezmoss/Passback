@@ -239,6 +239,11 @@ struct FileV1 {
     /// settings (see `crate::quick`), so editing one only breaks it.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     quick: BTreeMap<String, QuickV1>,
+    /// Passkey (WebAuthn PRF) enrolments by account: a second slot next to
+    /// `quick`, so Touch ID or a PIN at the terminal and a passkey in the browser
+    /// can both be on.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    passkeys: BTreeMap<String, QuickV1>,
     /// The hardware key Secret Keys are sealed to (see `crate::binding`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     binding: Option<crate::binding::BindingV1>,
@@ -256,6 +261,15 @@ struct QuickV1 {
     sealed: String,
     created_ms: u64,
     fails: u32,
+}
+
+/// Which quick-unlock slot: hardware (Touch ID, PIN) or a passkey.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Slot {
+    /// Touch ID or a PIN, through this device's hardware.
+    Hardware,
+    /// A passkey with the WebAuthn PRF extension, through the web UI.
+    Passkey,
 }
 
 /// One account's quick-unlock enrolment on this device: its account key, wrapped
@@ -386,6 +400,7 @@ pub struct DeviceState {
     device_id: Id,
     accounts: BTreeMap<Id, EntryV1>,
     quick: BTreeMap<Id, QuickV1>,
+    passkeys: BTreeMap<Id, QuickV1>,
     binding: Option<crate::binding::BindingV1>,
     /// Whether `device_id` came from the file (true) or was generated because the
     /// file didn't exist yet (false, so another process may persist first).
@@ -491,6 +506,7 @@ impl DeviceState {
                     device_id,
                     accounts: BTreeMap::new(),
                     quick: BTreeMap::new(),
+                    passkeys: BTreeMap::new(),
                     binding: None,
                     persisted_id: false,
                     resolved,
@@ -523,11 +539,16 @@ impl DeviceState {
         for (k, e) in f.quick {
             quick.insert(parse_id(&k).ok_or_else(corrupt)?, e);
         }
+        let mut passkeys = BTreeMap::new();
+        for (k, e) in f.passkeys {
+            passkeys.insert(parse_id(&k).ok_or_else(corrupt)?, e);
+        }
         Ok(Self {
             path,
             device_id,
             accounts,
             quick,
+            passkeys,
             binding: f.binding,
             persisted_id: true,
             resolved: false,
@@ -864,7 +885,19 @@ impl DeviceState {
     /// An account's quick-unlock enrolment on this device, as stored (unverified: the
     /// wrap authenticates itself when used). A malformed one reads as none.
     pub fn quick(&self, account: &Id) -> Option<QuickEntry> {
-        self.quick.get(account).and_then(QuickEntry::from_v1)
+        self.quick_in(Slot::Hardware, account)
+    }
+
+    /// An account's enrolment in `slot`, as stored (see [`DeviceState::quick`]).
+    pub fn quick_in(&self, slot: Slot, account: &Id) -> Option<QuickEntry> {
+        self.slot(slot).get(account).and_then(QuickEntry::from_v1)
+    }
+
+    fn slot(&self, slot: Slot) -> &BTreeMap<Id, QuickV1> {
+        match slot {
+            Slot::Hardware => &self.quick,
+            Slot::Passkey => &self.passkeys,
+        }
     }
 
     /// Accounts with a quick-unlock enrolment here.
@@ -879,11 +912,24 @@ impl DeviceState {
         &mut self,
         f: impl FnOnce(&mut BTreeMap<Id, Option<QuickEntry>>) -> R,
     ) -> Result<R, DeviceError> {
+        self.update_slot(Slot::Hardware, f)
+    }
+
+    /// [`DeviceState::update_quick`] for `slot`.
+    pub fn update_slot<R>(
+        &mut self,
+        slot: Slot,
+        f: impl FnOnce(&mut BTreeMap<Id, Option<QuickEntry>>) -> R,
+    ) -> Result<R, DeviceError> {
         self.update(|fresh| {
+            let map = match slot {
+                Slot::Hardware => &mut fresh.quick,
+                Slot::Passkey => &mut fresh.passkeys,
+            };
             let mut view: BTreeMap<Id, Option<QuickEntry>> =
-                fresh.quick.iter().map(|(k, v)| (*k, QuickEntry::from_v1(v))).collect();
+                map.iter().map(|(k, v)| (*k, QuickEntry::from_v1(v))).collect();
             let r = f(&mut view);
-            fresh.quick = view
+            *map = view
                 .into_iter()
                 .filter_map(|(k, v)| v.map(|v| (k, v.to_v1())))
                 .collect();
@@ -923,6 +969,7 @@ impl DeviceState {
             device_id: hex::encode(self.device_id),
             accounts: self.accounts.iter().map(|(k, e)| (hex::encode(k), e.clone())).collect(),
             quick: self.quick.iter().map(|(k, e)| (hex::encode(k), e.clone())).collect(),
+            passkeys: self.passkeys.iter().map(|(k, e)| (hex::encode(k), e.clone())).collect(),
             binding: self.binding.clone(),
         };
         // Serialize into a buffer that is allocated once and never grows: a reallocation

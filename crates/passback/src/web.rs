@@ -1,12 +1,14 @@
-//! The web UI, served by the daemon on `127.0.0.1` only.
+//! The web UI, served by the daemon on the loopback interface only (`127.0.0.1`
+//! and `::1`, one port), under the name `localhost`: passkeys (WebAuthn) need a
+//! name, never an address, and browsers resolve `localhost` themselves (no DNS).
 //!
 //! A browser gets in by pairing: `passback ui` (from an approved terminal, or with
 //! the master password) asks the daemon for a one-time code and opens
-//! `http://127.0.0.1:<port>/#code=...`. The code sits in the URL fragment (never sent
+//! `http://localhost:<port>/#code=...`. The code sits in the URL fragment (never sent
 //! in a request line or a Referer), the page posts it to `/api/pair` once, and gets
 //! an `HttpOnly; SameSite=Strict` session cookie. Codes last a minute and work once.
 //!
-//! Every request: `Host` must be exactly `127.0.0.1:<port>` (DNS rebinding), a
+//! Every request: `Host` must be exactly `localhost:<port>` (DNS rebinding), a
 //! browser's `Sec-Fetch-Site` must be `same-origin` for the API, every `POST` must
 //! carry this origin in `Origin` and a JSON body (CSRF), and no CORS header is ever
 //! sent. Responses carry a strict Content-Security-Policy (no inline script, nothing
@@ -48,8 +50,11 @@ const APP_CSS: &[u8] = include_bytes!("../web/app.css");
 #[derive(Default)]
 pub(crate) struct WebInput {
     pub(crate) password: Option<Zeroizing<String>>,
-    /// Quick unlock asked for from the page: Touch ID (no PIN), or this PIN.
+    /// Quick unlock asked for from the page: Touch ID (no PIN), or this PIN; with
+    /// `passkey`, the passkey's PRF output (hex).
     pub(crate) quick: Option<Zeroizing<String>>,
+    /// `quick` is a passkey's PRF output.
+    pub(crate) passkey: bool,
     pub(crate) answers: std::collections::VecDeque<Zeroizing<String>>,
     pub(crate) stdin: Option<Zeroizing<Vec<u8>>>,
 }
@@ -131,19 +136,37 @@ fn now_ms() -> u64 {
         .map_or(0, |d| d.as_millis() as u64)
 }
 
-/// Listen on 127.0.0.1 (a port the OS picks) and serve on a background thread.
+/// Listen on 127.0.0.1 and, where the machine has IPv6, on ::1 with the same port
+/// (a port the OS picks; `localhost` may resolve to either), and serve on
+/// background threads.
 pub(crate) fn start() -> std::io::Result<u16> {
-    let l = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))?;
-    let port = l.local_addr()?.port();
-    std::thread::spawn(move || {
-        for s in l.incoming() {
-            let Ok(s) = s else { continue };
+    let mut last = None;
+    for _ in 0..16 {
+        let v4 = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))?;
+        let port = v4.local_addr()?.port();
+        let v6 = match TcpListener::bind(SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, port))) {
+            Ok(l) => Some(l),
+            // No IPv6 loopback here: the browser falls back to 127.0.0.1.
+            Err(e) if e.kind() == std::io::ErrorKind::AddrNotAvailable => None,
+            // That port is taken on ::1: try another one.
+            Err(e) => {
+                last = Some(e);
+                continue;
+            }
+        };
+        for l in std::iter::once(v4).chain(v6) {
             std::thread::spawn(move || {
-                let _ = serve(s, port);
+                for s in l.incoming() {
+                    let Ok(s) = s else { continue };
+                    std::thread::spawn(move || {
+                        let _ = serve(s, port);
+                    });
+                }
             });
         }
-    });
-    Ok(port)
+        return Ok(port);
+    }
+    Err(last.unwrap_or_else(|| std::io::Error::other("no free loopback port")))
 }
 
 struct Request {
@@ -320,11 +343,11 @@ fn serve(mut s: TcpStream, port: u16) -> std::io::Result<()> {
         Ok(r) => r,
         Err(status) => return error(&mut s, status, "bad request"),
     };
-    let origin = format!("http://127.0.0.1:{port}");
+    let origin = format!("http://localhost:{port}");
     // DNS rebinding: a page from another name resolving to 127.0.0.1 sends its own
-    // name here.
-    if req.header("host") != Some(&format!("127.0.0.1:{port}")) {
-        return error(&mut s, 421, "use http://127.0.0.1 with this port");
+    // name here. `localhost` itself is never looked up in DNS by browsers.
+    if req.header("host") != Some(&format!("localhost:{port}")) {
+        return error(&mut s, 421, "use http://localhost with this port");
     }
     match (req.method.as_str(), req.path.as_str()) {
         ("GET", "/" | "/index.html") => return respond(&mut s, 200, "text/html; charset=utf-8", INDEX, &[]),
@@ -395,6 +418,11 @@ fn reprompt_input(body: &Value) -> WebInput {
         password: body["password"].as_str().map(|p| Zeroizing::new(p.to_owned())),
         ..Default::default()
     }
+}
+
+/// Exactly `len` hex digits.
+fn is_hex(s: &str, len: usize) -> bool {
+    s.len() == len && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 fn is_item_id(s: &str) -> bool {
@@ -565,6 +593,46 @@ fn route(s: &mut TcpStream, post: bool, req: &Request, body: &Value, token: &str
     let parts: Vec<&str> = req.path.trim_start_matches("/api/").split('/').collect();
     match (post, parts.as_slice()) {
         (false, ["dashboard"]) => json_reply(s, 200, &crate::daemon::dashboard(), &[]),
+        (true, ["unlock"]) if body["quick"] == "passkey" => {
+            let Some(prf) = body["prf"].as_str().filter(|p| is_hex(p, 64)) else {
+                return error(s, 400, "prf must be 32 bytes in hex");
+            };
+            let input = WebInput {
+                quick: Some(Zeroizing::new(prf.to_owned())),
+                passkey: true,
+                ..Default::default()
+            };
+            command_unlocking(s, &["list", "--json"], input)
+        }
+        (false, ["passkey"]) => match crate::daemon::passkey_info() {
+            Some(i) => json_reply(s, 200, &i, &[]),
+            None => error(s, 500, "no vault"),
+        },
+        (true, ["passkey", "enroll"]) => {
+            let (Some(pw), Some(id), Some(prf)) = (
+                body["password"].as_str(),
+                body["credential_id"]
+                    .as_str()
+                    .filter(|c| c.len() % 2 == 0 && is_hex(c, c.len()) && (2..=2046).contains(&c.len())),
+                body["prf"].as_str().filter(|p| is_hex(p, 64)),
+            ) else {
+                return error(s, 400, "password, credential_id (hex) and prf (32 bytes hex) needed");
+            };
+            let input = WebInput {
+                password: Some(Zeroizing::new(pw.to_owned())),
+                quick: Some(Zeroizing::new(prf.to_owned())),
+                passkey: true,
+                ..Default::default()
+            };
+            let id_arg = format!("--credential-id={id}");
+            command(s, &["quick-unlock", "on", "--passkey", &id_arg, "--json"], input, None)
+        }
+        (true, ["passkey", "remove"]) => run_command(
+            s,
+            &["quick-unlock", "off", "--passkey", "--json"],
+            WebInput::default(),
+            None,
+        ),
         (true, ["unlock"]) if body["quick"] == true => {
             // Touch ID shows its prompt on this Mac; a PIN comes from the page. If
             // it doesn't work the command stops at the password prompt (none given).

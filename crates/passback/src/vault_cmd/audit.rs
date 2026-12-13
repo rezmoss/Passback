@@ -120,6 +120,7 @@ fn describe(cmd: &VaultCmd) -> (&'static str, String) {
         C::Audit(AuditCmd::Show { .. }) => ("audit-read", String::new()),
         C::Audit(AuditCmd::Reset) => ("audit-reset", String::new()),
         C::Ui { .. } => ("web-pair", String::new()),
+        C::QuickUnlock(super::quick::QuickCmd::On { passkey: true, .. }) => ("quick-unlock-on", "passkey".into()),
         C::QuickUnlock(_) => ("quick-unlock-on", String::new()),
         C::Init { .. } | C::Strength => ("access", String::new()),
     };
@@ -172,10 +173,14 @@ pub(super) fn log_unlock(v: &mut Vault) -> Res<()> {
 /// Log an unlock through quick unlock (Touch ID, PIN).
 pub(super) fn log_quick_unlock(v: &mut Vault) -> Res<()> {
     v.set_client(&client());
-    let how = v.quick_kind().map_or("quick unlock", |k| match k {
-        passback_vault::quick::Kind::TouchId => "quick unlock (Touch ID)",
-        passback_vault::quick::Kind::Pin => "quick unlock (PIN)",
-    });
+    let how = if crate::io::quick_passkey() {
+        "quick unlock (passkey)"
+    } else {
+        v.quick_kind().map_or("quick unlock", |k| match k {
+            passback_vault::quick::Kind::TouchId => "quick unlock (Touch ID)",
+            passback_vault::quick::Kind::Pin => "quick unlock (PIN)",
+        })
+    };
     v.audit("unlock", None, None, how, now_ms())?;
     Ok(())
 }

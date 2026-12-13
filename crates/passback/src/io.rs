@@ -30,6 +30,11 @@ pub(crate) trait Term: std::any::Any {
     fn quick_allowed(&self) -> bool {
         true
     }
+    /// Whether the quick unlock asked for is a passkey (the web page's), not this
+    /// device's Touch ID or PIN.
+    fn quick_passkey(&self) -> bool {
+        false
+    }
 }
 
 /// This process's own terminal and streams.
@@ -107,6 +112,11 @@ pub(crate) fn stdin_all(limit: u64) -> io::Result<Zeroizing<Vec<u8>>> {
 /// Whether to offer quick unlock to this command (see [`Term::quick_allowed`]).
 pub(crate) fn quick_allowed() -> bool {
     on(|t| t.quick_allowed())
+}
+
+/// Whether the quick unlock asked for is a passkey (see [`Term::quick_passkey`]).
+pub(crate) fn quick_passkey() -> bool {
+    on(|t| t.quick_passkey())
 }
 
 /// Whether this command's standard error is a terminal.

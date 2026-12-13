@@ -18,6 +18,9 @@ use super::{Failure, Input, Res, VaultArgs, line, now_ms, open_confirmed, paths,
 /// The PIN prompt. The web page answers it from its own field (see `daemon`).
 pub(crate) const PIN_PROMPT: &str = "Quick unlock PIN (empty for the master password): ";
 
+/// The prompt for a passkey's PRF output (hex). Only the web page answers it.
+pub(crate) const PASSKEY_PROMPT: &str = "Passkey PRF output (hex): ";
+
 /// The text the Touch ID prompt shows.
 const REASON: &str = "unlock your Passback vault";
 
@@ -30,14 +33,27 @@ pub enum QuickCmd {
     /// that, the password and Secret Key are needed as always.
     On {
         /// Touch ID (a finger enrolled now; enrolling another one ends it).
-        #[arg(long, conflicts_with = "pin", required_unless_present = "pin")]
+        #[arg(long, group = "how", required_unless_present_any = ["pin", "passkey"])]
         touch_id: bool,
         /// A PIN of at least 6 characters, checked by the Secure Enclave.
-        #[arg(long)]
+        #[arg(long, group = "how")]
         pin: bool,
+        /// A passkey (WebAuthn PRF): set up from the web UI's Access page, which
+        /// runs this with the passkey's id and reads its PRF output (hex) after the
+        /// master password.
+        #[arg(long, group = "how", requires = "credential_id")]
+        passkey: bool,
+        /// The passkey's credential id (hex), with --passkey.
+        #[arg(long, value_name = "HEX", requires = "passkey")]
+        credential_id: Option<String>,
     },
-    /// Turn quick unlock off for this vault on this device (no password needed).
-    Off,
+    /// Turn quick unlock off for this vault on this device (no password needed):
+    /// Touch ID / PIN, or with --passkey the passkey.
+    Off {
+        /// Turn the passkey off instead.
+        #[arg(long)]
+        passkey: bool,
+    },
     /// Whether quick unlock is on here, and what this device can do.
     Status,
 }
@@ -45,14 +61,35 @@ pub enum QuickCmd {
 /// stdin lines with `--password-stdin` (`None`: reads nothing, no unlock).
 pub(super) fn stdin_lines(cmd: &QuickCmd) -> Option<usize> {
     match cmd {
-        QuickCmd::On { pin: true, .. } => Some(2),
+        QuickCmd::On { pin: true, .. } | QuickCmd::On { passkey: true, .. } => Some(2),
         QuickCmd::On { .. } => Some(1),
-        QuickCmd::Off | QuickCmd::Status => None,
+        QuickCmd::Off { .. } | QuickCmd::Status => None,
     }
 }
 
 pub(super) fn run(cmd: QuickCmd, args: &VaultArgs, json_out: bool, input: &mut Input) -> Res<()> {
     match cmd {
+        QuickCmd::On {
+            passkey: true,
+            credential_id,
+            ..
+        } => {
+            let id = credential_id
+                .as_deref()
+                .and_then(|h| hex::decode(h).ok())
+                .filter(|b| !b.is_empty() && b.len() <= passback_vault::quick::MAX_CREDENTIAL_ID)
+                .ok_or_else(|| Failure::usage("--credential-id must be the passkey's id in hex"))?;
+            let (mut v, _, _) = open_confirmed(args, input)?;
+            let prf = read_prf(input)?;
+            let now = now_ms();
+            v.enable_passkey(&id, &prf, now)?;
+            let until = utc(now + LIFETIME_MS);
+            if json_out {
+                print_json(json!({"status": "on", "kind": "passkey", "expires": until}))?;
+            } else {
+                say!("passkey unlock on for this vault on this device, until {until}");
+            }
+        }
         QuickCmd::On { touch_id, .. } => {
             let kind = if touch_id { Kind::TouchId } else { Kind::Pin };
             // Before the password: say at once if this device can't do it.
@@ -89,8 +126,13 @@ pub(super) fn run(cmd: QuickCmd, args: &VaultArgs, json_out: bool, input: &mut I
                 );
             }
         }
-        QuickCmd::Off => {
-            let was = passback_vault::disable_quick(&paths(args, false)?)?;
+        QuickCmd::Off { passkey } => {
+            let paths = paths(args, false)?;
+            let was = if passkey {
+                passback_vault::disable_passkey(&paths)?
+            } else {
+                passback_vault::disable_quick(&paths)?
+            };
             if json_out {
                 print_json(json!({"status": if was { "off" } else { "was off" }}))?;
             } else {
@@ -105,7 +147,9 @@ pub(super) fn run(cmd: QuickCmd, args: &VaultArgs, json_out: bool, input: &mut I
             }
         }
         QuickCmd::Status => {
-            let st = passback_vault::quick_status(&paths(args, false)?)?;
+            let paths = paths(args, false)?;
+            let st = passback_vault::quick_status(&paths)?;
+            let pk = passback_vault::passkey_info(&paths)?.status;
             let can = |k| passback_vault::quick::available(k).err().map(|e| e.to_string());
             let (touch, pin) = (can(Kind::TouchId), can(Kind::Pin));
             if json_out {
@@ -118,6 +162,9 @@ pub(super) fn run(cmd: QuickCmd, args: &VaultArgs, json_out: bool, input: &mut I
                     "wrong_pins": st.as_ref().map(|s| s.fails),
                     "touch_id_available": touch.is_none(),
                     "pin_available": pin.is_none(),
+                    "passkey": pk.as_ref().map(|s| json!({
+                        "enrolled": utc(s.created_ms), "expires": utc(s.expires_ms), "failed_tries": s.fails,
+                    })),
                 }))?;
             } else {
                 match &st {
@@ -135,12 +182,25 @@ pub(super) fn run(cmd: QuickCmd, args: &VaultArgs, json_out: bool, input: &mut I
                     ),
                     None => say!("quick unlock off"),
                 }
+                match &pk {
+                    Some(s) => say!("passkey unlock on, until {}", utc(s.expires_ms)),
+                    None => say!("passkey unlock off (set it up from the web UI's Access page)"),
+                }
                 say!("Touch ID: {}", touch.as_deref().map_or("available", |e| e));
                 say!("PIN: {}", pin.as_deref().map_or("available", |e| e));
             }
         }
     }
     Ok(())
+}
+
+/// A passkey's 32-byte PRF output, given as hex.
+fn read_prf(input: &mut Input) -> Res<zeroize::Zeroizing<[u8; 32]>> {
+    let text = input.secret(PASSKEY_PROMPT)?;
+    let mut out = zeroize::Zeroizing::new([0u8; 32]);
+    hex::decode_to_slice(text.trim(), &mut out[..])
+        .map_err(|_| Failure::usage("the passkey's PRF output must be 32 bytes in hex"))?;
+    Ok(out)
 }
 
 /// Whether to offer quick unlock to this command: someone is there (no
@@ -173,6 +233,20 @@ pub(super) fn try_unlock(args: &VaultArgs, input: &mut Input) -> Res<Option<(Vau
         return Ok(None);
     }
     let paths = paths(args, false)?;
+    if crate::io::quick_passkey() {
+        let prf = read_prf(input)?;
+        return match Vault::open_passkey(paths.clone(), &prf, now_ms()) {
+            Ok(r) => Ok(Some(r)),
+            Err(VaultError::Quick(e)) => {
+                if matches!(e, QuickError::WrongPasskey { .. } | QuickError::TooManyFails) {
+                    super::audit::log_failed_unlock(&paths);
+                }
+                note!("passback: {}", line(&e.to_string()));
+                Ok(None)
+            }
+            Err(e) => Err(e.into()),
+        };
+    }
     let Ok(Some(kind)) = passback_vault::quick_kind(&paths) else {
         return Ok(None);
     };

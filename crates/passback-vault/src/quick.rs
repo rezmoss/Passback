@@ -35,7 +35,7 @@ use zeroize::Zeroizing;
 
 use crate::{
     VaultError,
-    device::{DeviceState, QuickEntry},
+    device::{DeviceState, QuickEntry, Slot},
 };
 
 /// Wrong PINs before the enrolment is removed.
@@ -100,8 +100,14 @@ pub enum QuickError {
         /// Tries before the enrolment is removed.
         left: u32,
     },
-    /// The last allowed wrong PIN (removed now).
-    #[error("too many wrong PINs: quick unlock was turned off; unlock with the password")]
+    /// The passkey gave another value (another passkey, or the enrolment changed).
+    #[error("that passkey doesn't unlock this vault ({left} tries left)")]
+    WrongPasskey {
+        /// Tries before the enrolment is removed.
+        left: u32,
+    },
+    /// The last allowed wrong PIN or passkey (removed now).
+    #[error("too many failed tries: quick unlock was turned off; unlock with the password")]
     TooManyFails,
     /// The user cancelled the prompt.
     #[error("quick unlock cancelled")]
@@ -410,13 +416,22 @@ pub(crate) fn unwrap(
 
 /// Count a wrong PIN; the last allowed one removes the enrolment.
 fn wrong_pin(device: &mut DeviceState, account: &Id) -> VaultError {
-    let r = device.update_quick(|m| match m.get_mut(account) {
-        Some(slot @ Some(_)) => {
-            let e = slot.as_mut().expect("matched");
+    failed(device, account, Slot::Hardware)
+}
+
+/// Count a failed try in `slot`; the last allowed one removes the enrolment.
+fn failed(device: &mut DeviceState, account: &Id, slot: Slot) -> VaultError {
+    let r = device.update_slot(slot, |m| match m.get_mut(account) {
+        Some(cell @ Some(_)) => {
+            let e = cell.as_mut().expect("matched");
             e.fails = e.fails.saturating_add(1);
             if e.fails >= MAX_FAILS {
-                *slot = None;
+                *cell = None;
                 QuickError::TooManyFails
+            } else if slot == Slot::Passkey {
+                QuickError::WrongPasskey {
+                    left: MAX_FAILS - e.fails,
+                }
             } else {
                 QuickError::WrongPin {
                     left: MAX_FAILS - e.fails,
@@ -457,16 +472,135 @@ pub(crate) fn disable(device: &mut DeviceState, account: &Id) -> Result<bool, Va
     Ok(device.update_quick(|m| m.insert(*account, None).flatten().is_some())?)
 }
 
-/// Turn quick unlock off for every account on this device (kill switch). How many
-/// were on.
+/// Turn passkey unlock off for `account`. Whether it was on.
+pub(crate) fn disable_passkey(device: &mut DeviceState, account: &Id) -> Result<bool, VaultError> {
+    Ok(device.update_slot(Slot::Passkey, |m| m.insert(*account, None).flatten().is_some())?)
+}
+
+/// Turn quick unlock (both slots) off for every account on this device (kill
+/// switch). How many were on.
 pub(crate) fn disable_all(device: &mut DeviceState) -> Result<usize, VaultError> {
-    Ok(device.update_quick(|m| {
-        let n = m.values().filter(|v| v.is_some()).count();
-        for v in m.values_mut() {
-            *v = None;
+    let mut n = 0;
+    for slot in [Slot::Hardware, Slot::Passkey] {
+        n += device.update_slot(slot, |m| {
+            let n = m.values().filter(|v| v.is_some()).count();
+            for v in m.values_mut() {
+                *v = None;
+            }
+            n
+        })?;
+    }
+    Ok(n)
+}
+
+// ---- passkeys (WebAuthn PRF, through the web UI) ---------------------------------
+
+/// Longest credential id accepted (WebAuthn allows up to 1023 bytes).
+pub const MAX_CREDENTIAL_ID: usize = 1023;
+
+/// The input the page gives the passkey's PRF extension for `account` on `device`
+/// (the browser hashes it again with its own label before the authenticator sees
+/// it). Not secret: the output, which needs the passkey, is.
+pub fn prf_salt(account: &Id, device: &Id) -> [u8; 32] {
+    hash::sha256_labeled("passback/v1/prf", &[account, device])
+}
+
+/// Turn passkey unlock on for `account`: `prf` is the passkey's PRF output for
+/// [`prf_salt`], `credential_id` the passkey to ask for. The caller has just checked
+/// the master password.
+pub(crate) fn enroll_passkey(
+    device: &mut DeviceState,
+    account: &Id,
+    ak: &AccountKey,
+    header: &Header,
+    credential_id: &[u8],
+    prf: &[u8; 32],
+    now_ms: u64,
+) -> Result<(), VaultError> {
+    if credential_id.is_empty() || credential_id.len() > MAX_CREDENTIAL_ID {
+        return Err(QuickError::Failed("the passkey's id is empty or too long".into()).into());
+    }
+    let mut e = QuickEntry {
+        kind: "passkey".into(),
+        backend: "prf".into(),
+        blob: credential_id.to_vec(),
+        peer: Vec::new(),
+        salt: passback_crypto::rand::array()?,
+        binding: binding(header),
+        sealed: Vec::new(),
+        created_ms: now_ms,
+        fails: 0,
+    };
+    let device_id = device.device_id();
+    let wk = wrap_key(prf, None, &e.salt, &device_id, account);
+    e.sealed = ak.wrap_quick(&wk, &aad(&device_id, account, &e))?.to_bytes();
+    device.update_slot(Slot::Passkey, |m| {
+        m.insert(*account, Some(e));
+    })?;
+    Ok(())
+}
+
+/// The account key from a passkey's PRF output. Expired, password-changed and (after
+/// [`MAX_FAILS`] wrong outputs) failed enrolments are removed.
+pub(crate) fn unwrap_passkey(
+    device: &mut DeviceState,
+    header: &Header,
+    prf: &[u8; 32],
+    now_ms: u64,
+) -> Result<AccountKey, VaultError> {
+    let account = *header.account_id();
+    let e = device
+        .quick_in(Slot::Passkey, &account)
+        .ok_or(QuickError::NotEnrolled)?;
+    let remove = |device: &mut DeviceState, why: QuickError| -> VaultError {
+        match device.update_slot(Slot::Passkey, |m| {
+            m.insert(account, None);
+        }) {
+            Ok(()) => why.into(),
+            Err(d) => d.into(),
         }
-        n
-    })?)
+    };
+    if now_ms >= e.created_ms.saturating_add(LIFETIME_MS) {
+        return Err(remove(device, QuickError::Expired));
+    }
+    if e.binding != binding(header) {
+        return Err(remove(device, QuickError::PasswordChanged));
+    }
+    if e.kind != "passkey" || e.backend != "prf" {
+        return Err(QuickError::Failed("unknown enrolment kind".into()).into());
+    }
+    let device_id = device.device_id();
+    let wk = wrap_key(prf, None, &e.salt, &device_id, &account);
+    let opened = SealedBox::from_bytes(&e.sealed)
+        .and_then(|sealed| AccountKey::unwrap_quick(&wk, &aad(&device_id, &account, &e), &sealed));
+    match opened {
+        Ok(ak) => {
+            if e.fails > 0 {
+                device.update_slot(Slot::Passkey, |m| {
+                    if let Some(Some(cur)) = m.get_mut(&account)
+                        && cur.sealed == e.sealed
+                    {
+                        cur.fails = 0;
+                    }
+                })?;
+            }
+            Ok(ak)
+        }
+        Err(_) => Err(failed(device, &account, Slot::Passkey)),
+    }
+}
+
+/// What the web page needs for passkey unlock (see `crate::passkey_info`).
+#[derive(Debug, Clone)]
+pub struct PasskeyInfo {
+    /// The PRF input ([`prf_salt`]).
+    pub salt: [u8; 32],
+    /// The account id (the passkey's user handle).
+    pub account: Id,
+    /// The enrolled passkey, if any.
+    pub credential_id: Option<Vec<u8>>,
+    /// Its enrolment.
+    pub status: Option<Status>,
 }
 
 /// What `quick status` shows.
@@ -485,7 +619,11 @@ pub struct Status {
 }
 
 pub(crate) fn status_of(device: &DeviceState, account: &Id) -> Option<Status> {
-    device.quick(account).map(|e| Status {
+    status_in(device, Slot::Hardware, account)
+}
+
+pub(crate) fn status_in(device: &DeviceState, slot: Slot, account: &Id) -> Option<Status> {
+    device.quick_in(slot, account).map(|e| Status {
         kind: e.kind,
         backend: e.backend,
         created_ms: e.created_ms,
@@ -723,5 +861,61 @@ pub(crate) mod tests {
             Err(VaultError::Quick(QuickError::WrongPin { left: 4 }))
         ));
         drop(quick(&paths, Some("246810"), DAY + 3).unwrap());
+    }
+
+    /// What breaks without it: a passkey's PRF output doesn't open the vault, another
+    /// passkey's does, failures aren't limited, or the passkey slot clobbers (or is
+    /// clobbered by) Touch ID / PIN, or survives the kill switch or a password change.
+    #[test]
+    fn a_passkey_prf_output_unlocks_next_to_a_pin_and_is_limited_like_one() {
+        let (_d, paths) = setup();
+        enable(&paths, Kind::Pin, Some("246810"));
+        let unlock = || Unlock {
+            password: "pw",
+            key_file: None,
+            secret_key: None,
+        };
+        let (mut v, _) = Vault::open(paths.clone(), unlock()).unwrap();
+        v.enable_passkey(b"cred-1", &[5; 32], DAY).unwrap();
+        drop(v);
+        let info = crate::passkey_info(&paths).unwrap();
+        assert_eq!(info.credential_id.as_deref(), Some(&b"cred-1"[..]));
+        let device = DeviceState::load(paths.device.clone()).unwrap();
+        assert_eq!(info.salt, prf_salt(&info.account, &device.device_id()));
+        // Both work.
+        let v = Vault::open_passkey(paths.clone(), &[5; 32], DAY + 1).unwrap().0;
+        assert_eq!(
+            &*v.get(&v.vault_ids()[0], &[7; 16]).unwrap().unwrap(),
+            b"PB-CANARY-item"
+        );
+        drop(v);
+        drop(quick(&paths, Some("246810"), DAY + 1).unwrap());
+        // Another passkey's output: refused and counted, the PIN untouched.
+        for left in (1..MAX_FAILS).rev() {
+            let r = Vault::open_passkey(paths.clone(), &[6; 32], DAY + 2);
+            assert!(matches!(r, Err(VaultError::Quick(QuickError::WrongPasskey { left: l })) if l == left));
+        }
+        assert!(matches!(
+            Vault::open_passkey(paths.clone(), &[6; 32], DAY + 2),
+            Err(VaultError::Quick(QuickError::TooManyFails))
+        ));
+        assert!(crate::passkey_info(&paths).unwrap().credential_id.is_none());
+        drop(quick(&paths, Some("246810"), DAY + 3).unwrap());
+
+        // Kill switch: both slots go.
+        let (mut v, _) = Vault::open(paths.clone(), unlock()).unwrap();
+        v.enable_passkey(b"cred-2", &[5; 32], DAY).unwrap();
+        drop(v);
+        assert_eq!(crate::disable_all_quick(&paths.device).unwrap(), 2);
+        assert!(Vault::open_passkey(paths.clone(), &[5; 32], DAY + 4).is_err());
+        // A password change ends it too.
+        let (mut v, _) = Vault::open(paths.clone(), unlock()).unwrap();
+        v.enable_passkey(b"cred-3", &[5; 32], DAY).unwrap();
+        v.change_unlock("pw2", None, KdfParams::MIN, DAY + 5).unwrap();
+        drop(v);
+        assert!(matches!(
+            Vault::open_passkey(paths.clone(), &[5; 32], DAY + 6),
+            Err(VaultError::Quick(QuickError::NotEnrolled))
+        ));
     }
 }

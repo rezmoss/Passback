@@ -48,7 +48,7 @@ fn start(h: &Home) -> Daemon {
 fn link(h: &Home) -> (u16, String) {
     let j = h.json(&[PW], &["ui", "--no-open"]);
     let url = j["url"].as_str().unwrap();
-    let rest = url.strip_prefix("http://127.0.0.1:").unwrap();
+    let rest = url.strip_prefix("http://localhost:").unwrap();
     let (port, frag) = rest.split_once('/').unwrap();
     (port.parse().unwrap(), frag.strip_prefix("#code=").unwrap().to_owned())
 }
@@ -96,7 +96,7 @@ struct Browser {
 impl Browser {
     fn base(&self) -> Vec<String> {
         let mut h = vec![
-            format!("Host: 127.0.0.1:{}", self.port),
+            format!("Host: localhost:{}", self.port),
             "Sec-Fetch-Site: same-origin".into(),
         ];
         if let Some(c) = &self.cookie {
@@ -111,7 +111,7 @@ impl Browser {
 
     fn post(&self, path: &str, body: &str) -> Resp {
         let mut h = self.base();
-        h.push(format!("Origin: http://127.0.0.1:{}", self.port));
+        h.push(format!("Origin: http://localhost:{}", self.port));
         h.push("Content-Type: application/json".into());
         http(self.port, "POST", path, &h, body)
     }
@@ -148,7 +148,7 @@ fn seeded() -> Home {
 }
 
 /// What breaks without it: another web page, another site name that resolves to
-/// 127.0.0.1, or a stolen link gets into the vault.
+/// the loopback address, or a stolen link gets into the vault.
 #[test]
 fn only_a_paired_page_of_this_origin_gets_in() {
     let h = seeded();
@@ -177,13 +177,24 @@ fn only_a_paired_page_of_this_origin_gets_in() {
     // DNS rebinding: another Host name.
     let rebound = http(port, "GET", "/api/items", &[format!("Host: evil.example:{port}")], "");
     assert_eq!(rebound.status, 421);
+    // Only the name: the address form is another origin (cookies, passkeys).
+    let address = http(port, "GET", "/api/items", &[format!("Host: 127.0.0.1:{port}")], "");
+    assert_eq!(address.status, 421);
+    // `localhost` may resolve to ::1: served there too, where the machine has it.
+    if let Ok(mut s6) = TcpStream::connect(("::1", port)) {
+        s6.write_all(format!("GET / HTTP/1.1\r\nHost: localhost:{port}\r\nContent-Length: 0\r\n\r\n").as_bytes())
+            .unwrap();
+        let mut out = Vec::new();
+        s6.read_to_end(&mut out).unwrap();
+        assert!(String::from_utf8_lossy(&out).starts_with("HTTP/1.1 200"));
+    }
     // Pairing from another origin, without JSON, or with a wrong code.
     let cross = http(
         port,
         "POST",
         "/api/pair",
         &[
-            format!("Host: 127.0.0.1:{port}"),
+            format!("Host: localhost:{port}"),
             "Origin: http://evil.example".into(),
             "Content-Type: application/json".into(),
         ],
@@ -195,8 +206,8 @@ fn only_a_paired_page_of_this_origin_gets_in() {
         "POST",
         "/api/pair",
         &[
-            format!("Host: 127.0.0.1:{port}"),
-            format!("Origin: http://127.0.0.1:{port}"),
+            format!("Host: localhost:{port}"),
+            format!("Origin: http://localhost:{port}"),
             "Content-Type: text/plain".into(),
         ],
         &format!(r#"{{"code":"{code}"}}"#),
@@ -631,4 +642,76 @@ fn the_page_unlocks_with_the_quick_unlock_pin() {
     let st: Value =
         serde_json::from_slice(&h.cmd(&["quick-unlock", "status", "--json"]).output().unwrap().stdout).unwrap();
     assert_eq!(st["on"], false, "the kill switch turned quick unlock off");
+}
+
+/// Passkey unlock from the page, server side (the browser's WebAuthn PRF output is
+/// just 32 bytes here). What breaks without it: enrolment without the password,
+/// another passkey's output unlocking, failures not limited, the kill switch or
+/// `off` leaving it on.
+#[test]
+fn a_passkey_prf_output_unlocks_the_page() {
+    let h = seeded();
+    let _d = start(&h);
+    let b = paired(&h);
+    let info = b.get("/api/passkey").json();
+    assert_eq!(info["rp_id"], "localhost");
+    assert_eq!(info["salt"].as_str().unwrap().len(), 64);
+    assert_eq!(info["credential_id"], Value::Null);
+    let prf = "ab".repeat(32);
+    let enroll = |pw: &str, prf: &str| {
+        b.post(
+            "/api/passkey/enroll",
+            &format!(r#"{{"password":"{pw}","credential_id":"c0ffee","prf":"{prf}"}}"#),
+        )
+    };
+    assert_eq!(enroll("wrong", &prf).status, 401, "enrolment needs the master password");
+    assert_eq!(b.get("/api/passkey").json()["credential_id"], Value::Null);
+    assert_eq!(
+        b.post(
+            "/api/passkey/enroll",
+            r#"{"password":"x","credential_id":"zz","prf":"00"}"#
+        )
+        .status,
+        400
+    );
+    assert_eq!(enroll(PW, &prf).status, 200);
+    assert_eq!(b.get("/api/passkey").json()["credential_id"], "c0ffee");
+
+    assert_eq!(b.post("/api/lock", "{}").status, 200);
+    let other = b.post(
+        "/api/unlock",
+        &format!(r#"{{"quick":"passkey","prf":"{}"}}"#, "cd".repeat(32)),
+    );
+    assert_ne!(other.status, 200);
+    assert!(
+        other.json()["error"].as_str().unwrap().contains("doesn't unlock"),
+        "{}",
+        other.body
+    );
+    assert_eq!(b.get("/api/items").status, 423, "another passkey unlocked it");
+    assert_eq!(
+        b.post("/api/unlock", &format!(r#"{{"quick":"passkey","prf":"{prf}"}}"#))
+            .status,
+        200
+    );
+    let items = b.get("/api/items");
+    assert_eq!(items.status, 200);
+    let log = b.get("/api/audit").json();
+    assert!(log.to_string().contains("quick unlock (passkey)"), "{log}");
+
+    // Off from the page (no password needed to turn a way in off).
+    assert_eq!(b.post("/api/passkey/remove", "{}").status, 200);
+    assert_eq!(b.post("/api/lock", "{}").status, 200);
+    assert_ne!(
+        b.post("/api/unlock", &format!(r#"{{"quick":"passkey","prf":"{prf}"}}"#))
+            .status,
+        200
+    );
+    // The kill switch turns it off too.
+    assert_eq!(b.post("/api/unlock", &format!(r#"{{"password":"{PW}"}}"#)).status, 200);
+    assert_eq!(enroll(PW, &prf).status, 200);
+    assert_eq!(b.post("/api/kill", "{}").status, 200);
+    let st: Value =
+        serde_json::from_slice(&h.cmd(&["quick-unlock", "status", "--json"]).output().unwrap().stdout).unwrap();
+    assert_eq!(st["passkey"], Value::Null, "the kill switch left the passkey on");
 }

@@ -1107,7 +1107,7 @@ pub(crate) mod account;
 mod audit;
 pub(crate) use audit::{log_lock, set_remote_client};
 mod quick;
-pub(crate) use quick::{PIN_PROMPT, kill as kill_quick};
+pub(crate) use quick::{PASSKEY_PROMPT, PIN_PROMPT, kill as kill_quick};
 mod report;
 mod transfer;
 

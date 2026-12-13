@@ -94,6 +94,7 @@ function showUnlock() {
   show("unlock");
   $("password").focus();
   showQuick();
+  showPasskeyUnlock();
 }
 
 /** Offer quick unlock (Touch ID or PIN) if it is on for this vault on this device. */
@@ -122,6 +123,96 @@ async function quickUnlock(ev) {
     $("unlock-error").textContent = r.data.error || "quick unlock did not work";
     showQuick();
   }
+}
+
+// ---------------------------------------------------------------- passkeys
+
+const fromHex = (h) => new Uint8Array(h.match(/../g).map((b) => parseInt(b, 16)));
+const toHex = (buf) => Array.from(new Uint8Array(buf), (b) => b.toString(16).padStart(2, "0")).join("");
+
+/** The passkey's PRF output for our input, asking for `id` (or any passkey). */
+async function passkeyPrf(info, id) {
+  const a = await navigator.credentials.get({
+    publicKey: {
+      challenge: crypto.getRandomValues(new Uint8Array(32)),
+      rpId: info.rp_id,
+      allowCredentials: [{ type: "public-key", id: fromHex(id) }],
+      userVerification: "required",
+      extensions: { prf: { eval: { first: fromHex(info.salt) } } },
+    },
+  });
+  const out = a.getClientExtensionResults().prf?.results?.first;
+  if (!out) throw new Error("this passkey or browser doesn't support the PRF extension");
+  return toHex(out);
+}
+
+async function showPasskeyUnlock() {
+  const r = await api("GET", "/api/passkey");
+  $("passkey-unlock").hidden = !(r.status === 200 && r.data.credential_id && window.PublicKeyCredential);
+}
+
+async function passkeyUnlock() {
+  $("unlock-error").textContent = "Waiting for the passkey...";
+  try {
+    const info = (await api("GET", "/api/passkey")).data;
+    const prf = await passkeyPrf(info, info.credential_id);
+    const r = await api("POST", "/api/unlock", { quick: "passkey", prf });
+    if (r.status === 200) return open("items");
+    if (!common(r)) $("unlock-error").textContent = r.data.error || "the passkey did not unlock the vault";
+  } catch (e) {
+    $("unlock-error").textContent = "Passkey: " + e.message;
+  }
+  showPasskeyUnlock();
+}
+
+async function loadPasskey() {
+  const r = await api("GET", "/api/passkey");
+  if (r.status !== 200) return;
+  const on = !!r.data.credential_id;
+  $("passkey-state").textContent = on
+    ? "On for this vault on this device, until " + new Date(r.data.expires_ms).toLocaleString() + "."
+    : window.PublicKeyCredential
+    ? "Off. A passkey with the PRF extension (a security key, iCloud Keychain, Android) can unlock the vault in this browser instead of the master password, for 14 days."
+    : "This browser has no passkey support.";
+  $("passkey-add").hidden = on || !window.PublicKeyCredential;
+  $("passkey-remove").hidden = !on;
+}
+
+async function addPasskey() {
+  $("passkey-error").textContent = "";
+  const pw = await askPassword("Setting up passkey unlock needs the master password.");
+  if (pw === null) return;
+  try {
+    const info = (await api("GET", "/api/passkey")).data;
+    const salt = fromHex(info.salt);
+    const cred = await navigator.credentials.create({
+      publicKey: {
+        rp: { id: info.rp_id, name: "Passback" },
+        user: { id: fromHex(info.user_id), name: "Passback vault", displayName: "Passback vault" },
+        challenge: crypto.getRandomValues(new Uint8Array(32)),
+        pubKeyCredParams: [
+          { type: "public-key", alg: -7 },
+          { type: "public-key", alg: -257 },
+        ],
+        authenticatorSelection: { userVerification: "required", residentKey: "discouraged" },
+        extensions: { prf: { eval: { first: salt } } },
+      },
+    });
+    const ext = cred.getClientExtensionResults().prf;
+    if (!ext || ext.enabled === false) throw new Error("this passkey doesn't support the PRF extension");
+    const id = toHex(cred.rawId);
+    const prf = ext.results?.first ? toHex(ext.results.first) : await passkeyPrf(info, id);
+    const r = await api("POST", "/api/passkey/enroll", { password: pw, credential_id: id, prf });
+    if (r.status !== 200 && !common(r)) $("passkey-error").textContent = r.data.error || "could not turn it on";
+  } catch (e) {
+    $("passkey-error").textContent = "Passkey: " + e.message;
+  }
+  loadPasskey();
+}
+
+async function removePasskey() {
+  await api("POST", "/api/passkey/remove", {});
+  loadPasskey();
 }
 
 async function unlock(ev) {
@@ -751,6 +842,7 @@ async function loadDashboard() {
     );
   }
   $("dash-browsers").textContent = String(d.browser_sessions);
+  loadPasskey();
 }
 
 async function revoke(session) {
@@ -797,6 +889,9 @@ document.addEventListener("DOMContentLoaded", () => {
   for (const t of document.querySelectorAll(".tab")) t.addEventListener("click", () => open(t.dataset.view));
   $("unlock-form").addEventListener("submit", unlock);
   $("quick-form").addEventListener("submit", quickUnlock);
+  $("passkey-unlock").addEventListener("click", passkeyUnlock);
+  $("passkey-add").addEventListener("click", addPasskey);
+  $("passkey-remove").addEventListener("click", removePasskey);
   $("new-item").addEventListener("click", () => editItem(null));
   $("show-trash").addEventListener("change", loadItems);
   $("modal").addEventListener("click", (ev) => {

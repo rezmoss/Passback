@@ -166,9 +166,11 @@ impl VaultError {
         match self {
             VaultError::NeedSecretKey
             | VaultError::WrongFactors
-            | VaultError::Quick(quick::QuickError::WrongPin { .. } | quick::QuickError::TooManyFails) => {
-                ErrorKind::Auth
-            }
+            | VaultError::Quick(
+                quick::QuickError::WrongPin { .. }
+                | quick::QuickError::WrongPasskey { .. }
+                | quick::QuickError::TooManyFails,
+            ) => ErrorKind::Auth,
             VaultError::Integrity(_)
             | VaultError::AttachmentCorrupt
             | VaultError::AuditDamaged(_)
@@ -288,6 +290,31 @@ pub fn disable_quick(paths: &Paths) -> Result<bool> {
     let paths = paths.clone().prepare(false)?;
     let mut device = DeviceState::load(paths.device.clone())?;
     quick::disable(&mut device, header.account_id())
+}
+
+/// What the web page needs for passkey unlock of the vault at `paths` on this
+/// device, without unlocking: the PRF input, the account id (the passkey's user
+/// handle) and, if one is enrolled, its credential id and status.
+pub fn passkey_info(paths: &Paths) -> Result<quick::PasskeyInfo> {
+    let header = read_header(paths)?;
+    let paths = paths.clone().prepare(false)?;
+    let device = DeviceState::load(paths.device.clone())?;
+    let account = *header.account_id();
+    Ok(quick::PasskeyInfo {
+        salt: quick::prf_salt(&account, &device.device_id()),
+        account,
+        credential_id: device.quick_in(device::Slot::Passkey, &account).map(|e| e.blob),
+        status: quick::status_in(&device, device::Slot::Passkey, &account),
+    })
+}
+
+/// Turn passkey unlock off for the vault at `paths` without unlocking. Whether it
+/// was on.
+pub fn disable_passkey(paths: &Paths) -> Result<bool> {
+    let header = read_header(paths)?;
+    let paths = paths.clone().prepare(false)?;
+    let mut device = DeviceState::load(paths.device.clone())?;
+    quick::disable_passkey(&mut device, header.account_id())
 }
 
 /// Turn quick unlock off for every vault on this device (the kill switch). How many
@@ -459,6 +486,21 @@ impl Vault {
         Self::open_by(paths, |bytes, device| {
             let header = passback_format::file::peek(bytes)?;
             let ak = quick::unwrap(device, &header, pin, reason, now_ms)?;
+            let sk = device.secret_key(header.account_id());
+            match VaultFile::unlock_with_key(bytes, ak) {
+                Ok(u) => Ok((u, sk, false)),
+                Err(e) => Err(auth_error(e)),
+            }
+        })
+    }
+
+    /// [`Vault::open`] with a passkey: `prf` is its PRF output for
+    /// [`quick::prf_salt`] (from the web page). The vault file is verified exactly as
+    /// with the password.
+    pub fn open_passkey(paths: Paths, prf: &[u8; 32], now_ms: u64) -> Result<(Self, Vec<Notice>)> {
+        Self::open_by(paths, |bytes, device| {
+            let header = passback_format::file::peek(bytes)?;
+            let ak = quick::unwrap_passkey(device, &header, prf, now_ms)?;
             let sk = device.secret_key(header.account_id());
             match VaultFile::unlock_with_key(bytes, ak) {
                 Ok(u) => Ok((u, sk, false)),
@@ -647,6 +689,23 @@ impl Vault {
         (self.device.is_bound(account), self.device.binding().map(str::to_owned))
     }
 
+    /// Turn passkey unlock on for this vault on this device (replacing an earlier
+    /// one): `prf` is the passkey's PRF output for [`quick::prf_salt`]. Check the
+    /// master password first.
+    pub fn enable_passkey(&mut self, credential_id: &[u8], prf: &[u8; 32], now_ms: u64) -> Result<()> {
+        self.usable()?;
+        let account = self.file.account();
+        quick::enroll_passkey(
+            &mut self.device,
+            account.account_id(),
+            account.account_key(),
+            account.header(),
+            credential_id,
+            prf,
+            now_ms,
+        )
+    }
+
     /// Turn quick unlock off for this vault on this device. Whether it was on.
     pub fn disable_quick(&mut self) -> Result<bool> {
         let account = *self.file.account().account_id();
@@ -752,6 +811,7 @@ impl Vault {
         // first so it never outlives the password it was set up under.
         let account = *self.file.account().account_id();
         quick::disable(&mut self.device, &account)?;
+        quick::disable_passkey(&mut self.device, &account)?;
         // From here a failure may leave the in-memory file half changed.
         self.poisoned = true;
         let sk = self.secret_key.as_ref().map(copy_key);

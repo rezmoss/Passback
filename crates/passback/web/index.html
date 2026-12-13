@@ -43,6 +43,7 @@
         <button type="submit" id="quick-go"></button>
       </form>
     </div>
+    <p><button type="button" id="passkey-unlock" hidden>Unlock with passkey</button></p>
     <p id="unlock-error" class="error"></p>
   </section>
 
@@ -90,6 +91,13 @@
       <tbody id="dash-sessions"></tbody>
     </table>
     <p class="muted">Paired browsers: <span id="dash-browsers"></span>. The kill switch above revokes every one, this one included.</p>
+    <h2>Passkey unlock</h2>
+    <p id="passkey-state" class="muted"></p>
+    <div class="buttons">
+      <button type="button" id="passkey-add">Set up passkey unlock</button>
+      <button type="button" id="passkey-remove" class="danger" hidden>Turn off</button>
+    </div>
+    <p id="passkey-error" class="error"></p>
   </section>
 </main>
 
