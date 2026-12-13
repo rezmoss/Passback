@@ -32,12 +32,28 @@ pub const PUBLIC_KEY_LEN: usize = MLKEM_PK + 32;
 pub const CIPHERTEXT_LEN: usize = MLKEM_CT + 32;
 const LABEL: &[u8; 6] = b"\\.//^\\";
 
-/// An X-Wing private key. Only the 32-byte seed needs to be stored.
+/// An X-Wing private key. Only the 32-byte seed is kept (in a locked slot); the
+/// ML-KEM and X25519 keys are expanded from it for each use and wiped after.
 pub struct KemSecretKey {
     seed: Key32,
-    dk: ml_kem::DecapsulationKey768,
-    x: XSecret,
     public: KemPublicKey,
+}
+
+/// Both private keys and the ML-KEM public key from a seed.
+fn expand(seed: &Key32) -> (ml_kem::DecapsulationKey768, ml_kem::EncapsulationKey768, XSecret) {
+    let mut expanded = Zeroizing::new([0u8; 96]);
+    let mut xof = Shake256::default();
+    xof.update(seed.expose());
+    xof.finalize_xof().read(&mut expanded[..]);
+
+    let mut mseed = Zeroizing::new([0u8; 64]);
+    mseed.copy_from_slice(&expanded[..64]);
+    let (dk, ek) = MlKem768::from_seed(&(*mseed).into());
+    let mut xs = [0u8; 32];
+    xs.copy_from_slice(&expanded[64..]);
+    let x = XSecret::from(xs);
+    zeroize::Zeroize::zeroize(&mut xs);
+    (dk, ek, x)
 }
 
 /// An X-Wing public key (`pk_M || pk_X`).
@@ -64,25 +80,11 @@ impl KemSecretKey {
 
     /// Rebuild from a stored seed.
     pub fn from_seed(seed: Key32) -> Self {
-        let mut expanded = Zeroizing::new([0u8; 96]);
-        let mut xof = Shake256::default();
-        xof.update(seed.expose());
-        xof.finalize_xof().read(&mut expanded[..]);
-
-        let mut mseed = Zeroizing::new([0u8; 64]);
-        mseed.copy_from_slice(&expanded[..64]);
-        let (dk, ek) = MlKem768::from_seed(&(*mseed).into());
-        let mut xs = [0u8; 32];
-        xs.copy_from_slice(&expanded[64..]);
-        let x = XSecret::from(xs);
-        zeroize::Zeroize::zeroize(&mut xs);
-
+        let (_, ek, x) = expand(&seed);
         let mut pk = ek.to_bytes().to_vec();
         pk.extend_from_slice(XPublic::from(&x).as_bytes());
         Self {
             seed,
-            dk,
-            x,
             public: KemPublicKey(pk),
         }
     }
@@ -104,9 +106,10 @@ impl KemSecretKey {
         }
         let ct_m = ml_kem::Ciphertext::<MlKem768>::try_from(&ct[..MLKEM_CT])
             .map_err(|_| Error::Malformed("kem ciphertext"))?;
-        let ss_m = Zeroizing::new(self.dk.decapsulate(&ct_m));
+        let (dk, _, x) = expand(&self.seed);
+        let ss_m = Zeroizing::new(dk.decapsulate(&ct_m));
         let ct_x: [u8; 32] = ct[MLKEM_CT..].try_into().expect("length checked");
-        let ss_x = self.x.diffie_hellman(&XPublic::from(ct_x));
+        let ss_x = x.diffie_hellman(&XPublic::from(ct_x));
         Ok(combine(&ss_m, ss_x.as_bytes(), &ct_x, self.public.x()))
     }
 }

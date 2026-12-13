@@ -267,6 +267,12 @@ impl VaultFile {
         Self::unlock_by(bytes, |header, mac| account.unlock_with(header, mac))
     }
 
+    /// [`VaultFile::unlock`] with the account key, unwrapped some other way than by the
+    /// factors (quick unlock). Checks exactly what `unlock` checks after it.
+    pub fn unlock_with_key(bytes: &[u8], ak: AccountKey) -> Result<Unlocked<'_>> {
+        Self::unlock_by(bytes, |header, mac| Account::open_with_key(header, mac, ak))
+    }
+
     fn unlock_by<'a>(
         bytes: &'a [u8],
         unlock: impl FnOnce(&[u8], &[u8; 32]) -> Result<Account>,

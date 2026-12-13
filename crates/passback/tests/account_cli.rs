@@ -400,3 +400,79 @@ fn a_backup_failure_after_a_password_change_never_hides_the_change() {
     );
     assert_eq!(code(&h.run(&["another new password"], &["list"])), 0);
 }
+
+/// The device-state file under `h` (holds `device_id`).
+#[cfg(debug_assertions)]
+fn device_file(h: &Home) -> std::path::PathBuf {
+    fn find(p: &std::path::Path) -> Option<std::path::PathBuf> {
+        for e in std::fs::read_dir(p).ok()? {
+            let path = e.ok()?.path();
+            if path.is_dir() {
+                if let Some(f) = find(&path) {
+                    return Some(f);
+                }
+            } else if std::fs::read_to_string(&path).is_ok_and(|t| t.contains("\"device_id\"")) {
+                return Some(path);
+            }
+        }
+        None
+    }
+    find(h.dir.path()).expect("device state")
+}
+
+/// `device bind` (software backend: debug builds only; the Secure Enclave itself is
+/// tested in `passback-vault`). What breaks without it: the bound Secret Key is
+/// still readable in device state, or device state copied to another machine
+/// still opens the vault, or the emergency kit doesn't get back in.
+#[cfg(debug_assertions)]
+#[test]
+fn device_bind_seals_the_secret_key_and_a_copy_elsewhere_needs_the_kit() {
+    let h = Home::new();
+    let sk = h.init(&[]);
+    let run = |lines: &[&str], args: &[&str]| {
+        let mut input = lines.join("\n");
+        input.push('\n');
+        h.cmd(args)
+            .arg("--password-stdin")
+            .env("PASSBACK_TEST_QUICK", "software")
+            .write_stdin(input)
+            .output()
+            .unwrap()
+    };
+    let st = run(&[PW], &["device", "status", "--json"]);
+    assert!(text(&st.stdout).contains("\"bound\": false"), "{}", text(&st.stderr));
+    assert_eq!(code(&run(&[PW], &["device", "bind"])), 0);
+    let st = run(&[PW], &["device", "status", "--json"]);
+    assert!(text(&st.stdout).contains("\"bound\": true"), "{}", text(&st.stdout));
+    let file = device_file(&h);
+    let stored = std::fs::read_to_string(&file).unwrap();
+    assert!(!stored.contains(&sk), "the Secret Key is still in the clear");
+    assert_eq!(
+        code(&run(&[PW], &["list"])),
+        0,
+        "a bound key still opens the vault here"
+    );
+
+    // Copied to another machine: its binding key doesn't open there.
+    let blob_at = stored.find("\"blob\": \"").unwrap() + 9;
+    let mut copied = stored.clone();
+    let c = if &copied[blob_at..blob_at + 1] == "0" { "1" } else { "0" };
+    copied.replace_range(blob_at..blob_at + 1, c);
+    std::fs::write(&file, &copied).unwrap();
+    let out = run(&[PW], &["list"]);
+    assert_eq!(code(&out), 3, "no Secret Key there: {}", text(&out.stderr));
+    let kit_dir = tempfile::tempdir().unwrap();
+    let kit = kit_dir.path().join("sk.txt");
+    std::fs::write(&kit, format!("{sk}\n")).unwrap();
+    let with_kit = |args: &[&str]| {
+        run(
+            &[PW],
+            &[args, &["--secret-key-file", kit.to_str().unwrap()][..]].concat(),
+        )
+    };
+    let out = with_kit(&["list"]);
+    assert_eq!(code(&out), 0, "{}", text(&out.stderr));
+    assert_eq!(code(&run(&[PW], &["list"])), 0, "this device knows the key again");
+    let st = run(&[PW], &["device", "status", "--json"]);
+    assert!(text(&st.stdout).contains("\"bound\": false"), "{}", text(&st.stdout));
+}

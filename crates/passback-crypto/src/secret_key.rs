@@ -8,6 +8,7 @@
 //! grouped by 4: `PB1-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX-XXXX`.
 
 use core::fmt;
+use passback_harden::LockedBytes;
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use crate::{Error, Result};
@@ -17,24 +18,34 @@ const PREFIX: &str = "PB1";
 const BODY: usize = 26;
 const CHECK: usize = 2;
 
-/// An account Secret Key.
-#[derive(Zeroize, ZeroizeOnDrop)]
-pub struct SecretKey([u8; 16]);
+/// An account Secret Key, kept in a locked slot like [`crate::Key32`].
+pub struct SecretKey(LockedBytes<16>);
+
+impl Zeroize for SecretKey {
+    fn zeroize(&mut self) {
+        self.0.get_mut().zeroize();
+    }
+}
+
+// `LockedBytes` wipes its slot on drop.
+impl ZeroizeOnDrop for SecretKey {}
 
 impl SecretKey {
     /// Generate a new random Secret Key.
     pub fn generate() -> Result<Self> {
-        Ok(Self(crate::rand::array()?))
+        let mut k = LockedBytes::zeroed();
+        crate::rand::fill(k.get_mut())?;
+        Ok(Self(k))
     }
 
     /// Raw bytes.
     pub fn expose(&self) -> &[u8; 16] {
-        &self.0
+        self.0.get()
     }
 
-    /// Build from raw bytes.
+    /// Build from raw bytes (the caller's array is wiped).
     pub fn from_bytes(b: [u8; 16]) -> Self {
-        Self(b)
+        Self(LockedBytes::from_array(b))
     }
 
     fn checksum(bytes: &[u8; 16]) -> u16 {
@@ -45,13 +56,13 @@ impl SecretKey {
     /// Text form for display and the emergency kit.
     pub fn to_display(&self) -> zeroize::Zeroizing<String> {
         // The whole key as one number: wiped when done, like `parse`'s.
-        let v = zeroize::Zeroizing::new(u128::from_be_bytes(self.0));
+        let v = zeroize::Zeroizing::new(u128::from_be_bytes(*self.0.get()));
         let mut chars = Vec::with_capacity(BODY + CHECK);
         for i in 0..BODY {
             let shift = 125 - 5 * i as u32;
             chars.push(ALPHABET[((*v >> shift) & 31) as usize]);
         }
-        let c = Self::checksum(&self.0);
+        let c = Self::checksum(self.0.get());
         chars.push(ALPHABET[(c >> 5) as usize & 31]);
         chars.push(ALPHABET[c as usize & 31]);
         // Sized up front: prefix, digits and one dash per group of 4. Never reallocates.
@@ -108,7 +119,7 @@ impl SecretKey {
         if Self::checksum(&bytes) != want {
             return Err(Error::SecretKeyFormat("checksum mismatch (typo?)"));
         }
-        Ok(Self(*bytes))
+        Ok(Self::from_bytes(*bytes))
     }
 }
 

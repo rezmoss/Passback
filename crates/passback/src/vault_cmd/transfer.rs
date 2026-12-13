@@ -25,7 +25,9 @@ pub struct ExportArgs {
     /// File to create (never overwritten).
     #[arg(long, value_name = "FILE")]
     out: PathBuf,
-    /// `pbv` (encrypted, default) or `json` (plaintext; needs --plaintext --i-understand).
+    /// `pbv` (encrypted, default), `kdbx` (a KeePass database, KDBX 4, its own
+    /// password; opens in KeePass and KeePassXC), or `json` (plaintext; needs
+    /// --plaintext --i-understand).
     #[arg(long, value_name = "FORMAT", default_value = "pbv")]
     format: String,
     /// Allow a plaintext export.
@@ -69,10 +71,18 @@ pub struct ImportArgs {
     /// File holding a .pbv export's Secret Key (PB1-...).
     #[arg(long, value_name = "FILE")]
     export_secret_key_file: Option<PathBuf>,
+    /// A KeePass database's key file (with `kdbx`). The database password is asked
+    /// for first; leave it empty if the database uses the key file alone.
+    #[arg(long, value_name = "FILE")]
+    kdbx_key_file: Option<PathBuf>,
 }
 
 fn json_export(a: &ExportArgs) -> bool {
     a.format.eq_ignore_ascii_case("json")
+}
+
+fn kdbx_export(a: &ExportArgs) -> bool {
+    a.format.eq_ignore_ascii_case("kdbx")
 }
 
 /// stdin lines `export` reads: the master password, plus the export password.
@@ -81,24 +91,70 @@ pub(super) fn export_lines(a: &ExportArgs) -> usize {
 }
 
 /// stdin lines `import` reads, `None` if none: a dry run opens no vault; a .pbv
-/// export needs its own password.
+/// export needs its own password (after the master password), a KeePass database
+/// its own (before it: the file is opened and checked first).
 pub(super) fn import_lines(a: &ImportArgs) -> Option<usize> {
-    let pbv = Format::parse(&a.format) == Some(Format::Passback);
-    match (a.dry_run, pbv) {
+    let own = matches!(Format::parse(&a.format), Some(Format::Passback | Format::Kdbx));
+    match (a.dry_run, own) {
         (true, false) => None,
         (true, true) => Some(1),
-        (false, pbv) => Some(1 + usize::from(pbv)),
+        (false, own) => Some(1 + usize::from(own)),
     }
 }
 
 fn import_failure(e: ImportError) -> Failure {
-    Failure::usage(e.to_string())
+    match e {
+        ImportError::WrongKey => Failure {
+            code: 3,
+            message: e.to_string(),
+            details: vec![],
+        },
+        e => Failure::usage(e.to_string()),
+    }
+}
+
+/// Open a KeePass database with its password (asked for here) and key file.
+fn read_kdbx(data: &[u8], key_file: Option<&std::path::Path>, input: &mut Input) -> Res<ImportSet> {
+    if !passback_vault::transfer::kdbx::is_kdbx(data) {
+        return Err(Failure::usage("not a KeePass database (.kdbx)"));
+    }
+    let kf = key_file
+        .map(|p| {
+            let f = super::open_user_file(p).map_err(|e| Failure::other(format!("cannot read the key file: {e}")))?;
+            read_bounded(f, 1 << 20, "the KeePass key file")
+        })
+        .transpose()?;
+    let password = input.secret("KeePass database password: ")?;
+    // With a key file, an empty password means the database has none.
+    let pw = (!(password.is_empty() && kf.is_some())).then_some(password.as_str());
+    let set = passback_vault::transfer::kdbx::read(
+        data,
+        passback_vault::transfer::kdbx::KdbxKey {
+            password: pw,
+            key_file: kf.as_deref().map(|k| k.as_slice()),
+        },
+    )
+    .map_err(import_failure)?;
+    // Whatever a reader built must be a valid item (see `Format::read`).
+    for (n, it) in set.items.iter().enumerate() {
+        it.item
+            .validate()
+            .map_err(|e| Failure::usage(format!("item {}: {e}", n + 1)))?;
+    }
+    set.check().map_err(import_failure)?;
+    Ok(set)
 }
 
 pub(super) fn export(a: ExportArgs, args: &VaultArgs, json_out: bool, input: &mut Input) -> Res<()> {
     let as_json = json_export(&a);
-    if !as_json && !a.format.eq_ignore_ascii_case("pbv") {
-        return Err(Failure::usage("--format is pbv or json"));
+    let as_kdbx = kdbx_export(&a);
+    if !as_json && !as_kdbx && !a.format.eq_ignore_ascii_case("pbv") {
+        return Err(Failure::usage("--format is pbv, kdbx or json"));
+    }
+    if as_kdbx && a.no_secret_key {
+        return Err(Failure::usage(
+            "a KeePass database has no Secret Key; --no-secret-key is for pbv",
+        ));
     }
     if as_json && !(a.plaintext && a.i_understand) {
         return Err(Failure::usage(
@@ -122,7 +178,11 @@ pub(super) fn export(a: ExportArgs, args: &VaultArgs, json_out: bool, input: &mu
             "--out exists; give a new file name (it is never overwritten)",
         ));
     }
-    let v = open(args, input)?;
+    let mut v = open(args, input)?;
+    // Everything at once, re-prompt items included, under a password of the
+    // exporter's choosing (or none): an unlocked session (daemon client, shell) gives
+    // the master password again first.
+    super::confirm_again(&mut v, args, input)?;
     let only = a.in_vault.as_deref().map(|n| v.vault_named(n)).transpose()?;
     let file = a.out.display().to_string();
     if as_json {
@@ -138,7 +198,11 @@ pub(super) fn export(a: ExportArgs, args: &VaultArgs, json_out: bool, input: &mu
         }
         return Ok(());
     }
-    let password = input.secret("Export password: ")?;
+    let password = input.secret(if as_kdbx {
+        "KeePass database password: "
+    } else {
+        "Export password: "
+    })?;
     if password.is_empty() {
         return Err(Failure::usage("the export password must not be empty"));
     }
@@ -151,6 +215,23 @@ pub(super) fn export(a: ExportArgs, args: &VaultArgs, json_out: bool, input: &mu
     let normalized = passback_crypto::kdf::normalize_password(&password);
     if strength::estimate(std::str::from_utf8(&normalized).unwrap_or_default(), &[]).is_weak() {
         note!("passback: warning: this export password is weak; anyone who gets the file can try to guess it");
+    }
+    if as_kdbx {
+        let (data, count) = v.export_kdbx(only, &password, kdf).map_err(|e| match e {
+            VaultError::Import(i) => Failure::other(i.to_string()),
+            e => e.into(),
+        })?;
+        write_new_file(&a.out, &data)?;
+        if json_out {
+            print_json(json!({"file": file, "items": count, "format": "kdbx"}))?;
+        } else {
+            say!("exported {count} item(s) to {} (KeePass KDBX 4)", line(&file));
+        }
+        note!(
+            "passback: the KeePass file holds every exported secret under this password alone (no Secret Key); \
+             trashed items, history and Passback-only settings are not in it"
+        );
+        return Ok(());
     }
     let (data, sk, count) = v.export_pbv(only, &password, !a.no_secret_key, kdf, now_ms())?;
     write_new_file(&a.out, &data)?;
@@ -183,10 +264,13 @@ pub(super) fn import(a: ImportArgs, args: &VaultArgs, json_out: bool, input: &mu
     if a.export_secret_key_file.is_some() && format != Format::Passback {
         return Err(Failure::usage("--export-secret-key-file is for a passback .pbv export"));
     }
+    if a.kdbx_key_file.is_some() && format != Format::Kdbx {
+        return Err(Failure::usage("--kdbx-key-file is for a KeePass database (kdbx)"));
+    }
     if a.file.as_os_str() == "-" {
         return Err(Failure::usage("import reads a file, not stdin"));
     }
-    let f = std::fs::File::open(&a.file).map_err(|e| Failure::other(format!("cannot read the file: {e}")))?;
+    let f = super::open_user_file(&a.file).map_err(|e| Failure::other(format!("cannot read the file: {e}")))?;
     // A .pbv export can be as large as a vault; other formats are parsed in memory.
     let limit = if format == Format::Passback {
         MAX_PBV_IMPORT
@@ -199,6 +283,8 @@ pub(super) fn import(a: ImportArgs, args: &VaultArgs, json_out: bool, input: &mu
     let parsed = if format == Format::Passback {
         pbv_needs(&data).map_err(|_| Failure::usage("not a Passback .pbv file"))?;
         None
+    } else if format == Format::Kdbx {
+        Some(read_kdbx(&data, a.kdbx_key_file.as_deref(), input)?)
     } else {
         let set = format.read(&data).map_err(import_failure)?;
         set.check().map_err(import_failure)?;
@@ -215,7 +301,7 @@ pub(super) fn import(a: ImportArgs, args: &VaultArgs, json_out: bool, input: &mu
         let sk = if needs_sk {
             Some(match &a.export_secret_key_file {
                 Some(p) => {
-                    let f = std::fs::File::open(p)
+                    let f = super::open_user_file(p)
                         .map_err(|e| Failure::other(format!("cannot read the Secret Key file: {e}")))?;
                     let text = super::utf8(read_bounded(f, 4096, "the Secret Key file")?, "the Secret Key file")?;
                     SecretKey::parse(text.trim()).map_err(|_| bad_secret_key())?
@@ -311,7 +397,7 @@ fn report(
 }
 
 pub(super) fn merge(file: &std::path::Path, args: &VaultArgs, json_out: bool, input: &mut Input) -> Res<()> {
-    let f = std::fs::File::open(file).map_err(|e| Failure::other(format!("cannot read the file: {e}")))?;
+    let f = super::open_user_file(file).map_err(|e| Failure::other(format!("cannot read the file: {e}")))?;
     let other = read_bounded(f, passback_format::file::MAX_BODY as u64 + (1 << 20), "the other copy")?;
     passback_format::file::peek(&other).map_err(|_| Failure::usage("that file isn't a Passback vault"))?;
     let mut v = open(args, input)?;

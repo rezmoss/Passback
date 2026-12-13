@@ -3,7 +3,7 @@
 #   scripts/smoke.sh <path-to-binary> <rust-target> <expected-version>
 # Fails (non-zero) if the binary doesn't start, its self-tests fail, it reports the
 # wrong version/target/features, network code is present, required hardening is
-# missing, or a basic vault journey (init, add, get, generate, one-time code, search, reference, attachment, reports, import, export, backups, password change, emergency kit, wrong password) fails. All comparisons run inside jq so Windows CRLF output can't break them.
+# missing, or a basic vault journey (init, add, get, generate, one-time code, search, reference, attachment, reports, import, export (pbv, kdbx), backups, password change, emergency kit, audit log, daemon, web UI and its Host check, wrong password) fails. All comparisons run inside jq so Windows CRLF output can't break them.
 set -euo pipefail
 bin=$1 target=$2 version=$3
 chmod +x "$bin" 2>/dev/null || true
@@ -18,7 +18,7 @@ check() { # check <json> <jq filter> <message> [--arg name value]...
 v=$("$bin" version --json)
 check "$v" '.version == $v' "version is not $version" --arg v "$version"
 check "$v" '.target == $t' "target is not $target" --arg t "$target"
-check "$v" '.features == ["cli"]' "default features changed"
+check "$v" '.features == ["cli", "daemon", "web-ui"]' "default features changed"
 
 s=$("$bin" security --json)
 check "$s" '.selftest == "passed"' "self-test not passed"
@@ -37,7 +37,8 @@ done
 # A real vault journey: create, add a secret, read it back, refuse a wrong password.
 # Everything lives in a throwaway home; native paths on Windows (Git Bash).
 work=$(mktemp -d)
-trap 'rm -rf "$work"' EXIT
+# A failed check exits early: stop the daemon it may have started, then clean up.
+trap '[ -n "${w:-}" ] && "$bin" daemon stop --vault "$w/data/vault.pbv" >/dev/null 2>&1 || true; rm -rf "$work"' EXIT
 native() { if command -v cygpath >/dev/null 2>&1; then cygpath -w "$1"; else printf '%s' "$1"; fi; }
 w=$(native "$work")
 export HOME="$w" USERPROFILE="$w" XDG_DATA_HOME="$w/data" XDG_STATE_HOME="$w/state" \
@@ -91,6 +92,11 @@ check "$exp" '.items >= 3 and (.secret_key | startswith("PB1-"))' "export failed
 printf '%s' "$(printf '%s' "$exp" | jq -r .secret_key)" > "$work/export.sk"
 dry=$("$bin" import passback "$w/out.pbv" --dry-run --password-stdin --export-secret-key-file "$w/export.sk" --json <<< 'export-pw')
 check "$dry" '.count >= 3' "export did not open with its own password and Secret Key"
+# A KeePass database (KDBX 4) that reads back with its own password.
+kx=$(printf 'smoke-pw\nkdbx-pw\n' | pb export --format kdbx --out "$w/out.kdbx" --kdf-memory-mib 64 --kdf-iterations 2 --kdf-parallelism 1 --json)
+check "$kx" '.format == "kdbx" and .items >= 1' "KDBX export"
+kd=$("$bin" import kdbx "$w/out.kdbx" --dry-run --password-stdin --json --vault "$w/data/vault.pbv" <<< 'kdbx-pw')
+check "$kd" '.count >= 1' "KDBX import of our own export"
 # Backups are made after every change; a password change retires the old password;
 # restoring a backup keeps the new one; the emergency kit holds the Secret Key.
 bl=$("$bin" backup list --vault "$w/data/vault.pbv" --json)
@@ -111,6 +117,35 @@ got=$(printf 'smoke-pw-2\n' | pb get Smoke --field password | tr -d '\r')
 printf 'smoke-pw-2\n' | pb emergency-kit --out "$w/kit.txt" --json >/dev/null || { echo "FAIL: emergency-kit"; exit 1; }
 sk=$(printf 'smoke-pw-2\n' | pb secret-key show --json)
 grep -q "$(printf '%s' "$sk" | jq -r .secret_key)" "$work/kit.txt" || { echo "FAIL: kit lacks the Secret Key"; exit 1; }
+# The audit log verifies and holds the reveal from above.
+aud=$(printf 'smoke-pw-2\n' | pb audit show --json)
+check "$aud" '.verified and ([.log[] | select(.action == "reveal")] | length >= 1)' "audit log"
+# The daemon (Unix): commands run there once it serves the vault; the kill switch
+# locks it; stop ends it.
+case "$target" in
+  *-windows-*) ;;
+  *)
+    "$bin" serve --vault "$w/data/vault.pbv" 2>/dev/null || { echo "FAIL: serve"; exit 1; }
+    got=$(printf 'smoke-pw-2\n' | pb get Smoke --field password | tr -d '\r')
+    [ "$got" = "PB-SMOKE-secret" ] || { echo "FAIL: get through the daemon"; exit 1; }
+    st=$("$bin" daemon status --json --vault "$w/data/vault.pbv")
+    check "$st" '.running and .unlocked' "daemon status"
+    # The web UI: a one-time link; the page is served, the API refuses a stranger.
+    ui=$(printf 'smoke-pw-2\n' | pb ui --no-open --json)
+    check "$ui" '.url | test("^http://localhost:[0-9]+/#code=[0-9a-f]{64}$")' "ui link"
+    base=$(printf '%s' "$ui" | jq -r '.url | sub("/#code=.*$"; "")')
+    [ "$(curl -s -o /dev/null -w '%{http_code}' "$base/")" = 200 ] || { echo "FAIL: web page"; exit 1; }
+    [ "$(curl -s -o /dev/null -w '%{http_code}' "$base/api/items")" = 401 ] || { echo "FAIL: web API without pairing"; exit 1; }
+    # Another Host name (DNS rebinding) or the bare address: refused.
+    port=${base##*:}
+    [ "$(curl -s -o /dev/null -w '%{http_code}' -H "Host: evil.example:$port" "$base/")" = 421 ] || { echo "FAIL: web UI served another Host"; exit 1; }
+    [ "$(curl -s -o /dev/null -w '%{http_code}' -H "Host: 127.0.0.1:$port" "$base/")" = 421 ] || { echo "FAIL: web UI served the address Host"; exit 1; }
+    "$bin" kill --vault "$w/data/vault.pbv" >/dev/null || { echo "FAIL: kill"; exit 1; }
+    st=$("$bin" daemon status --json --vault "$w/data/vault.pbv")
+    check "$st" '.running and (.unlocked | not) and .killed' "kill switch"
+    "$bin" daemon stop --vault "$w/data/vault.pbv" >/dev/null || { echo "FAIL: daemon stop"; exit 1; }
+    ;;
+esac
 set +e
 printf 'wrong-pw\n' | pb list >/dev/null 2>&1
 rc=$?

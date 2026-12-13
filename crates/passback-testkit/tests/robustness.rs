@@ -137,3 +137,12 @@ fn pwned_file_oracle_respects_the_line_limit() {
     data.extend_from_slice(format!("{}:{}1\n", "F".repeat(40), "0".repeat(30)).as_bytes());
     exercise(Surface::PwnedFile, &data);
 }
+
+/// What breaks without it: a fuzz seed's selector byte (`surface as u8`) picks
+/// another decoder than the one it was written for.
+#[test]
+fn every_selector_byte_picks_its_own_surface() {
+    for s in Surface::ALL {
+        assert_eq!(Surface::from_byte(s as u8), s, "{s:?}");
+    }
+}

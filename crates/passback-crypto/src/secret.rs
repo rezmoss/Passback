@@ -1,27 +1,34 @@
 //! Secret byte containers.
 
 use core::fmt;
+use passback_harden::LockedBytes;
 use subtle::ConstantTimeEq;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
-/// A 256-bit secret key. Heap allocated so moves don't leave copies on the stack,
-/// zeroized on drop, never printed.
-#[derive(Zeroize, ZeroizeOnDrop)]
-pub struct Key32(Box<[u8; 32]>);
+/// A 256-bit secret key. Kept in a locked, guarded slot (never swapped, not in core
+/// dumps; moves copy only the handle), wiped on drop, never printed.
+pub struct Key32(LockedBytes<32>);
+
+impl Zeroize for Key32 {
+    fn zeroize(&mut self) {
+        self.0.get_mut().zeroize();
+    }
+}
+
+// `LockedBytes` wipes its slot on drop.
+impl ZeroizeOnDrop for Key32 {}
 
 impl Key32 {
     /// Generate a fresh random key.
     pub fn generate() -> crate::Result<Self> {
-        let mut k = Box::new([0u8; 32]);
-        crate::rand::fill(&mut k[..])?;
+        let mut k = LockedBytes::zeroed();
+        crate::rand::fill(&mut k.get_mut()[..])?;
         Ok(Self(k))
     }
 
     /// Take ownership of key bytes. The caller's copy is zeroized.
-    pub fn from_bytes(mut bytes: [u8; 32]) -> Self {
-        let k = Box::new(bytes);
-        bytes.zeroize();
-        Self(k)
+    pub fn from_bytes(bytes: [u8; 32]) -> Self {
+        Self(LockedBytes::from_array(bytes))
     }
 
     /// Build from a slice of exactly 32 bytes.
@@ -32,18 +39,18 @@ impl Key32 {
 
     /// Borrow the raw key bytes. Keep the borrow short.
     pub fn expose(&self) -> &[u8; 32] {
-        &self.0
+        self.0.get()
     }
 
     /// Copy into a zeroizing buffer, for serialization into an encrypted envelope.
     pub fn to_zeroizing(&self) -> Zeroizing<Vec<u8>> {
-        Zeroizing::new(self.0.to_vec())
+        Zeroizing::new(self.0.get().to_vec())
     }
 }
 
 impl ConstantTimeEq for Key32 {
     fn ct_eq(&self, other: &Self) -> subtle::Choice {
-        self.0.ct_eq(&*other.0)
+        self.0.get().ct_eq(other.0.get())
     }
 }
 

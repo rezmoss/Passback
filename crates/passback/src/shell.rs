@@ -17,59 +17,16 @@
 use std::{
     io::{BufRead, IsTerminal, Read, Write},
     process::ExitCode,
-    sync::{Mutex, MutexGuard, PoisonError},
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use clap::Parser;
-use passback_vault::Vault;
 
-use crate::{Cli, Cmd, vault_cmd};
-
-struct Session {
-    vault: Option<Vault>,
-    used: Instant,
-    lock_after: Duration,
-}
-
-/// `None` outside a shell.
-static SESSION: Mutex<Option<Session>> = Mutex::new(None);
-
-fn session() -> MutexGuard<'static, Option<Session>> {
-    SESSION.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
-/// The shell's unlocked vault, taken out for one command (`None` outside a shell, or
-/// when it is locked).
-pub(crate) fn take() -> Option<Vault> {
-    session().as_mut().and_then(|s| s.vault.take())
-}
-
-/// Give a command's vault back to the shell (outside a shell: lock it now).
-pub(crate) fn give_back(v: Vault) {
-    let mut g = session();
-    match g.as_mut() {
-        Some(s) => {
-            s.vault = Some(v);
-            s.used = Instant::now();
-        }
-        None => {
-            drop(g);
-            drop(v);
-        }
-    }
-}
-
-/// Lock now (the vault is dropped under the session mutex, see [`watch`]). True if
-/// it was unlocked.
-fn lock_now() -> bool {
-    let mut g = session();
-    let was = g.as_ref().is_some_and(|s| s.vault.is_some());
-    if let Some(s) = g.as_mut() {
-        s.vault = None;
-    }
-    was
-}
+use crate::{
+    Cli, Cmd,
+    held::{self, Holder},
+    vault_cmd,
+};
 
 /// Longest command line accepted.
 const MAX_LINE: u64 = 64 * 1024;
@@ -145,12 +102,9 @@ pub(crate) fn run(args: vault_cmd::VaultArgs, lock_after: Duration, hardening: &
         Ok(v) => v,
         Err(f) => return crate::report_failure(&f),
     };
-    *session() = Some(Session {
-        vault: Some(vault),
-        used: Instant::now(),
-        lock_after,
-    });
-    std::thread::spawn(watch);
+    held::install(Holder::Shell, lock_after);
+    held::hold(vault);
+    std::thread::spawn(|| held::watch(|after| note!("\npassback: locked after {} s without use", after.as_secs())));
     note!(
         "passback: unlocked; locks after {} s without use. `help` lists what you can type, `exit` leaves",
         lock_after.as_secs()
@@ -160,7 +114,7 @@ pub(crate) fn run(args: vault_cmd::VaultArgs, lock_after: Duration, hardening: &
     loop {
         {
             let mut err = std::io::stderr().lock();
-            let locked = session().as_ref().is_none_or(|s| s.vault.is_none());
+            let locked = !held::unlocked();
             let _ = write!(err, "{}", if locked { "passback (locked)> " } else { "passback> " });
             let _ = err.flush();
         }
@@ -198,7 +152,7 @@ pub(crate) fn run(args: vault_cmd::VaultArgs, lock_after: Duration, hardening: &
                 continue;
             }
             Some("lock") if words.len() == 1 => {
-                lock_now();
+                held::lock_now("manual", "shell");
                 note!("passback: locked");
                 continue;
             }
@@ -231,7 +185,7 @@ pub(crate) fn run(args: vault_cmd::VaultArgs, lock_after: Duration, hardening: &
                 }
                 // These take the vault's lock themselves.
                 c if vault_cmd::needs_own_lock(c) => {
-                    lock_now();
+                    held::lock_now("before a command that locks the vault itself", "shell");
                 }
                 _ => {}
             }
@@ -243,26 +197,9 @@ pub(crate) fn run(args: vault_cmd::VaultArgs, lock_after: Duration, hardening: &
         let _ = crate::execute(cli, hardening);
     }
     // Lock, and stop the watcher.
-    let _ = session().take();
+    held::lock_now("exit", "shell");
+    held::uninstall();
     ExitCode::SUCCESS
-}
-
-/// Lock the shell's vault once it has gone unused for the idle time.
-fn watch() {
-    loop {
-        std::thread::sleep(Duration::from_millis(200));
-        let mut g = session();
-        let Some(s) = g.as_mut() else { return };
-        if s.vault.is_some() && s.used.elapsed() >= s.lock_after {
-            let secs = s.lock_after.as_secs();
-            // Dropped while the session is still held: a command waits until the keys
-            // are wiped and the vault's file lock is released, instead of finding the
-            // slot empty while the lock is still taken (a spurious "in use").
-            s.vault = None;
-            drop(g);
-            note!("\npassback: locked after {secs} s without use");
-        }
-    }
 }
 
 #[cfg(test)]

@@ -9,8 +9,9 @@ use serde::Serialize;
 /// turn into a panic and change the exit code a script relies on.
 macro_rules! note {
     ($($t:tt)*) => {{
-        use std::io::Write as _;
-        let _ = writeln!(std::io::stderr(), $($t)*);
+        let mut text = format!($($t)*);
+        text.push('\n');
+        let _ = crate::io::err(text.as_bytes());
     }};
 }
 
@@ -20,8 +21,12 @@ macro_rules! note {
 static ALLOC: passback_harden::alloc::ZeroizeOnFree = passback_harden::alloc::ZeroizeOnFree::system();
 
 mod build_info;
+mod daemon;
+mod held;
+mod io;
 mod shell;
 mod vault_cmd;
+mod web;
 
 #[derive(Parser)]
 #[command(
@@ -34,6 +39,9 @@ struct Cli {
     /// Machine-readable JSON output.
     #[arg(long, global = true)]
     json: bool,
+    /// Run here even if a daemon (`passback serve`) serves this vault.
+    #[arg(long, global = true)]
+    no_daemon: bool,
     #[command(flatten)]
     vault: vault_cmd::VaultArgs,
     #[command(subcommand)]
@@ -59,6 +67,25 @@ enum Cmd {
         #[arg(long, value_name = "SECONDS", default_value_t = 300, value_parser = clap::value_parser!(u64).range(1..=86_400))]
         lock_after: u64,
     },
+    /// Keep the vault unlocked in a background service and run vault commands there,
+    /// so a terminal unlocks once. Each terminal session is approved with the master
+    /// password first. Locks after a while without use (default 10 minutes).
+    Serve {
+        /// Lock after this many seconds without use (1 to 86400).
+        #[arg(long, value_name = "SECONDS", default_value_t = 600, value_parser = clap::value_parser!(u64).range(1..=86_400))]
+        lock_after: u64,
+        /// Stay in the foreground (default: start in the background and return).
+        #[arg(long)]
+        foreground: bool,
+    },
+    /// Lock the daemon's vault now and revoke every approved terminal session.
+    Lock,
+    /// Kill switch: lock everything and revoke every approval at once. If the daemon
+    /// doesn't answer, it is stopped.
+    Kill,
+    /// The background service.
+    #[command(subcommand)]
+    Daemon(DaemonCmd),
     /// Measure Argon2id on this machine and suggest parameters.
     BenchKdf {
         /// Memory in MiB.
@@ -68,6 +95,15 @@ enum Cmd {
         #[arg(long, default_value_t = 1000)]
         target_ms: u64,
     },
+}
+
+/// `daemon` subcommands.
+#[derive(Subcommand)]
+enum DaemonCmd {
+    /// Whether a daemon runs, which vault it serves, and its approved sessions.
+    Status,
+    /// Stop the daemon (locks first).
+    Stop,
 }
 
 /// Print `value` as JSON or, through `human`, as text. Written in one go; if stdout
@@ -146,8 +182,34 @@ fn run(cli: Cli, hardening: passback_harden::Report, selftest: fn() -> passback_
         note!("passback: {e}. This binary is not safe to use.");
         return ExitCode::from(70);
     }
-    if let Cmd::Shell { lock_after } = cli.cmd {
-        return shell::run(cli.vault, std::time::Duration::from_secs(lock_after), &hardening);
+    match cli.cmd {
+        Cmd::Shell { lock_after } => {
+            return shell::run(cli.vault, std::time::Duration::from_secs(lock_after), &hardening);
+        }
+        Cmd::Serve { lock_after, foreground } => {
+            return daemon::serve(
+                &cli.vault,
+                std::time::Duration::from_secs(lock_after),
+                foreground,
+                &hardening,
+            );
+        }
+        Cmd::Lock => return daemon::control(daemon::Control::Lock, &cli.vault, cli.json),
+        Cmd::Kill => return daemon::control(daemon::Control::Kill, &cli.vault, cli.json),
+        Cmd::Daemon(DaemonCmd::Status) => return daemon::control(daemon::Control::Status, &cli.vault, cli.json),
+        Cmd::Daemon(DaemonCmd::Stop) => return daemon::control(daemon::Control::Stop, &cli.vault, cli.json),
+        _ => {}
+    }
+    if let Cmd::Vault(c) = &cli.cmd
+        && let vault_cmd::VaultCmd::Ui { no_open } = c.as_ref()
+    {
+        let no_open = *no_open;
+        return daemon::ui(&cli, no_open);
+    }
+    if !cli.no_daemon
+        && let Some(code) = daemon::forward(&cli)
+    {
+        return ExitCode::from(code);
     }
     execute(cli, &hardening)
 }
@@ -165,11 +227,17 @@ fn report_failure(f: &vault_cmd::Failure) -> ExitCode {
 
 /// Run one command (from the command line, or a line typed in `shell`).
 fn execute(cli: Cli, hardening: &passback_harden::Report) -> ExitCode {
+    ExitCode::from(execute_code(cli, hardening))
+}
+
+/// [`execute`], with the exit code as a number (the daemon sends it to the client).
+fn execute_code(cli: Cli, hardening: &passback_harden::Report) -> u8 {
     match cli.cmd {
-        Cmd::Shell { .. } => return ExitCode::from(2),
+        Cmd::Shell { .. } | Cmd::Serve { .. } | Cmd::Lock | Cmd::Kill | Cmd::Daemon(_) => return 2,
         Cmd::Vault(cmd) => {
             if let Err(f) = vault_cmd::run(*cmd, &cli.vault, cli.json) {
-                return report_failure(&f);
+                report_failure(&f);
+                return f.code;
             }
         }
         Cmd::Version => {
@@ -244,7 +312,7 @@ fn execute(cli: Cli, hardening: &passback_harden::Report) -> ExitCode {
             }),
             Err(e) => {
                 note!("passback: cannot read own executable: {e}");
-                return ExitCode::FAILURE;
+                return 1;
             }
         },
         Cmd::BenchKdf { memory_mib, target_ms } => {
@@ -264,12 +332,12 @@ fn execute(cli: Cli, hardening: &passback_harden::Report) -> ExitCode {
                 }
                 Err(e) => {
                     note!("passback: {e}");
-                    return ExitCode::FAILURE;
+                    return 1;
                 }
             }
         }
     }
-    ExitCode::SUCCESS
+    0
 }
 
 #[cfg(test)]

@@ -152,6 +152,7 @@ pub fn merge_items(base: Option<&Item>, ours: &Item, theirs: &Item) -> (Item, bo
     out.expires = scalar!(expires);
     out.trashed_at = scalar!(trashed_at);
     out.archived = scalar!(archived);
+    out.reprompt = scalar!(reprompt);
     out.extra = scalar!(extra);
     // Sets: each member kept or dropped on its own (a boolean three-way never conflicts).
     // Hash sets for membership: linear however many members.
@@ -172,6 +173,7 @@ pub fn merge_items(base: Option<&Item>, ours: &Item, theirs: &Item) -> (Item, bo
     };
     out.tags = set(&b.tags, &ours.tags, &theirs.tags);
     out.exclude = set(&b.exclude, &ours.exclude, &theirs.exclude);
+    out.links = set(&b.links, &ours.links, &theirs.links);
     // HOTP counter records: a counter that differs takes the larger value.
     let counters = matches!(&ours.kind, ItemType::Other(t) if t == HOTP_COUNTERS);
     let max_counter = move |o: &Field, t: &Field| -> Option<Field> {
@@ -2136,6 +2138,26 @@ mod tests {
         );
         assert_eq!(m.tags, ["mine", "theirs"]);
         assert_eq!(m.updated, 3);
+    }
+
+    #[test]
+    fn links_merge_as_a_set_and_reprompt_like_other_flags() {
+        let (l1, l2, l3) = ("11".repeat(16), "22".repeat(16), "33".repeat(16));
+        let mut b = item(&[("a", "1")], 1);
+        b.links = vec![l1.clone(), l2.clone()];
+        let mut o = item(&[("a", "1")], 2);
+        o.links = vec![l1.clone(), l2.clone(), l3.clone()]; // added l3
+        o.reprompt = true;
+        let mut t = item(&[("a", "1")], 3);
+        t.links = vec![l2.clone()]; // removed l1
+        let (m, conflict) = merge_items(Some(&b), &o, &t);
+        assert!(!conflict);
+        assert_eq!(
+            m.links,
+            [l2, l3],
+            "one side's addition and the other's removal both kept"
+        );
+        assert!(m.reprompt, "turned on one side, untouched on the other");
     }
 
     #[test]

@@ -175,7 +175,18 @@ impl Account {
         if header.account_id() != self.account_id() {
             return Err(FormatError::OtherAccount);
         }
-        let ak = self.ak.duplicate();
+        Self::with_key(header, header_bytes, mac, self.ak.duplicate())
+    }
+
+    /// Open a header with its account key, unwrapped some other way than by the
+    /// factors (quick unlock on this device). Checks what [`Account::unlock`] checks
+    /// after the unlock key: a key that isn't this account's fails the header MAC.
+    pub fn open_with_key(header_bytes: &[u8], mac: &[u8; 32], ak: AccountKey) -> Result<Self> {
+        let header = Header::decode(header_bytes)?;
+        Self::with_key(header, header_bytes, mac, ak)
+    }
+
+    fn with_key(header: Header, header_bytes: &[u8], mac: &[u8; 32], ak: AccountKey) -> Result<Self> {
         if !bool::from(header_mac(&ak, header_bytes).ct_eq(mac)) {
             return Err(FormatError::HeaderTampered);
         }

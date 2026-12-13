@@ -31,6 +31,9 @@ pub struct Resolved {
     pub value: Zeroizing<String>,
     /// True if any part came from a secret.
     pub secret: bool,
+    /// True if any part came from an item that asks for the master password again
+    /// (re-prompt follows a value through references).
+    pub reprompt: bool,
 }
 
 /// Why a reference couldn't be resolved. Never contains a value: the target is
@@ -132,6 +135,7 @@ struct Walk<'a> {
     vault: &'a Vault,
     resolved: usize,
     secret: bool,
+    reprompt: bool,
 }
 
 fn push_bounded(out: &mut Zeroizing<String>, s: &str) -> Result<()> {
@@ -171,6 +175,7 @@ impl Walk<'_> {
             let item = self.vault.by_id(&id)?.ok_or_else(|| fail(None, "no such item"))?.item;
             let (raw, secret) = part(&item, field).ok_or_else(|| fail(Some(hex::encode(id)), "no such field"))?;
             self.secret |= secret;
+            self.reprompt |= item.reprompt;
             stack.push((id, field.to_owned()));
             let inner = self.expand(&raw, stack)?;
             stack.pop();
@@ -227,11 +232,13 @@ impl Vault {
             vault: self,
             resolved: 0,
             secret: item.is_secret(field),
+            reprompt: false,
         };
         if !has_refs(&field.value) {
             return Ok(Resolved {
                 value: field.value.clone(),
                 secret: walk.secret,
+                reprompt: false,
             });
         }
         let mut stack = vec![(*id, field.id.clone())];
@@ -239,6 +246,24 @@ impl Vault {
         Ok(Resolved {
             value,
             secret: walk.secret,
+            reprompt: walk.reprompt,
         })
+    }
+
+    /// Whether showing `item` (id `id`) needs the master password again: it asks for
+    /// it itself, or one of its fields takes a value from an item that does. A
+    /// reference that doesn't resolve counts as needing it (it fails closed when read
+    /// anyway).
+    pub fn needs_reprompt(&self, id: &[u8; 16], item: &Item) -> Result<bool> {
+        if item.reprompt {
+            return Ok(true);
+        }
+        for f in item.fields.iter().filter(|f| has_refs(&f.value)) {
+            match self.resolve(id, item, f) {
+                Ok(r) if !r.reprompt => {}
+                _ => return Ok(true),
+            }
+        }
+        Ok(false)
     }
 }

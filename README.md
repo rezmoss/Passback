@@ -6,9 +6,11 @@ self-hosted sync server.
 
 > Status: early development. The command-line password manager is complete: items,
 > history, generators, one-time codes, search, cross-references, named vaults,
-> templates, attachments, security reports, import, export, merge, backups, an
-> interactive shell and password changes. The local service with a web UI comes
-> next. Not audited, so not ready for real secrets yet.
+> templates, attachments, security reports, import, export (also KeePass `.kdbx`),
+> merge, backups, an interactive shell and password changes. The local service is
+> here too: a daemon with per-terminal approval, an embedded web UI, a tamper-evident
+> audit log, a kill switch, and quick unlock (Touch ID or PIN on Macs, passkeys in
+> the web UI). Windows Hello comes next. Not audited, so not ready for real secrets yet.
 
 ## Why I'm building this
 
@@ -77,7 +79,8 @@ release) a way for scripts and AI agents to use a secret without ever seeing it.
 - **Post-quantum from day one:** X-Wing (ML-KEM-768 + X25519) for sharing, and Ed25519 + ML-DSA-65 signatures where both must verify.
 - **Tamper-evident vaults:** every change is a signed, hash-chained commit with a Merkle root. A sync server can't alter, drop, hide or roll back items without detection.
 - **Committing AEAD:** XChaCha20-Poly1305 with key commitment; every ciphertext is bound to its purpose, vault, item and version.
-- **Hardened process:** no core dumps, anti-debugger, locked and guarded secret memory, self-tests at every start.
+- **Hardened process:** no core dumps, anti-debugger, keys in locked and guarded memory, self-tests at every start.
+- **Audit log from day one:** every access on a device is written to an encrypted, hash-chained, signed log; a log that was edited or cut short stops the vault from opening until you look.
 - **No network unless you enable it:** the default binary links no networking code, and there is no telemetry.
 - **Verifiable releases:** reproducible builds, Sigstore signatures, SLSA provenance and an SBOM.
 
@@ -93,21 +96,27 @@ cargo build --release -p passback
 | Command | Purpose |
 |---|---|
 | `passback init` | Create a vault (shows the Secret Key once) |
-| `passback add` / `get` / `edit` / `rm` / `restore` / `purge` | Work with items; secrets are read from the terminal or stdin, never from arguments |
+| `passback add` / `get` / `edit` / `rm` / `restore` / `purge` | Work with items; secrets are read from the terminal or stdin, never from arguments. `--reprompt` makes an item ask for the master password again before showing secrets; `--link` relates items; `get --field F --qr` / `--large` shows a value as a QR code or in large type |
 | `passback list` / `search` | Find items; secret values are never searched |
 | `passback folders` / `tags` / `vault` / `mv` | Organize items; several named vaults in one file |
 | `passback attach` / `attachment` / `detach` | Encrypted file attachments (up to 25 MiB each) |
 | `passback history` | Past versions of an item; restore one |
+| `passback duplicates` / `merge-items` | Find items saved twice (same site or title, same username) and merge one into the other |
 | `passback generate` / `strength` | Passwords, passphrases, usernames; strength estimate |
 | `passback totp` | Current one-time code (TOTP, HOTP, Steam) |
 | `passback report health` / `expiry` / `breach` | Weak, reused and old passwords; expiring items; passwords in a downloaded Pwned Passwords file (checked offline) |
-| `passback import` | Import from Bitwarden, 1Password (.1pux), KeePass (XML, KeePassXC CSV), Proton Pass, LastPass, Chrome, Firefox, any CSV, or a Passback export; all items in one change or none |
-| `passback export` | Encrypted `.pbv` export with its own password and Secret Key; plaintext JSON only on explicit request |
+| `passback import` | Import from Bitwarden, 1Password (.1pux), KeePass (`.kdbx` 3.1/4.x with password and/or key file, XML, KeePassXC CSV), Proton Pass, LastPass, Chrome, Firefox, any CSV, or a Passback export; all items in one change or none |
+| `passback export` | Encrypted `.pbv` export with its own password and Secret Key; a KeePass `.kdbx` (KDBX 4) that opens in KeePass and KeePassXC; plaintext JSON only on explicit request |
 | `passback merge` | Merge another copy of the vault file changed on another device (field-level, conflicts kept in history) |
 | `passback shell` | Unlock once and run many commands; locks again after a while without use |
+| `passback ui` | Open the web UI in your browser, paired with a one-time link (starts the daemon if needed): search, add, edit, history, trash, reveal and copy, QR codes and large type, one-time codes, attachments, reports and duplicates, the audit log and who has access, with lock and kill switch buttons |
+| `passback serve` / `lock` / `kill` / `daemon status` / `daemon stop` | A background service that keeps the vault unlocked for your user (a local socket or named pipe only your user can use); every terminal session is approved with the master password first; `kill` locks everything and revokes every approval at once |
+| `passback device bind` / `status` / `reset` | Seal this Mac's copy of the Secret Key to its Secure Enclave, so a copy of the device state doesn't carry it elsewhere; trust the vault as it is after a restore elsewhere |
 | `passback backup list` / `create` / `restore` / `delete` | Backups of the vault file, made automatically after every change; restoring one keeps your current password |
 | `passback change-password` / `kdf upgrade` | New master password, or stronger Argon2id parameters; local backups follow |
 | `passback secret-key show` / `emergency-kit` | Your Secret Key, and a page to print and keep offline for opening the vault on a new device |
+| `passback quick-unlock on` / `off` / `status` | Touch ID or a PIN instead of the master password on this Mac, for 14 days (the key stays in the Secure Enclave; a password change, the kill switch or 5 wrong PINs turn it off). In the web UI, a passkey with the PRF extension (security key, iCloud Keychain, Android) can do the same, on any OS |
+| `passback audit show` / `reset` | This device's audit log of the vault: every unlock (failed ones too), view, reveal and change, encrypted, hash-chained and signed |
 | `passback device reset` | Trust the vault as it is now on this device, after a backup was restored on purpose elsewhere |
 | `passback version` | Version, target, compiled-in features |
 | `passback selftest` | Run the cryptographic self-tests |
@@ -115,7 +124,8 @@ cargo build --release -p passback
 | `passback self-hash` | SHA-256 of the executable, for checking against release checksums |
 | `passback bench-kdf` | Calibrate Argon2id for this machine |
 
-Add `--json` to any command for machine-readable output.
+Add `--json` to any command for machine-readable output. While `passback serve`
+runs, vault commands for its vault run there; `--no-daemon` runs one here instead.
 
 **Portable mode:** put an empty file named `passback.portable` next to the binary, and
 the vault, its device state and backups live in `data/` beside it (a USB stick, say).
@@ -156,7 +166,9 @@ installed binary.
 XChaCha20-Poly1305, X-Wing, RFC 4226, RFC 6238), pinned vectors, property and tamper tests.
 `fuzz/` holds libFuzzer targets for every decoder. `formal/verify.sh` runs ProVerif
 models of two-secret unlock, hybrid sharing and composite signatures, each with a
-broken twin that must show an attack.
+broken twin that must show an attack. `scripts/smoke.sh` checks a release binary end
+to end; `scripts/web-journey/run.sh` drives the web UI in headless Chromium (Node 20+,
+run by hand).
 
 ## Contributing
 

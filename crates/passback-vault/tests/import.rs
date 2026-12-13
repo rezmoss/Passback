@@ -601,6 +601,7 @@ fn the_size_check_counts_the_seal_overhead_and_collections() {
             item,
             attachments: vec![],
             source_id: None,
+            relocated: vec![],
         }],
         skipped: vec![],
     };
@@ -621,6 +622,7 @@ fn the_size_check_counts_the_seal_overhead_and_collections() {
             item: many,
             attachments: vec![],
             source_id: None,
+            relocated: vec![],
         }],
         skipped: vec![],
     };
@@ -647,6 +649,7 @@ fn the_size_check_measures_the_times_import_will_write() {
             item,
             attachments: vec![],
             source_id: None,
+            relocated: vec![],
         }],
         skipped: vec![],
     };

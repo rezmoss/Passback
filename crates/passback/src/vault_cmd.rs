@@ -13,7 +13,7 @@
 
 use std::{
     collections::VecDeque,
-    io::{IsTerminal, Read},
+    io::Read,
     path::{Path, PathBuf},
 };
 
@@ -98,6 +98,12 @@ pub enum VaultCmd {
         /// Show cross-references as stored ({REF:...}) instead of resolving them.
         #[arg(long)]
         raw: bool,
+        /// With --field: show the value as a QR code (to scan with a phone).
+        #[arg(long, requires = "field", conflicts_with = "large")]
+        qr: bool,
+        /// With --field: show the value in large type, each character numbered.
+        #[arg(long, requires = "field")]
+        large: bool,
     },
     /// List items (no secret values).
     List {
@@ -189,6 +195,14 @@ pub enum VaultCmd {
         /// Remove a field (by label or id).
         #[arg(long, value_name = "NAME")]
         unset: Vec<String>,
+        /// Rename a field (by label or id), keeping its value, kind and id (references
+        /// to it keep working) (repeatable).
+        #[arg(long = "rename", value_name = "FIELD=NEW-NAME")]
+        rename: Vec<String>,
+        /// Change nothing unless the item is still at this version (what an editor
+        /// showed): a newer change is never overwritten unseen.
+        #[arg(long, value_name = "VERSION")]
+        expect_version: Option<u64>,
         /// Remove a tag.
         #[arg(long, value_name = "TAG")]
         untag: Vec<String>,
@@ -208,6 +222,13 @@ pub enum VaultCmd {
         /// `all`: every check) (repeatable).
         #[arg(long = "include", value_name = "CHECK")]
         include: Vec<String>,
+        /// Stop asking for the master password again for this item.
+        #[arg(long, conflicts_with = "reprompt")]
+        no_reprompt: bool,
+        /// Remove a link (the linked item's id, unique prefix or exact title; an id
+        /// also works for an item that is gone) (repeatable).
+        #[arg(long = "unlink", value_name = "ITEM")]
+        unlink: Vec<String>,
     },
     /// Move an item to the trash (restorable).
     Rm {
@@ -282,6 +303,18 @@ pub enum VaultCmd {
         #[arg(value_name = "FILE")]
         file: PathBuf,
     },
+    /// Items that look like the same account saved more than once (the same site and
+    /// username, or the same title and username).
+    Duplicates,
+    /// Merge a duplicate into the item to keep: fields, URLs, tags, links and notes it
+    /// lacks are added (a field with the same name but another value is added under
+    /// "NAME (from TITLE)"), then the duplicate goes to the trash with its history.
+    MergeItems {
+        /// The item to keep (id, unique prefix or exact title).
+        keep: String,
+        /// The duplicate (id, unique prefix or exact title).
+        duplicate: String,
+    },
     /// Change the master password. The Secret Key and key file stay. Backups in the
     /// vault's backups folder are moved to the new password too; other copies of the
     /// file keep the old one.
@@ -306,6 +339,21 @@ pub enum VaultCmd {
         /// A new file (owner-only, never overwritten), or `-` for stdout.
         #[arg(long, value_name = "FILE")]
         out: PathBuf,
+    },
+    /// This device's audit log of the vault: every unlock, read, reveal and change.
+    #[command(subcommand)]
+    Audit(audit::AuditCmd),
+    /// Quick unlock on this device: Touch ID or a PIN instead of the master password,
+    /// for 14 days (macOS with a Secure Enclave).
+    #[command(name = "quick-unlock", subcommand)]
+    QuickUnlock(quick::QuickCmd),
+    /// Open the web UI in the browser (starts the daemon if needed). The browser is
+    /// paired with a one-time link; this terminal must be approved, or the master
+    /// password is asked.
+    Ui {
+        /// Print the one-time link instead of opening the browser.
+        #[arg(long)]
+        no_open: bool,
     },
 }
 
@@ -464,6 +512,13 @@ pub struct ItemArgs {
     /// Set a secret field; the value is read from the terminal (or stdin) (repeatable).
     #[arg(long = "secret", visible_alias = "set-secret", value_name = "LABEL")]
     secrets: Vec<String>,
+    /// Add a new non-secret field LABEL=VALUE: never changes an existing one, even one
+    /// whose id is LABEL (refused if a field has that name or id). For the web UI.
+    #[arg(long = "new-field", value_name = "LABEL=VALUE", hide = true)]
+    new_fields: Vec<String>,
+    /// [`ItemArgs::new_fields`] for a secret field; values read after the --secret ones.
+    #[arg(long = "new-secret", value_name = "LABEL", hide = true)]
+    new_secrets: Vec<String>,
     /// Add a URL (repeatable).
     #[arg(long = "url", value_name = "URL")]
     urls: Vec<String>,
@@ -508,6 +563,14 @@ pub struct ItemArgs {
     /// expiry, or all (repeatable).
     #[arg(long = "exclude", value_name = "CHECK")]
     exclude: Vec<String>,
+    /// Ask for the master password again before this item's secrets are revealed or
+    /// copied, or its one-time code shown, even while the vault is unlocked.
+    #[arg(long)]
+    reprompt: bool,
+    /// Link a related item (id, unique prefix or exact title) to this one: shown
+    /// on both (repeatable).
+    #[arg(long = "link", value_name = "ITEM")]
+    links: Vec<String>,
 }
 
 /// A failure with its exit code.
@@ -582,6 +645,18 @@ const MAX_STDIN: u64 = 1 << 20;
 
 /// Read a bounded file or stream into one pre-sized buffer (never reallocated, so
 /// no partial copies of a secret are left in freed memory).
+/// Open a file the user named (key file, notes, an attachment, an import). In the
+/// daemon only a regular file, opened without waiting: a FIFO or device named by a
+/// client (maybe one not approved yet) must not hold every other command up. Run on
+/// its own, a FIFO is a fine way to pass a secret.
+fn open_user_file(p: &std::path::Path) -> std::io::Result<std::fs::File> {
+    if crate::held::holder() == Some(crate::held::Holder::Daemon) {
+        passback_harden::fs::open_read(p, true)
+    } else {
+        std::fs::File::open(p)
+    }
+}
+
 fn read_bounded(mut r: impl Read, limit: u64, what: &str) -> Res<Zeroizing<Vec<u8>>> {
     let mut buf = Zeroizing::new(Vec::with_capacity(limit as usize + 1));
     (&mut r)
@@ -602,7 +677,11 @@ fn utf8(buf: Zeroizing<Vec<u8>>, what: &str) -> Res<Zeroizing<String>> {
 }
 
 fn read_all_stdin() -> Res<Zeroizing<String>> {
-    utf8(read_bounded(std::io::stdin(), MAX_STDIN, "stdin")?, "stdin")
+    let buf = crate::io::stdin_all(MAX_STDIN).map_err(|e| Failure::other(format!("cannot read stdin: {e}")))?;
+    if buf.len() as u64 > MAX_STDIN {
+        return Err(Failure::usage(format!("stdin is larger than {} KiB", MAX_STDIN / 1024)));
+    }
+    utf8(buf, "stdin")
 }
 
 impl Input {
@@ -661,6 +740,22 @@ impl Input {
     }
 
     fn secret(&mut self, prompt: &str) -> Res<Zeroizing<String>> {
+        self.read_secret(prompt, false)
+    }
+
+    /// A value to store (secret field, seed): see [`crate::io::Term::secret_value`].
+    fn secret_value(&mut self, prompt: &str) -> Res<Zeroizing<String>> {
+        self.read_secret(prompt, true)
+    }
+
+    fn read_secret(&mut self, prompt: &str, value: bool) -> Res<Zeroizing<String>> {
+        let ask = |p: &str| {
+            if value {
+                crate::io::secret_value(p)
+            } else {
+                crate::io::secret(p)
+            }
+        };
         match &mut self.stdin {
             Some(s) => s.lines.pop_front().ok_or_else(|| {
                 Failure::usage(format!(
@@ -668,7 +763,7 @@ impl Input {
                     prompt.trim_end_matches([':', ' '])
                 ))
             }),
-            None => passback_harden::tty::read_secret(prompt).map_err(|e| {
+            None => ask(prompt).map_err(|e| {
                 Failure::usage(format!(
                     "cannot read from the terminal ({e}); use --password-stdin in scripts"
                 ))
@@ -739,7 +834,7 @@ const MAX_KEY_FILE: u64 = 1 << 20;
 
 fn key_file(args: &VaultArgs) -> Res<Option<Zeroizing<Vec<u8>>>> {
     let Some(p) = &args.key_file else { return Ok(None) };
-    let f = std::fs::File::open(p).map_err(|e| Failure::other(format!("cannot read key file: {e}")))?;
+    let f = open_user_file(p).map_err(|e| Failure::other(format!("cannot read key file: {e}")))?;
     let buf = read_bounded(f, MAX_KEY_FILE, "the key file")?;
     if buf.is_empty() {
         return Err(Failure::usage("the key file must be 1 byte to 1 MiB"));
@@ -779,7 +874,7 @@ fn secret_key_file(args: &VaultArgs) -> Res<Option<SecretKey>> {
             "--secret-key-file needs a file; stdin is reserved for --password-stdin",
         ));
     }
-    let f = std::fs::File::open(p).map_err(|e| Failure::other(format!("cannot read the Secret Key file: {e}")))?;
+    let f = open_user_file(p).map_err(|e| Failure::other(format!("cannot read the Secret Key file: {e}")))?;
     let text = utf8(
         read_bounded(f, MAX_SECRET_KEY_FILE, "the Secret Key file")?,
         "the Secret Key file",
@@ -808,6 +903,7 @@ impl std::ops::DerefMut for Held {
 impl Drop for Held {
     fn drop(&mut self) {
         let Some(mut v) = self.0.take() else { return };
+        audit::log_access(&mut v);
         if v.changed()
             && let Err(e) = v.backup(now_ms())
         {
@@ -816,15 +912,79 @@ impl Drop for Held {
                 line(&e.to_string())
             );
         }
-        crate::shell::give_back(v);
+        crate::held::give_back(v);
     }
 }
 
 fn open(args: &VaultArgs, input: &mut Input) -> Res<Held> {
-    if let Some(v) = crate::shell::take() {
+    if let Some(mut v) = crate::held::take() {
+        // The held vault (shell, daemon) without the password only for an approved
+        // daemon client or the shell's own terminal. A script (`--password-stdin`)
+        // gives the password on every run: it is checked, not skipped. A refusal goes
+        // back untouched: nothing was accessed (only the failed attempt is logged).
+        if input.stdin.is_some() || !crate::daemon::approved() {
+            let confirmed = match quick::try_confirm(&mut v, input) {
+                Ok(c) => c,
+                Err(e) => {
+                    crate::held::give_back_refused(v);
+                    return Err(e);
+                }
+            };
+            if !confirmed {
+                let checked = key_file(args).and_then(|kf| {
+                    let password = input.secret("Master password: ")?;
+                    Ok(v.check_password(&password, kf.as_deref().map(|k| k.as_slice()))?)
+                });
+                if let Err(e) = checked {
+                    if e.code == 3 {
+                        audit::log_refused(&mut v);
+                    }
+                    crate::held::give_back_refused(v);
+                    return Err(e);
+                }
+            }
+            PASSWORD_NOW.with(|p| p.set(true));
+            crate::daemon::approve();
+        }
+        // Unlocked earlier: a log damaged, removed or full since then stops this
+        // command before it reads anything (its access couldn't be logged). A lock
+        // while the password was being checked ends it too.
+        if let Err(e) = locked_meanwhile().and_then(|()| Ok(v.check_audit()?)) {
+            crate::held::give_back_refused(v);
+            return Err(e);
+        }
         return Ok(Held(Some(v)));
     }
-    Ok(Held(Some(unlock(args, input)?.0)))
+    let v = Held(Some(unlock_quick_or_password(args, input)?));
+    PASSWORD_NOW.with(|p| p.set(true));
+    crate::daemon::approve();
+    Ok(v)
+}
+
+/// A lock or the kill switch came while this command was unlocking: it ends here,
+/// without the vault (dropped by the caller) and without approving anyone.
+fn locked_meanwhile() -> Res<()> {
+    if crate::held::still_current() {
+        Ok(())
+    } else {
+        Err(Failure {
+            code: 1,
+            message: "the vault was locked while this command was unlocking it; run it again".into(),
+            details: vec![],
+        })
+    }
+}
+
+/// Unlock with quick unlock where it is on and someone is there, else (or when it
+/// doesn't work) with the password.
+fn unlock_quick_or_password(args: &VaultArgs, input: &mut Input) -> Res<Vault> {
+    if let Some((mut vault, notices)) = quick::try_unlock(args, input)? {
+        tell(&notices);
+        locked_meanwhile()?;
+        audit::log_quick_unlock(&mut vault)?;
+        return Ok(vault);
+    }
+    Ok(unlock(args, input)?.0)
 }
 
 /// [`open`] for a sensitive step (show the Secret Key, change the password): the
@@ -832,14 +992,33 @@ fn open(args: &VaultArgs, input: &mut Input) -> Res<Held> {
 /// is already unlocked. Returns it with the key file.
 #[allow(clippy::type_complexity)]
 fn open_confirmed(args: &VaultArgs, input: &mut Input) -> Res<(Held, Zeroizing<String>, Option<Zeroizing<Vec<u8>>>)> {
-    if let Some(v) = crate::shell::take() {
-        let v = Held(Some(v));
-        let kf = key_file(args)?;
-        let password = input.secret("Master password: ")?;
-        v.check_password(&password, kf.as_deref().map(|k| k.as_slice()))?;
-        return Ok((v, password, kf));
+    if let Some(mut v) = crate::held::take() {
+        let checked = key_file(args).and_then(|kf| {
+            let password = input.secret("Master password: ")?;
+            v.check_password(&password, kf.as_deref().map(|k| k.as_slice()))?;
+            Ok((password, kf))
+        });
+        let (password, kf) = match checked {
+            Ok(c) => c,
+            Err(e) => {
+                if e.code == 3 {
+                    audit::log_refused(&mut v);
+                }
+                crate::held::give_back_refused(v);
+                return Err(e);
+            }
+        };
+        PASSWORD_NOW.with(|p| p.set(true));
+        crate::daemon::approve();
+        if let Err(e) = locked_meanwhile().and_then(|()| Ok(v.check_audit()?)) {
+            crate::held::give_back_refused(v);
+            return Err(e);
+        }
+        return Ok((Held(Some(v)), password, kf));
     }
     let (v, password, kf) = unlock(args, input)?;
+    PASSWORD_NOW.with(|p| p.set(true));
+    crate::daemon::approve();
     Ok((Held(Some(v)), password, kf))
 }
 
@@ -892,10 +1071,24 @@ impl Factors {
     }
 }
 
+/// Whether a `generate` command keeps anything in the vault (and so unlocks it).
+pub(crate) fn generate_saves(cmd: &VaultCmd) -> bool {
+    match cmd {
+        VaultCmd::Generate { what, out, .. } => match what {
+            None => out.save,
+            Some(GenCmd::Password { out, .. } | GenCmd::Passphrase { out, .. } | GenCmd::Username { out, .. }) => {
+                out.save
+            }
+            Some(GenCmd::History { .. } | GenCmd::ClearHistory) => true,
+        },
+        _ => false,
+    }
+}
+
 /// Unlock the vault at the start of `shell` (prompting on the terminal).
 pub(crate) fn unlock_for_shell(args: &VaultArgs) -> Res<Vault> {
     let mut input = Input { stdin: None };
-    Ok(unlock(args, &mut input)?.0)
+    unlock_quick_or_password(args, &mut input)
 }
 
 /// Commands that take the vault's lock themselves instead of using an open vault
@@ -905,7 +1098,7 @@ pub(crate) fn needs_own_lock(cmd: &VaultCmd) -> bool {
         cmd,
         VaultCmd::Backup(
             account::BackupCmd::Create | account::BackupCmd::Delete { .. } | account::BackupCmd::Restore { .. }
-        ) | VaultCmd::Device(_)
+        ) | VaultCmd::Device(account::DeviceCmd::Reset { .. })
     )
 }
 
@@ -913,22 +1106,44 @@ pub(crate) fn needs_own_lock(cmd: &VaultCmd) -> bool {
 /// key file.
 #[allow(clippy::type_complexity)]
 fn unlock(args: &VaultArgs, input: &mut Input) -> Res<(Vault, Zeroizing<String>, Option<Zeroizing<Vec<u8>>>)> {
+    unlock_logged(args, input, true)
+}
+
+/// [`unlock`]; with `log` false the unlock isn't written to the audit log (only for
+/// `audit reset`, which must get past a damaged log and logs once it is replaced).
+#[allow(clippy::type_complexity)]
+fn unlock_logged(
+    args: &VaultArgs,
+    input: &mut Input,
+    log: bool,
+) -> Res<(Vault, Zeroizing<String>, Option<Zeroizing<Vec<u8>>>)> {
     let mut f = Factors::read(args, input, false)?;
-    let (vault, notices) = f.with(input, |p, u| Vault::open(p.clone(), u))?;
+    let (mut vault, notices) = match f.with(input, |p, u| Vault::open(p.clone(), u)) {
+        Ok(r) => r,
+        Err(e) => {
+            if e.code == 3 {
+                audit::log_failed_unlock(&f.paths);
+            }
+            return Err(e);
+        }
+    };
     tell(&notices);
+    locked_meanwhile()?;
+    if log {
+        audit::log_unlock(&mut vault)?;
+    } else {
+        vault.set_client(&audit::client());
+    }
     Ok((vault, std::mem::take(&mut f.password), f.key_file.take()))
 }
 
 /// Write one line to stdout. A failed write (closed pipe, full disk) is exit 1,
 /// never a panic or a silent success.
 fn write_out(args: std::fmt::Arguments<'_>) -> Res<()> {
-    use std::io::Write;
-    let mut stdout = std::io::stdout().lock();
-    stdout
-        .write_fmt(args)
-        .and_then(|()| stdout.write_all(b"\n"))
-        .and_then(|()| stdout.flush())
-        .map_err(|e| Failure::other(format!("cannot write output: {e}")))
+    let mut text = Zeroizing::new(String::new());
+    std::fmt::Write::write_fmt(&mut *text, args).map_err(|_| Failure::other("cannot format output"))?;
+    text.push('\n');
+    crate::io::out(text.as_bytes()).map_err(|e| Failure::other(format!("cannot write output: {e}")))
 }
 
 /// Text from a vault shown on the terminal: control characters (and, for notes,
@@ -964,23 +1179,22 @@ macro_rules! say {
 }
 
 // After `say!`, which they use.
-mod account;
+pub(crate) mod account;
+mod audit;
+pub(crate) use audit::{log_lock, set_remote_client};
+mod quick;
+pub(crate) use quick::{PASSKEY_PROMPT, PIN_PROMPT, kill as kill_quick};
 mod report;
 mod transfer;
 
 /// Print JSON and wipe it (output may hold revealed secrets). A failed write is an
 /// error: a script must never get exit 0 without the data.
 fn print_json(mut v: Value) -> Res<()> {
-    use std::io::Write;
     let out = passback_vault::item::to_json_zeroizing(&v, true);
     passback_vault::item::wipe(&mut v);
-    let out = out.map_err(|e| Failure::other(e.to_string()))?;
-    let mut stdout = std::io::stdout().lock();
-    stdout
-        .write_all(&out)
-        .and_then(|()| stdout.write_all(b"\n"))
-        .and_then(|()| stdout.flush())
-        .map_err(|e| Failure::other(format!("cannot write output: {e}")))
+    let mut out = out.map_err(|e| Failure::other(e.to_string()))?;
+    out.push(b'\n');
+    crate::io::out(&out).map_err(|e| Failure::other(format!("cannot write output: {e}")))
 }
 
 fn parse_type(s: &str) -> Res<ItemType> {
@@ -1044,8 +1258,14 @@ fn split_template_field(arg: &str) -> Res<(&str, Option<FieldKind>)> {
 
 /// Argument checks that need no vault: run before the (slow) unlock.
 fn check_args(a: &ItemArgs) -> Res<()> {
-    for f in &a.fields {
+    for f in a.fields.iter().chain(&a.new_fields) {
         split_field(f)?;
+    }
+    if a.new_secrets
+        .iter()
+        .any(|l| l.trim().is_empty() || l.chars().any(char::is_control))
+    {
+        return Err(Failure::usage("--new-secret label is empty or has control characters"));
     }
     for r in &a.refs {
         split_ref(r)?;
@@ -1117,7 +1337,39 @@ fn rng(e: passback_vault::item::ItemError) -> Failure {
 /// Apply the non-secret options. A `--field` that targets a secret field (see
 /// [`Item::needs_secret`], e.g. a card `number`, by label or field id) is refused:
 /// its value would be on the command line.
+/// A field that must be new: no field may have `label` as its name or its id
+/// (otherwise a "new" field would land on an imported field whose id is that word).
+fn add_new_field(item: &mut Item, label: &str, value: Zeroizing<String>, kind: FieldKind) -> Res<()> {
+    if label.is_empty() || label.chars().any(char::is_control) {
+        return Err(Failure::usage("a new field's name is empty or has control characters"));
+    }
+    if item
+        .fields
+        .iter()
+        .any(|f| f.id == label || f.label.eq_ignore_ascii_case(label))
+    {
+        return Err(Failure::usage(format!(
+            "the item already has a field named {:?} (or with that id)",
+            line(label).to_string()
+        )));
+    }
+    item.push_field(label, value, kind, Default::default()).map_err(rng)?;
+    Ok(())
+}
+
 fn apply_plain(item: &mut Item, a: &ItemArgs) -> Res<()> {
+    for f in &a.new_fields {
+        let (label, value) = split_field(f)?;
+        let label = label.trim();
+        // As for --field: a name that is secret by itself (template, `password`...) is
+        // never taken from the command line.
+        if item.needs_secret(label) {
+            return Err(Failure::usage(format!(
+                "{label:?} is a secret field; command-line arguments are visible to other programs"
+            )));
+        }
+        add_new_field(item, label, Zeroizing::new(value.to_owned()), FieldKind::Text)?;
+    }
     for f in &a.fields {
         let (label, value) = split_field(f)?;
         if item.needs_secret(label) {
@@ -1162,6 +1414,208 @@ fn apply_plain(item: &mut Item, a: &ItemArgs) -> Res<()> {
             item.exclude.push(x);
         }
     }
+    if a.reprompt {
+        item.reprompt = true;
+    }
+    Ok(())
+}
+
+/// A QR code of `value`: its modules as rows of `0`/`1`.
+fn qr_rows(value: &str) -> Res<(usize, Vec<String>)> {
+    let code =
+        qrcode::QrCode::new(value.as_bytes()).map_err(|_| Failure::usage("the value is too long for a QR code"))?;
+    let w = code.width();
+    let colors = code.to_colors();
+    let rows = colors
+        .chunks(w)
+        .map(|r| {
+            r.iter()
+                .map(|c| if *c == qrcode::Color::Dark { '1' } else { '0' })
+                .collect()
+        })
+        .collect();
+    Ok((w, rows))
+}
+
+/// `get --field F --qr` / `--large`: the value for eyes or a phone camera.
+fn show_big(json_out: bool, e: &Entry, field: &str, value: &str, qr: bool) -> Res<()> {
+    if qr {
+        let (size, rows) = qr_rows(value)?;
+        if json_out {
+            return print_json(json!({"id": e.id_hex(), "field": field, "qr": {"size": size, "rows": rows}}));
+        }
+        // Two module rows per text line (upper/lower half blocks), with a quiet zone
+        // of two modules, light on dark terminals as on light ones (explicit colours).
+        let dark = |r: isize, c: isize| -> bool {
+            r >= 0
+                && c >= 0
+                && (r as usize) < size
+                && (c as usize) < size
+                && rows[r as usize].as_bytes()[c as usize] == b'1'
+        };
+        let q = 2isize;
+        let mut r = -q;
+        while r < size as isize + q {
+            let mut line = String::from("\x1b[30;47m");
+            for c in -q..size as isize + q {
+                line.push(match (dark(r, c), dark(r + 1, c)) {
+                    (true, true) => '█',
+                    (true, false) => '▀',
+                    (false, true) => '▄',
+                    (false, false) => ' ',
+                });
+            }
+            line.push_str("\x1b[0m");
+            say!("{line}");
+            r += 2;
+        }
+        return Ok(());
+    }
+    let chars: Vec<char> = value.chars().collect();
+    if json_out {
+        let mut o = json!({"id": e.id_hex(), "field": field});
+        o.as_object_mut().expect("object").insert(
+            "characters".into(),
+            chars.iter().map(|c| Value::String(c.to_string())).collect(),
+        );
+        return print_json(o);
+    }
+    // Groups of 8: the characters spaced out, their positions under them.
+    for (g, chunk) in chars.chunks(8).enumerate() {
+        let top: String = chunk
+            .iter()
+            .map(|c| format!("{:^4}", line(&c.to_string()).to_string()))
+            .collect();
+        let pos: String = (0..chunk.len()).map(|i| format!("{:^4}", g * 8 + i + 1)).collect();
+        say!("{top}");
+        say!("\x1b[2m{pos}\x1b[0m");
+    }
+    Ok(())
+}
+
+/// `keep` with what `dup` has and it lacks (see `merge-items`).
+fn merge_into(keep: &Entry, dup: &Entry) -> Res<Item> {
+    let mut it = keep.item.clone();
+    // The duplicate's values move here: so does its re-prompt.
+    it.reprompt |= dup.item.reprompt;
+    for f in &dup.item.fields {
+        if it.fields.iter().any(|x| x.label == f.label && x.value == f.value) {
+            continue;
+        }
+        let label = if it.field(&f.label).is_some() {
+            let mut l = format!("{} (from {})", f.label, dup.item.title);
+            l.truncate(l.char_indices().nth(200).map_or(l.len(), |(i, _)| i));
+            l
+        } else {
+            f.label.clone()
+        };
+        // A label taken twice (by the same merge before) is left alone.
+        if it.field(&label).is_some() {
+            continue;
+        }
+        it.set_field(&label, f.value.clone(), Some(f.kind.clone()))
+            .map_err(rng)?;
+    }
+    for u in &dup.item.urls {
+        if !it.urls.iter().any(|x| x.url == u.url) {
+            it.urls.push(u.clone());
+        }
+    }
+    for t in &dup.item.tags {
+        if !it.tags.contains(t) {
+            it.tags.push(t.clone());
+        }
+    }
+    let (kid, did) = (keep.id_hex(), dup.id_hex());
+    for l in &dup.item.links {
+        if *l != kid && *l != did && !it.links.contains(l) {
+            it.links.push(l.clone());
+        }
+    }
+    it.links.retain(|l| *l != did);
+    match (&it.notes, &dup.item.notes) {
+        (_, None) => {}
+        (Some(a), Some(b)) if a == b => {}
+        (None, Some(b)) => it.notes = Some(b.clone()),
+        (Some(a), Some(b)) => {
+            let mut n = zeroize::Zeroizing::new(String::with_capacity(a.len() + b.len() + 64));
+            n.push_str(a);
+            n.push_str("\n\n--- merged from ");
+            n.push_str(&dup.item.title);
+            n.push_str(" ---\n");
+            n.push_str(b);
+            it.notes = Some(n);
+        }
+    }
+    it.favorite |= dup.item.favorite;
+    it.reprompt |= dup.item.reprompt;
+    Ok(it)
+}
+
+/// `--link`: each named item's id, once; never the item itself.
+fn apply_links(item: &mut Item, a: &ItemArgs, v: &Vault, own: Option<&passback_crypto::keys::Id>) -> Res<()> {
+    for l in &a.links {
+        let target = v.find(l)?;
+        if Some(&target.id) == own {
+            return Err(Failure::usage("an item can't be linked to itself"));
+        }
+        let id = target.id_hex();
+        if !item.links.contains(&id) {
+            item.links.push(id);
+        }
+    }
+    if item.links.len() > passback_vault::item::MAX_LINKS {
+        return Err(Failure::usage(format!(
+            "at most {} links per item",
+            passback_vault::item::MAX_LINKS
+        )));
+    }
+    Ok(())
+}
+
+thread_local! {
+    /// Whether the master password was typed (and checked) in this command, as an
+    /// item with re-prompt needs.
+    static PASSWORD_NOW: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The running command checked the master password (or a quick confirmation): its
+/// client is authenticated for this request even where no approval can be kept (a
+/// terminal session that can't be told).
+pub(crate) fn password_now() -> bool {
+    PASSWORD_NOW.with(std::cell::Cell::get)
+}
+
+/// For an item with re-prompt: the master password, again, unless it was typed in
+/// this command (a plain command unlocks with it; an unlocked `shell`, daemon client
+/// or browser doesn't).
+fn reprompt(v: &mut Vault, e: &Entry, args: &VaultArgs, input: &mut Input) -> Res<()> {
+    if PASSWORD_NOW.with(|p| p.get()) {
+        return Ok(());
+    }
+    // The item itself, or an item one of its references reads from.
+    if !v.needs_reprompt(&e.id, &e.item)? {
+        return Ok(());
+    }
+    confirm_again(v, args, input)
+}
+
+/// The master password again (or quick confirmation), unless it was typed in this
+/// command: for a step that reveals or unprotects re-prompt items.
+fn confirm_again(v: &mut Vault, args: &VaultArgs, input: &mut Input) -> Res<()> {
+    if PASSWORD_NOW.with(|p| p.get()) {
+        return Ok(());
+    }
+    if quick::try_confirm(v, input)? {
+        PASSWORD_NOW.with(|p| p.set(true));
+        return Ok(());
+    }
+    let kf = key_file(args)?;
+    let password = input
+        .secret("Master password (this item asks for it again): ")
+        .map_err(|_| Failure::usage("this item asks for the master password again"))?;
+    v.check_password(&password, kf.as_deref().map(|k| k.as_slice()))?;
+    PASSWORD_NOW.with(|p| p.set(true));
     Ok(())
 }
 
@@ -1169,15 +1623,20 @@ fn apply_plain(item: &mut Item, a: &ItemArgs) -> Res<()> {
 fn apply_secrets(item: &mut Item, a: &ItemArgs, input: &mut Input) -> Res<()> {
     for label in &a.secrets {
         let label = label.trim();
-        let value = input.secret(&format!("{}: ", line(label)))?;
+        let value = input.secret_value(&format!("{}: ", line(label)))?;
         // Keep a concealed kind the field already has (or its template gives it), e.g.
         // `totp` or a kind from a newer Passback; otherwise make it a secret.
         let keep = item.kind_for(label).is_some_and(|k| k.is_concealed());
         let kind = (!keep).then_some(FieldKind::Secret);
         item.set_field(label, value, kind).map_err(rng)?;
     }
+    for label in &a.new_secrets {
+        let label = label.trim();
+        let value = input.secret_value(&format!("{}: ", line(label)))?;
+        add_new_field(item, label, value, FieldKind::Secret)?;
+    }
     if a.totp {
-        let value = input.secret("One-time password seed (otpauth:// URI or base32 secret): ")?;
+        let value = input.secret_value("One-time password seed (otpauth:// URI or base32 secret): ")?;
         // The error never quotes the value: it is the seed.
         Otp::parse(&value).map_err(|e| Failure::usage(e.to_string()))?;
         // Replaces the item's one-time password if it has one.
@@ -1192,7 +1651,7 @@ fn apply_secrets(item: &mut Item, a: &ItemArgs, input: &mut Input) -> Res<()> {
         let notes = if p.as_os_str() == "-" {
             input.rest()?
         } else {
-            let f = std::fs::File::open(p).map_err(|e| Failure::other(format!("cannot read notes file: {e}")))?;
+            let f = open_user_file(p).map_err(|e| Failure::other(format!("cannot read notes file: {e}")))?;
             utf8(read_bounded(f, MAX_STDIN, "the notes file")?, "the notes file")?
         };
         item.notes = (!notes.is_empty()).then_some(notes);
@@ -1365,7 +1824,7 @@ fn print_generated(json_out: bool, kind: &str, g: &Generated, saved: bool) -> Re
         return print_json(o);
     }
     say!("{}", g.value.as_str());
-    if std::io::stderr().is_terminal() {
+    if crate::io::stderr_is_terminal() {
         note!("passback: {:.1} bits of entropy", g.entropy_bits);
     }
     if saved {
@@ -1534,10 +1993,34 @@ fn full(v: &Vault, e: &Entry, shown: &[ShownField], reveal: bool) -> Value {
             .into(),
     );
     o.insert("created".into(), it.created.into());
+    o.insert("reprompt".into(), it.reprompt.into());
+    let (links, linked_from) = links_of(v, e);
+    o.insert("links".into(), links.into());
+    o.insert("linked_from".into(), linked_from.into());
     out
 }
 
-fn print_item(e: &Entry, shown: &[ShownField], reveal: bool) -> Res<()> {
+/// An item's links (`{id, title}`, title `null` if the item is gone) and the items
+/// that link to it.
+fn links_of(v: &Vault, e: &Entry) -> (Vec<Value>, Vec<Value>) {
+    let all = v.items().unwrap_or_default();
+    let title = |id: &str| all.iter().find(|x| x.id_hex() == id).map(|x| x.item.title.clone());
+    let links = e
+        .item
+        .links
+        .iter()
+        .map(|l| json!({"id": l, "title": title(l)}))
+        .collect();
+    let me = e.id_hex();
+    let from = all
+        .iter()
+        .filter(|x| x.id != e.id && x.item.links.contains(&me))
+        .map(|x| json!({"id": x.id_hex(), "title": x.item.title}))
+        .collect();
+    (links, from)
+}
+
+fn print_item(v: &Vault, e: &Entry, shown: &[ShownField], reveal: bool) -> Res<()> {
     let it = &e.item;
     say!("{}  ({})", line(&it.title), line(it.kind.as_str()));
     say!("id:       {}", e.id_hex());
@@ -1592,6 +2075,19 @@ fn print_item(e: &Entry, shown: &[ShownField], reveal: bool) -> Res<()> {
     for a in &it.attachments {
         say!("attachment: {}  ({} bytes)", line(&a.name), a.size);
     }
+    if it.reprompt {
+        say!("(asks for the master password again before showing secrets)");
+    }
+    let (links, from) = links_of(v, e);
+    for (what, list) in [("linked:  ", links), ("linked from:", from)] {
+        for l in list {
+            let id = l["id"].as_str().unwrap_or_default();
+            match l["title"].as_str() {
+                Some(t) => say!("{what} {} ({})", line(t), &id[..8.min(id.len())]),
+                None => say!("{what} {} (gone)", &id[..8.min(id.len())]),
+            }
+        }
+    }
     match &it.notes {
         Some(n) if reveal => say!("notes:\n{}", Shown(n.as_str(), true)),
         Some(_) => say!("notes:    (hidden; use --reveal or --field notes)"),
@@ -1642,7 +2138,7 @@ pub fn run(cmd: VaultCmd, args: &VaultArgs, json_out: bool) -> Res<()> {
     // command that reads no secret at all.
     let stdin = match &cmd {
         VaultCmd::Add { edit, .. } | VaultCmd::Edit { edit, .. } => Some((
-            1 + edit.secrets.len() + usize::from(edit.totp),
+            1 + edit.secrets.len() + edit.new_secrets.len() + usize::from(edit.totp),
             edit.notes_file.as_deref() == Some(Path::new("-")),
         )),
         VaultCmd::Generate { what, out, .. } => match what {
@@ -1660,6 +2156,7 @@ pub fn run(cmd: VaultCmd, args: &VaultArgs, json_out: bool) -> Res<()> {
         | VaultCmd::Device(_)
         | VaultCmd::SecretKey(_)
         | VaultCmd::EmergencyKit { .. } => account::stdin_lines(&cmd).map(|n| (n, false)),
+        VaultCmd::QuickUnlock(c) => quick::stdin_lines(c).map(|n| (n, false)),
         _ => Some((1, false)),
     };
     if matches!(cmd, VaultCmd::Init { .. }) && args.secret_key_file.is_some() {
@@ -1686,6 +2183,9 @@ pub fn run(cmd: VaultCmd, args: &VaultArgs, json_out: bool) -> Res<()> {
 }
 
 fn run_cmd(cmd: VaultCmd, args: &VaultArgs, json_out: bool, input: &mut Input) -> Res<()> {
+    audit::begin(&cmd);
+    crate::held::begin_command();
+    PASSWORD_NOW.with(|p| p.set(false));
     match cmd {
         VaultCmd::Init {
             no_secret_key,
@@ -1791,6 +2291,7 @@ fn run_cmd(cmd: VaultCmd, args: &VaultArgs, json_out: bool, input: &mut Input) -
             apply_refs(&mut item, &edit, &v)?;
             apply_generated(&mut item, &edit, &mut v)?;
             apply_section(&mut item, &edit)?;
+            apply_links(&mut item, &edit, &v, None)?;
             validate(&item)?;
             let e = v.add_item(&vault, item, now_ms())?;
             changed(json_out, &e, "added")?;
@@ -1800,13 +2301,20 @@ fn run_cmd(cmd: VaultCmd, args: &VaultArgs, json_out: bool, input: &mut Input) -
             field,
             reveal,
             raw,
+            qr,
+            large,
         } => {
-            let v = open(args, input)?;
+            let mut v = open(args, input)?;
             let e = v.find(&item)?;
+            if field.is_some() || reveal {
+                reprompt(&mut v, &e, args, input)?;
+            }
             match field {
                 Some(name) if e.item.field(&name).is_none() && name.eq_ignore_ascii_case("notes") => {
                     let notes = e.item.notes.as_ref().map(|n| n.as_str()).unwrap_or_default();
-                    if json_out {
+                    if qr || large {
+                        show_big(json_out, &e, "notes", notes, qr)?;
+                    } else if json_out {
                         print_json(json!({"id": e.id_hex(), "field": "notes", "value": notes}))?;
                     } else {
                         // Exactly as stored; a newline is added only if the notes lack one.
@@ -1825,7 +2333,9 @@ fn run_cmd(cmd: VaultCmd, args: &VaultArgs, json_out: bool, input: &mut Input) -
                     } else {
                         v.resolve(&e.id, &e.item, f)?.value
                     };
-                    if json_out {
+                    if qr || large {
+                        show_big(json_out, &e, &f.id, &value, qr)?;
+                    } else if json_out {
                         let mut o = json!({
                             "id": e.id_hex(), "field": f.id, "label": f.label, "kind": f.kind.as_str(),
                         });
@@ -1842,7 +2352,7 @@ fn run_cmd(cmd: VaultCmd, args: &VaultArgs, json_out: bool, input: &mut Input) -
                     if json_out {
                         print_json(full(&v, &e, &shown, reveal))?;
                     } else {
-                        print_item(&e, &shown, reveal)?;
+                        print_item(&v, &e, &shown, reveal)?;
                     }
                 }
             }
@@ -2060,7 +2570,7 @@ fn run_cmd(cmd: VaultCmd, args: &VaultArgs, json_out: bool, input: &mut Input) -
             if file.as_os_str() == "-" {
                 return Err(Failure::usage("attach reads a file, not stdin"));
             }
-            let f = std::fs::File::open(&file).map_err(|e| Failure::other(format!("cannot read the file: {e}")))?;
+            let f = open_user_file(&file).map_err(|e| Failure::other(format!("cannot read the file: {e}")))?;
             let data = read_bounded(
                 f,
                 passback_vault::attachments::MAX_ATTACHMENT,
@@ -2089,16 +2599,13 @@ fn run_cmd(cmd: VaultCmd, args: &VaultArgs, json_out: bool, input: &mut Input) -
                     "--out - writes raw bytes; it can't be combined with --json",
                 ));
             }
-            let v = open(args, input)?;
+            let mut v = open(args, input)?;
             let e = v.find(&item)?;
+            reprompt(&mut v, &e, args, input)?;
             let a = passback_vault::attachments::find_attachment(&e.item, &attachment)?;
             let data = v.read_attachment(&e, a)?;
             if to_stdout {
-                use std::io::Write;
-                let mut so = std::io::stdout().lock();
-                so.write_all(&data)
-                    .and_then(|()| so.flush())
-                    .map_err(|err| Failure::other(format!("cannot write to stdout: {err}")))?;
+                crate::io::out(&data).map_err(|err| Failure::other(format!("cannot write to stdout: {err}")))?;
             } else {
                 // Written in a private staging folder and linked into place: never
                 // readable by anyone else, not even for a moment, and never replacing
@@ -2117,17 +2624,30 @@ fn run_cmd(cmd: VaultCmd, args: &VaultArgs, json_out: bool, input: &mut Input) -
             item,
             edit,
             unset,
+            rename,
+            expect_version,
             untag,
             remove_url,
             unfavorite,
             archive,
             unarchive,
             include,
+            no_reprompt,
+            unlink,
         } => {
             check_args(&edit)?;
             report::check_names(&include, "--include")?;
             let mut v = open(args, input)?;
             let e = v.find(&item)?;
+            if expect_version.is_some_and(|n| n != e.version) {
+                return Err(VaultError::Conflict.into());
+            }
+            // Turning re-prompt off is guarded like what it protects: otherwise an
+            // unlocked session (daemon client, browser) could switch it off and then
+            // read the secret without the password.
+            if no_reprompt {
+                reprompt(&mut v, &e, args, input)?;
+            }
             let mut it = e.item.clone();
             // Judge `--field` targets on the item as stored, before any `--unset`: removing
             // a secret field and re-adding it from argv must not turn it into plain text.
@@ -2138,12 +2658,38 @@ fn run_cmd(cmd: VaultCmd, args: &VaultArgs, json_out: bool, input: &mut Input) -
                     return Err(Failure::usage(format!("the item has no field {name:?}")));
                 }
             }
+            for r in &rename {
+                let (name, new) = r
+                    .split_once('=')
+                    .ok_or_else(|| Failure::usage("--rename takes FIELD=NEW-NAME"))?;
+                match it.rename_field(name, new) {
+                    Ok(true) => {}
+                    Ok(false) => return Err(Failure::usage(format!("the item has no field {name:?}"))),
+                    Err(e) => return Err(Failure::usage(e.to_string())),
+                }
+            }
             apply_template_fields(&mut it, &edit)?;
             apply_plain(&mut it, &edit)?;
             apply_secrets(&mut it, &edit, input)?;
             apply_refs(&mut it, &edit, &v)?;
             apply_generated(&mut it, &edit, &mut v)?;
             apply_section(&mut it, &edit)?;
+            apply_links(&mut it, &edit, &v, Some(&e.id))?;
+            for l in &unlink {
+                let gone = l.trim().to_ascii_lowercase();
+                let id = if gone.len() == 32 && gone.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    gone
+                } else {
+                    v.find(l)?.id_hex()
+                };
+                if !it.links.contains(&id) {
+                    return Err(Failure::usage(format!("the item has no link to {l:?}")));
+                }
+                it.links.retain(|x| *x != id);
+            }
+            if no_reprompt {
+                it.reprompt = false;
+            }
             it.tags.retain(|t| !untag.contains(t));
             it.urls.retain(|u| !remove_url.contains(&u.url));
             if unfavorite {
@@ -2188,7 +2734,76 @@ fn run_cmd(cmd: VaultCmd, args: &VaultArgs, json_out: bool, input: &mut Input) -
         VaultCmd::Backup(c) => account::backup(c, args, json_out, input)?,
         VaultCmd::Device(c) => account::device(c, args, json_out, input)?,
         VaultCmd::SecretKey(c) => account::secret_key(c, args, json_out, input)?,
+        VaultCmd::QuickUnlock(c) => quick::run(c, args, json_out, input)?,
         VaultCmd::EmergencyKit { out } => account::emergency_kit(out, args, json_out, input)?,
+        VaultCmd::Audit(c) => audit::run(c, args, json_out, input)?,
+        VaultCmd::Ui { .. } => {
+            let v = open(args, input)?;
+            drop(v);
+            let url = crate::daemon::pair_url()
+                .ok_or_else(|| Failure::other("the web UI runs in the daemon; start it with `passback serve`"))?;
+            if json_out {
+                print_json(json!({ "url": url }))?;
+            } else {
+                say!("{url}");
+            }
+        }
+        VaultCmd::Duplicates => {
+            let v = open(args, input)?;
+            let groups = passback_vault::reports::duplicates(v.items()?);
+            if json_out {
+                let g: Vec<Value> = groups
+                    .iter()
+                    .map(|g| {
+                        json!({"reason": g.reason.as_str(), "items": g.items.iter().map(|e| summary(&v, e)).collect::<Vec<_>>()})
+                    })
+                    .collect();
+                print_json(json!({ "groups": g }))?;
+            } else if groups.is_empty() {
+                say!("no duplicates found");
+            } else {
+                for g in &groups {
+                    say!("{}:", g.reason.as_str());
+                    for e in &g.items {
+                        say!(
+                            "  {}  {}  {}",
+                            &e.id_hex()[..8],
+                            line(&e.item.title),
+                            line(list_username(&v, e).as_deref().unwrap_or(""))
+                        );
+                    }
+                }
+                note!("passback: `passback merge-items KEEP DUPLICATE` merges one into the other");
+            }
+        }
+        VaultCmd::MergeItems { keep, duplicate } => {
+            let mut v = open(args, input)?;
+            let k = v.find(&keep)?;
+            let d = v.find(&duplicate)?;
+            if k.id == d.id {
+                return Err(Failure::usage("the item to keep and the duplicate are the same item"));
+            }
+            let merged = merge_into(&k, &d)?;
+            validate(&merged)?;
+            let kept = if merged == k.item {
+                k
+            } else {
+                v.update_item(&k, merged, now_ms())?
+            };
+            let trashed = v.trash(&d, now_ms())?;
+            if !trashed.item.attachments.is_empty() {
+                note!("passback: the duplicate's attachments stay with it in the trash; move them before purging it");
+            }
+            if json_out {
+                print_json(json!({"kept": kept.id_hex(), "version": kept.version, "trashed": trashed.id_hex()}))?;
+            } else {
+                say!(
+                    "merged into {}; {} is in the trash",
+                    line(&kept.item.title),
+                    line(&trashed.item.title)
+                );
+            }
+        }
         VaultCmd::Rm { item } => {
             let mut v = open(args, input)?;
             let e = v.find(&item)?;
@@ -2219,6 +2834,9 @@ fn run_cmd(cmd: VaultCmd, args: &VaultArgs, json_out: bool, input: &mut Input) -
             let mut v = open(args, input)?;
             let e = v.find(&item)?;
             if let Some(n) = restore {
+                // An old version may predate re-prompt: bringing it back takes the
+                // protection off, so it is guarded like a reveal.
+                reprompt(&mut v, &e, args, input)?;
                 let new = v.restore_version(&e, n, now_ms())?;
                 if json_out {
                     print_json(json!({"id": new.id_hex(), "version": new.version, "restored_from": n}))?;
@@ -2263,6 +2881,7 @@ fn run_cmd(cmd: VaultCmd, args: &VaultArgs, json_out: bool, input: &mut Input) -
         VaultCmd::Totp { item, field } => {
             let mut v = open(args, input)?;
             let e = v.find(&item)?;
+            reprompt(&mut v, &e, args, input)?;
             let f = match &field {
                 Some(name) => e.item.field(name),
                 None => e.item.fields.iter().find(|f| f.kind == FieldKind::Totp),
@@ -2310,7 +2929,7 @@ fn run_cmd(cmd: VaultCmd, args: &VaultArgs, json_out: bool, input: &mut Input) -
             } else {
                 say!("{}", code.code.as_str());
                 if let Some(left) = code.remaining
-                    && std::io::stderr().is_terminal()
+                    && crate::io::stderr_is_terminal()
                 {
                     note!("passback: valid for {left} more second(s)");
                 }

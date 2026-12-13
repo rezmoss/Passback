@@ -3,9 +3,10 @@
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
-/// Network capability of this binary. Phase 0 links no networking code at all;
-/// CI enforces this (`scripts/check-no-network.sh`).
-pub const NETWORK: &str = "none compiled in (no sockets, no update checks, no telemetry)";
+/// Network capability of this binary: no networking code is linked (CI enforces
+/// it, `scripts/check-no-network.sh`). `serve` listens only on a local socket that
+/// only this user's processes may use.
+pub const NETWORK: &str = "none outbound (no update checks, no telemetry); `serve` listens on a local socket and on localhost (127.0.0.1, ::1) for the web UI";
 
 #[derive(Serialize)]
 pub struct BuildInfo {

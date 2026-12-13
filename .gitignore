@@ -28,3 +28,7 @@ rustc-ice-*.txt
 /fuzz/corpus/
 /fuzz/artifacts/
 /fuzz/coverage/
+
+# Web UI journey (scripts/web-journey): npm install output and screenshots
+/scripts/web-journey/node_modules/
+/scripts/web-journey/out/

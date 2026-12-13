@@ -617,6 +617,8 @@ pub struct Rewind {
     secret_key: Option<passback_crypto::secret_key::SecretKey>,
     /// Restore: the file to write, and whether there is a current file to back up.
     restore: Option<bool>,
+    /// A reset's audit event, logged once the entry it repairs is replaced.
+    deferred: Option<passback_format::audit::Event>,
     /// This device's verified checkpoints before (empty if none or damaged).
     seen: BTreeMap<Id, Checkpoint>,
     changes: Vec<VaultChange>,
@@ -731,6 +733,7 @@ impl Rewind {
             file,
             secret_key: sk,
             restore: Some(current.is_some()),
+            deferred: None,
             seen: seen.unwrap_or_default(),
             changes,
         })
@@ -761,6 +764,7 @@ impl Rewind {
             file,
             secret_key: sk,
             restore: None,
+            deferred: None,
             seen: seen.unwrap_or_default(),
             changes,
         })
@@ -769,6 +773,41 @@ impl Rewind {
     /// What changes, per vault.
     pub fn changes(&self) -> &[VaultChange] {
         &self.changes
+    }
+
+    /// Log what is about to happen in this device's audit log, before [`Rewind::commit`]
+    /// (so a refused log stops it before anything changes).
+    pub fn audit(&mut self, action: &str, client: &str, detail: &str, now_ms: u64) -> Result<()> {
+        let event = passback_format::audit::Event {
+            time_ms: now_ms,
+            action: action.to_owned(),
+            vault: None,
+            item: None,
+            client: client.to_owned(),
+            detail: detail.to_owned(),
+        };
+        let id = *self.file.account().account_id();
+        let fresh = match crate::audit::append(&self.paths, self.file.account(), &event) {
+            Ok(d) => d,
+            // A reset repairs an entry that no longer verifies (that is what it is for):
+            // its audit head can't be trusted either, so the event is logged right after
+            // the entry is replaced (see `commit`).
+            Err(VaultError::Device(crate::DeviceError::Tampered)) if self.restore.is_none() => {
+                self.deferred = Some(event);
+                return Ok(());
+            }
+            Err(e) => return Err(e),
+        };
+        // Only the audit head may have changed since this plan read the entry: anything
+        // else (another copy advanced, or changed the password) makes the plan stale,
+        // and it is refused here, not applied over the newer state.
+        if !crate::device::same_but_audit(&self.device, &fresh, &id) {
+            return Err(crate::DeviceError::Stale.into());
+        }
+        // Carrying the saved state on keeps the rewind's compare-and-replace against
+        // the entry as it is now.
+        self.device = fresh;
+        Ok(())
     }
 
     /// Do it. Restore, in this order: the current file is copied to the backups; the
@@ -789,6 +828,7 @@ impl Rewind {
             secret_key: self.secret_key.as_ref().map(crate::copy_key),
             checkpoints,
             pending,
+            audit: None,
         };
         if self.restore.is_some() {
             self.device
@@ -804,6 +844,9 @@ impl Rewind {
             }
         }
         self.device.rewind_account(&id, ak, &state(restored, None))?;
+        if let Some(event) = self.deferred.take() {
+            crate::audit::append(&self.paths, self.file.account(), &event)?;
+        }
         Ok(saved)
     }
 }

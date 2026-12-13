@@ -789,3 +789,54 @@ fn a_vault_swapped_for_a_link_to_device_state_is_never_copied_into_backups() {
         assert_eq!(std::fs::read(&paths.device).unwrap(), device, "loose {loose}");
     }
 }
+
+/// What breaks without it: a restore prepared, then another copy of the same account
+/// moves on (or changes the password) while the user confirms; logging the restore
+/// refreshes device state and the stale plan overwrites the newer checkpoints.
+#[test]
+fn a_plan_made_stale_by_another_copy_is_refused_when_logged() {
+    let d = tempfile::tempdir().unwrap();
+    let (paths, _) = init(d.path());
+    add(&paths, "old", "Kept", 2);
+    let backup = backups::create(&paths, DAY).unwrap();
+    let name = backup.file_name().unwrap().to_str().unwrap().to_owned();
+    // A second copy of the vault file, same device.
+    let mut copy = paths.clone();
+    copy.vault = d.path().join("copy").join("vault.pbv");
+    std::fs::create_dir_all(copy.vault.parent().unwrap()).unwrap();
+    std::fs::copy(&paths.vault, &copy.vault).unwrap();
+    let mut plan = Rewind::prepare_restore(&paths, unlock("old"), &name, 0).unwrap();
+    add(&copy, "old", "Newer", 3);
+    assert!(matches!(
+        plan.audit("backup-restore", "test", "", 4),
+        Err(VaultError::Device(passback_vault::device::DeviceError::Stale))
+    ));
+    drop(plan);
+    // The copy's newer state stands.
+    assert_eq!(titles(&open(&copy, "old").unwrap()), ["Kept", "Newer"]);
+}
+
+/// What breaks without it: `device reset` can't repair the tampered entry it exists
+/// for, because logging the reset first needs that entry to verify.
+#[test]
+fn a_logged_reset_repairs_a_tampered_entry() {
+    let d = tempfile::tempdir().unwrap();
+    let (paths, sk) = init(d.path());
+    add(&paths, "old", "X", 2);
+    let text = std::fs::read_to_string(&paths.device).unwrap();
+    let mut json: serde_json::Value = serde_json::from_str(&text).unwrap();
+    let account = json["accounts"].as_object_mut().unwrap().values_mut().next().unwrap();
+    account["mac"] = serde_json::Value::String("00".repeat(32));
+    std::fs::write(&paths.device, json.to_string()).unwrap();
+    let mut plan = Rewind::prepare_reset(&paths, unlock_key("old", &sk)).unwrap();
+    plan.audit("device-reset", "test", "", DAY).unwrap();
+    plan.commit(DAY).unwrap();
+    let v = open(&paths, "old").unwrap();
+    assert_eq!(titles(&v), ["X"]);
+    let log = v.audit_log().unwrap();
+    assert!(
+        log.records
+            .iter()
+            .any(|r| matches!(&r.record, passback_vault::audit::Logged::Event(e) if e.action == "device-reset"))
+    );
+}

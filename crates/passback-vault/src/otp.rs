@@ -357,6 +357,49 @@ impl Otp {
         hex::encode(h)
     }
 
+    /// The seed as one `otpauth://` URI (what KeePass and KeePassXC store): a Steam
+    /// seed as TOTP with `encoder=steam`, which [`Otp::parse`] reads back as Steam.
+    pub fn to_otpauth(&self) -> Zeroizing<String> {
+        const ABC: &[u8; 32] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
+        let mut b32 = Zeroizing::new(String::with_capacity(self.secret.len().div_ceil(5) * 8));
+        let (mut acc, mut bits) = (0u32, 0u32);
+        for &b in self.secret.iter() {
+            acc = (acc << 8) | u32::from(b);
+            bits += 8;
+            while bits >= 5 {
+                bits -= 5;
+                b32.push(ABC[((acc >> bits) & 31) as usize] as char);
+            }
+        }
+        if bits > 0 {
+            b32.push(ABC[((acc << (5 - bits)) & 31) as usize] as char);
+        }
+        let alg = match self.algorithm {
+            Algorithm::Sha1 => "SHA1",
+            Algorithm::Sha256 => "SHA256",
+            Algorithm::Sha512 => "SHA512",
+        };
+        let mut out = Zeroizing::new(String::with_capacity(b32.len() + 96));
+        match self.kind {
+            OtpKind::Totp { period } => {
+                out.push_str("otpauth://totp/Passback?secret=");
+                out.push_str(&b32);
+                out.push_str(&format!("&algorithm={alg}&digits={}&period={period}", self.digits));
+            }
+            OtpKind::Hotp { counter } => {
+                out.push_str("otpauth://hotp/Passback?secret=");
+                out.push_str(&b32);
+                out.push_str(&format!("&algorithm={alg}&digits={}&counter={counter}", self.digits));
+            }
+            OtpKind::Steam => {
+                out.push_str("otpauth://totp/Steam?secret=");
+                out.push_str(&b32);
+                out.push_str("&encoder=steam");
+            }
+        }
+        out
+    }
+
     /// Name of the kind, for output.
     pub fn kind_name(&self) -> &'static str {
         match self.kind {

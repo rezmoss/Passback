@@ -44,6 +44,13 @@ pub enum DeviceError {
     /// beyond this session's state; writing would lower it.
     #[error("another Passback session already saw a newer state of this vault; reopen it")]
     Stale,
+    /// A Secret Key here is sealed to a hardware key that doesn't open on this
+    /// machine: the device state was copied from another one, or its key is gone.
+    #[error(
+        "this device's copy of the Secret Key is bound to another machine's Secure Enclave (device state copied \
+         from another Mac?); give the Secret Key from your emergency kit"
+    )]
+    Bound,
     /// This location only holds a note that the device state was moved.
     #[error("device state was moved to {0}")]
     Moved(PathBuf),
@@ -74,9 +81,29 @@ fn same_entry(a: &EntryV1, b: &EntryV1) -> bool {
         _ => false,
     };
     pending
+        && a.audit == b.audit
         && a.mac == b.mac
         && a.secret_key.as_deref().map(String::as_str) == b.secret_key.as_deref().map(String::as_str)
         && same_cps(&a.vaults, &b.vaults)
+}
+
+/// Whether `a` and `b` hold the same entry for `account` apart from its audit head
+/// (and the MAC that covers it): no checkpoint, pending state or Secret Key changed.
+pub(crate) fn same_but_audit(a: &DeviceState, b: &DeviceState, account: &Id) -> bool {
+    match (a.accounts.get(account), b.accounts.get(account)) {
+        (None, None) => true,
+        (Some(x), Some(y)) => {
+            let pending = match (&x.pending, &y.pending) {
+                (None, None) => true,
+                (Some(p), Some(q)) => same_cps(p, q),
+                _ => false,
+            };
+            pending
+                && x.secret_key.as_deref().map(String::as_str) == y.secret_key.as_deref().map(String::as_str)
+                && same_cps(&x.vaults, &y.vaults)
+        }
+        _ => false,
+    }
 }
 
 /// Result of [`move_state`].
@@ -225,6 +252,106 @@ struct FileV1 {
     device_id: String,
     #[serde(default)]
     accounts: BTreeMap<String, EntryV1>,
+    /// Quick-unlock enrolments by account (see [`QuickEntry`]). Outside the
+    /// accounts' MACs on purpose: a failed PIN is counted, and the kill switch
+    /// removes enrolments, without the account key. Each wrap authenticates its own
+    /// settings (see `crate::quick`), so editing one only breaks it.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    quick: BTreeMap<String, QuickV1>,
+    /// Passkey (WebAuthn PRF) enrolments by account: a second slot next to
+    /// `quick`, so Touch ID or a PIN at the terminal and a passkey in the browser
+    /// can both be on.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    passkeys: BTreeMap<String, QuickV1>,
+    /// The hardware key Secret Keys are sealed to (see `crate::binding`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    binding: Option<crate::binding::BindingV1>,
+    /// Moves on at every kill switch: an enrolment started before one (password
+    /// checked, PIN still being typed) is refused instead of undoing it.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    quick_gen: u64,
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
+}
+
+#[derive(Serialize, Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
+struct QuickV1 {
+    kind: String,
+    backend: String,
+    blob: String,
+    peer: String,
+    salt: String,
+    binding: String,
+    sealed: String,
+    created_ms: u64,
+    fails: u32,
+}
+
+/// Which quick-unlock slot: hardware (Touch ID, PIN) or a passkey.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Slot {
+    /// Touch ID or a PIN, through this device's hardware.
+    Hardware,
+    /// A passkey with the WebAuthn PRF extension, through the web UI.
+    Passkey,
+}
+
+/// One account's quick-unlock enrolment on this device: its account key, wrapped
+/// under a key only this device's hardware (or a passkey) can give back.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QuickEntry {
+    /// `touch-id` or `pin`.
+    pub kind: String,
+    /// `enclave` (macOS Secure Enclave), or `software` (debug builds, for tests).
+    pub backend: String,
+    /// The hardware key, as the hardware gave it back (encrypted to itself).
+    pub blob: Vec<u8>,
+    /// The public key the hardware key agrees with.
+    pub peer: Vec<u8>,
+    /// Salt for stretching the PIN.
+    pub salt: [u8; 32],
+    /// Which header (password) the wrap was made under.
+    pub binding: [u8; 32],
+    /// The wrapped account key.
+    pub sealed: Vec<u8>,
+    /// When it was enrolled (ms since the epoch).
+    pub created_ms: u64,
+    /// Wrong PINs since the last success.
+    pub fails: u32,
+}
+
+impl QuickEntry {
+    fn to_v1(&self) -> QuickV1 {
+        QuickV1 {
+            kind: self.kind.clone(),
+            backend: self.backend.clone(),
+            blob: hex::encode(&self.blob),
+            peer: hex::encode(&self.peer),
+            salt: hex::encode(self.salt),
+            binding: hex::encode(self.binding),
+            sealed: hex::encode(&self.sealed),
+            created_ms: self.created_ms,
+            fails: self.fails,
+        }
+    }
+
+    fn from_v1(v: &QuickV1) -> Option<Self> {
+        let fixed = |s: &str| hex::decode(s).ok().and_then(|b| <[u8; 32]>::try_from(b).ok());
+        Some(Self {
+            kind: v.kind.clone(),
+            backend: v.backend.clone(),
+            blob: hex::decode(&v.blob).ok()?,
+            peer: hex::decode(&v.peer).ok()?,
+            salt: fixed(&v.salt)?,
+            binding: fixed(&v.binding)?,
+            sealed: hex::decode(&v.sealed).ok()?,
+            created_ms: v.created_ms,
+            fails: v.fails,
+        })
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -236,7 +363,18 @@ struct EntryV1 {
     /// A restore in progress (see [`AccountState::pending`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pending: Option<BTreeMap<String, CheckpointV1>>,
+    /// Where this device's audit log stood at its last write (see [`AccountState::audit`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    audit: Option<AuditHeadV1>,
     mac: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct AuditHeadV1 {
+    count: u64,
+    hash: String,
+    len: u64,
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -259,6 +397,28 @@ pub struct AccountState {
     /// and the restored file openable, whichever is on disk. Ordinary saves keep it;
     /// it goes once a session on the restored history saves, or by a rewind.
     pub pending: Option<BTreeMap<Id, Checkpoint>>,
+    /// Where this device's audit log of the account stood after its last write. Kept
+    /// here, under the entry's MAC, so a log with records cut off its end (or
+    /// replaced by an older copy) is detected. Saves never take it from the caller:
+    /// they keep what is on disk; only [`DeviceState::commit_audit`] moves it.
+    pub audit: Option<AuditHead>,
+}
+
+/// What a save does to the audit head.
+enum AuditChange {
+    Set(AuditHead),
+    Forget,
+}
+
+/// A position in an audit log (see `passback_format::audit`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AuditHead {
+    /// Chained records up to here.
+    pub count: u64,
+    /// Chain hash after them.
+    pub hash: [u8; 32],
+    /// File length up to here (checkpoint records included).
+    pub len: u64,
 }
 
 /// The device state file, loaded.
@@ -266,6 +426,10 @@ pub struct DeviceState {
     path: PathBuf,
     device_id: Id,
     accounts: BTreeMap<Id, EntryV1>,
+    quick: BTreeMap<Id, QuickV1>,
+    passkeys: BTreeMap<Id, QuickV1>,
+    binding: Option<crate::binding::BindingV1>,
+    quick_gen: u64,
     /// Whether `device_id` came from the file (true) or was generated because the
     /// file didn't exist yet (false, so another process may persist first).
     persisted_id: bool,
@@ -369,6 +533,10 @@ impl DeviceState {
                     path,
                     device_id,
                     accounts: BTreeMap::new(),
+                    quick: BTreeMap::new(),
+                    passkeys: BTreeMap::new(),
+                    binding: None,
+                    quick_gen: 0,
                     persisted_id: false,
                     resolved,
                 })
@@ -396,10 +564,22 @@ impl DeviceState {
         for (k, e) in f.accounts {
             accounts.insert(parse_id(&k).ok_or_else(corrupt)?, e);
         }
+        let mut quick = BTreeMap::new();
+        for (k, e) in f.quick {
+            quick.insert(parse_id(&k).ok_or_else(corrupt)?, e);
+        }
+        let mut passkeys = BTreeMap::new();
+        for (k, e) in f.passkeys {
+            passkeys.insert(parse_id(&k).ok_or_else(corrupt)?, e);
+        }
         Ok(Self {
             path,
             device_id,
             accounts,
+            quick,
+            passkeys,
+            binding: f.binding,
+            quick_gen: f.quick_gen,
             persisted_id: true,
             resolved: false,
         })
@@ -412,12 +592,76 @@ impl DeviceState {
 
     /// The stored Secret Key for an account, *before* unlocking (it's needed to
     /// unlock). Unverified: a wrong value just makes unlocking fail.
+    /// `None` too when it is sealed to a hardware key that doesn't open here
+    /// (opening then reports [`DeviceError::Bound`]).
     pub fn secret_key(&self, account: &Id) -> Option<SecretKey> {
+        let text = self.accounts.get(account)?.secret_key.as_deref()?;
+        self.read_secret_key(account, text).ok()
+    }
+
+    /// A stored Secret Key: plain, or sealed to this device's binding key.
+    fn read_secret_key(&self, account: &Id, text: &str) -> Result<SecretKey, DeviceError> {
+        if text.starts_with(crate::binding::PREFIX) {
+            let b = self.binding.as_ref().ok_or(DeviceError::Bound)?;
+            return crate::binding::unseal(b, &self.device_id, account, text);
+        }
+        SecretKey::parse(text).map_err(|_| DeviceError::Tampered)
+    }
+
+    /// How a Secret Key is stored: sealed while this device has a binding key that
+    /// opens here, plain otherwise.
+    fn store_secret_key(&self, account: &Id, sk: &SecretKey) -> Result<Zeroizing<String>, DeviceError> {
+        match &self.binding {
+            Some(b) if crate::binding::usable(b, &self.device_id) => {
+                // The same key sealed already: kept as it is, so a save that changes
+                // nothing else (an audit head) leaves the entry's Secret Key text alone.
+                if let Some(existing) = self.accounts.get(account).and_then(|e| e.secret_key.as_ref())
+                    && existing.starts_with(crate::binding::PREFIX)
+                    && self
+                        .read_secret_key(account, existing)
+                        .is_ok_and(|k| bool::from(subtle::ConstantTimeEq::ct_eq(&k.expose()[..], &sk.expose()[..])))
+                {
+                    return Ok(existing.clone());
+                }
+                crate::binding::seal(b, &self.device_id, account, sk)
+            }
+            _ => Ok(sk.to_display()),
+        }
+    }
+
+    /// The hardware backing this device's binding (`enclave`, `software`), if any
+    /// and if it opens here.
+    pub fn binding(&self) -> Option<&str> {
+        self.binding
+            .as_ref()
+            .filter(|b| crate::binding::usable(b, &self.device_id))
+            .map(|b| b.backend())
+    }
+
+    /// Whether `account`'s Secret Key is stored sealed to the binding key.
+    pub fn is_bound(&self, account: &Id) -> bool {
         self.accounts
-            .get(account)?
-            .secret_key
-            .as_deref()
-            .and_then(|s| SecretKey::parse(s).ok())
+            .get(account)
+            .and_then(|e| e.secret_key.as_deref())
+            .is_some_and(|t| t.starts_with(crate::binding::PREFIX))
+    }
+
+    /// Give this device a binding key (once; a key that doesn't open here is
+    /// replaced). Secret Keys are sealed to it as their accounts are next saved.
+    /// Whether a new key was made.
+    pub fn bind(&mut self) -> Result<bool, DeviceError> {
+        let device = self.device_id;
+        self.update(|fresh| {
+            if fresh
+                .binding
+                .as_ref()
+                .is_some_and(|b| crate::binding::usable(b, &device))
+            {
+                return Ok(false);
+            }
+            fresh.binding = Some(crate::binding::create(&device)?);
+            Ok(true)
+        })?
     }
 
     /// Verified state of an account, or `None` if this device has no entry for it.
@@ -428,13 +672,31 @@ impl DeviceState {
         let checkpoints = parse_cps(&e.vaults)?;
         let pending = e.pending.as_ref().map(parse_cps).transpose()?;
         let secret_key = match &e.secret_key {
-            Some(s) => Some(SecretKey::parse(s).map_err(|_| DeviceError::Tampered)?),
+            Some(s) => match self.read_secret_key(account, s) {
+                Ok(k) => Some(k),
+                // Sealed to a key that doesn't open here: the Secret Key the user
+                // typed, if any, stands in (the MAC below checks it is this one).
+                Err(DeviceError::Bound) => Some(crate::binding::given(account).ok_or(DeviceError::Bound)?),
+                Err(e) => return Err(e),
+            },
+            None => None,
+        };
+        let audit = match &e.audit {
+            Some(a) => Some(AuditHead {
+                count: a.count,
+                hash: hex::decode(&a.hash)
+                    .ok()
+                    .and_then(|h| h.try_into().ok())
+                    .ok_or(DeviceError::Tampered)?,
+                len: a.len,
+            }),
             None => None,
         };
         let state = AccountState {
             secret_key,
             checkpoints,
             pending,
+            audit,
         };
         let want = self.mac(account, &state, ak);
         let got = hex::decode(&e.mac).map_err(|_| DeviceError::Tampered)?;
@@ -446,14 +708,24 @@ impl DeviceState {
 
     /// Replace an account's entry in memory only. Use [`DeviceState::commit_account`]
     /// to persist.
-    pub fn set_account(&mut self, account: &Id, ak: &AccountKey, state: &AccountState) {
+    pub fn set_account(&mut self, account: &Id, ak: &AccountKey, state: &AccountState) -> Result<(), DeviceError> {
         let entry = EntryV1 {
-            secret_key: state.secret_key.as_ref().map(|k| k.to_display()),
+            secret_key: state
+                .secret_key
+                .as_ref()
+                .map(|k| self.store_secret_key(account, k))
+                .transpose()?,
             vaults: write_cps(&state.checkpoints),
             pending: state.pending.as_ref().map(write_cps),
+            audit: state.audit.map(|a| AuditHeadV1 {
+                count: a.count,
+                hash: hex::encode(a.hash),
+                len: a.len,
+            }),
             mac: hex::encode(self.mac(account, state, ak)),
         };
         self.accounts.insert(*account, entry);
+        Ok(())
     }
 
     /// Persist an account's state safely next to other processes and vaults: lock the
@@ -492,6 +764,46 @@ impl DeviceState {
         in_history: Option<&dyn Fn(&Checkpoint) -> bool>,
         carry_pending: bool,
     ) -> Result<(), DeviceError> {
+        self.save_entry(account, ak, state, in_history, carry_pending, None)
+    }
+
+    /// Record that this device's audit log of `account` now stands at `head`: same
+    /// locking, re-read and atomic write as [`DeviceState::commit_account`], changing
+    /// only the audit head (the rest of the entry stays as on disk). Refuses to move
+    /// it back (`Stale`): two writers of one log take its lock, so a lower head on
+    /// this call means another session already wrote past it.
+    pub fn commit_audit(&mut self, account: &Id, ak: &AccountKey, head: AuditHead) -> Result<(), DeviceError> {
+        self.save_entry(
+            account,
+            ak,
+            &AccountState::default(),
+            None,
+            true,
+            Some(AuditChange::Set(head)),
+        )
+    }
+
+    /// Forget the audit head (after the log was set aside by `audit reset`).
+    pub fn forget_audit(&mut self, account: &Id, ak: &AccountKey) -> Result<(), DeviceError> {
+        self.save_entry(
+            account,
+            ak,
+            &AccountState::default(),
+            None,
+            true,
+            Some(AuditChange::Forget),
+        )
+    }
+
+    fn save_entry(
+        &mut self,
+        account: &Id,
+        ak: &AccountKey,
+        state: &AccountState,
+        in_history: Option<&dyn Fn(&Checkpoint) -> bool>,
+        carry_pending: bool,
+        audit: Option<AuditChange>,
+    ) -> Result<(), DeviceError> {
         if let Some(dir) = self.path.parent() {
             fsutil::create_private_dir(dir)?;
         }
@@ -519,6 +831,24 @@ impl DeviceState {
         // one written, unopenable. It goes only once this session's history contains
         // it (the restored file was opened and moved on), or by a rewind.
         let mut carried = None;
+        // The audit head always comes from disk (or from `audit` when that is what
+        // this save is for): a session's own copy may be behind the log.
+        let on_disk_audit = fresh.account(account, ak).ok().flatten().and_then(|s| s.audit);
+        if let Some(change) = audit {
+            let new = match change {
+                AuditChange::Set(new) => {
+                    if on_disk_audit.is_some_and(|old| old.count > new.count || old.len > new.len) {
+                        return Err(DeviceError::Stale);
+                    }
+                    Some(new)
+                }
+                AuditChange::Forget => None,
+            };
+            let current = fresh.account(account, ak)?.unwrap_or_default();
+            let with = AccountState { audit: new, ..current };
+            fresh.set_account(account, ak, &with)?;
+            return fresh.finish_save(self);
+        }
         match in_history {
             Some(in_history) => {
                 if let Some(on_disk) = fresh.account(account, ak)? {
@@ -543,26 +873,41 @@ impl DeviceState {
                 }
             }
         }
-        match carried {
-            Some(pending) if state.pending.is_none() => {
-                let with = AccountState {
-                    secret_key: state.secret_key.as_ref().map(|k| SecretKey::from_bytes(*k.expose())),
-                    checkpoints: state.checkpoints.clone(),
-                    pending: Some(pending),
-                };
-                fresh.set_account(account, ak, &with);
-            }
-            _ => fresh.set_account(account, ak, state),
+        let with = AccountState {
+            secret_key: state.secret_key.as_ref().map(|k| SecretKey::from_bytes(*k.expose())),
+            checkpoints: state.checkpoints.clone(),
+            pending: match carried {
+                Some(pending) if state.pending.is_none() => Some(pending),
+                _ => state.pending.clone(),
+            },
+            audit: on_disk_audit,
+        };
+        fresh.set_account(account, ak, &with)?;
+        fresh.finish_save(self)
+        // `lock` (taken above) is released when this returns.
+    }
+
+    /// Write `self` (a fresh copy with one entry changed, under the lock) and make it
+    /// `into`'s state.
+    fn finish_save(mut self, into: &mut DeviceState) -> Result<(), DeviceError> {
+        // A binding key that doesn't open here (copied from another machine, or its
+        // key is gone) protects nothing on this one: Secret Keys saved from now on
+        // are stored plain (see `store_secret_key`), and it goes.
+        if self
+            .binding
+            .as_ref()
+            .is_some_and(|b| !crate::binding::usable(b, &self.device_id))
+        {
+            self.binding = None;
         }
-        let bytes = fresh.to_bytes()?;
+        let bytes = self.to_bytes()?;
         if bytes.len() as u64 > MAX_DEVICE_FILE {
-            return Err(DeviceError::Corrupt(self.path.clone()));
+            return Err(DeviceError::Corrupt(into.path.clone()));
         }
-        fsutil::write_atomic(&self.path, &bytes)?;
-        fresh.persisted_id = true;
-        *self = fresh;
+        fsutil::write_atomic(&into.path, &bytes)?;
+        self.persisted_id = true;
+        *into = self;
         Ok(())
-        // `lock` is released on drop.
     }
 
     /// Replace an account's checkpoints with `state` even if that moves them back:
@@ -577,12 +922,147 @@ impl DeviceState {
         self.save_account(account, ak, state, None, false)
     }
 
+    /// An account's quick-unlock enrolment on this device, as stored (unverified: the
+    /// wrap authenticates itself when used). A malformed one reads as none.
+    pub fn quick(&self, account: &Id) -> Option<QuickEntry> {
+        self.quick_in(Slot::Hardware, account)
+    }
+
+    /// An account's enrolment in `slot`, as stored (see [`DeviceState::quick`]).
+    pub fn quick_in(&self, slot: Slot, account: &Id) -> Option<QuickEntry> {
+        self.slot(slot).get(account).and_then(QuickEntry::from_v1)
+    }
+
+    fn slot(&self, slot: Slot) -> &BTreeMap<Id, QuickV1> {
+        match slot {
+            Slot::Hardware => &self.quick,
+            Slot::Passkey => &self.passkeys,
+        }
+    }
+
+    /// Accounts with a quick-unlock enrolment here.
+    pub fn quick_accounts(&self) -> Vec<Id> {
+        self.quick.keys().copied().collect()
+    }
+
+    /// Change quick-unlock enrolments, persisted the way every save is (device-state
+    /// lock, fresh re-read, atomic write); no account key needed. `f` gets the
+    /// enrolments as on disk and returns what to keep for each account it touches.
+    pub fn update_quick<R>(
+        &mut self,
+        f: impl FnOnce(&mut BTreeMap<Id, Option<QuickEntry>>) -> R,
+    ) -> Result<R, DeviceError> {
+        self.update_slot(Slot::Hardware, f)
+    }
+
+    /// [`DeviceState::update_quick`] for `slot`.
+    pub fn update_slot<R>(
+        &mut self,
+        slot: Slot,
+        f: impl FnOnce(&mut BTreeMap<Id, Option<QuickEntry>>) -> R,
+    ) -> Result<R, DeviceError> {
+        self.update(|fresh| {
+            let map = match slot {
+                Slot::Hardware => &mut fresh.quick,
+                Slot::Passkey => &mut fresh.passkeys,
+            };
+            let mut view: BTreeMap<Id, Option<QuickEntry>> =
+                map.iter().map(|(k, v)| (*k, QuickEntry::from_v1(v))).collect();
+            let r = f(&mut view);
+            *map = view
+                .into_iter()
+                .filter_map(|(k, v)| v.map(|v| (k, v.to_v1())))
+                .collect();
+            r
+        })
+    }
+
+    /// The kill-switch generation as last read.
+    pub fn quick_gen(&self) -> u64 {
+        self.quick_gen
+    }
+
+    /// Add an enrolment in `slot`, unless the kill switch was used since generation
+    /// `seen` (then nothing is written and the result is false).
+    pub(crate) fn enroll_slot(
+        &mut self,
+        slot: Slot,
+        account: &Id,
+        e: QuickEntry,
+        seen: u64,
+    ) -> Result<bool, DeviceError> {
+        self.update(|fresh| {
+            if fresh.quick_gen != seen {
+                return false;
+            }
+            let map = match slot {
+                Slot::Hardware => &mut fresh.quick,
+                Slot::Passkey => &mut fresh.passkeys,
+            };
+            map.insert(*account, e.to_v1());
+            true
+        })
+    }
+
+    /// Remove every enrolment of both slots and move the kill-switch generation on.
+    /// How many there were.
+    pub(crate) fn kill_quick(&mut self) -> Result<usize, DeviceError> {
+        self.update(|fresh| {
+            let n = fresh.quick.len() + fresh.passkeys.len();
+            fresh.quick.clear();
+            fresh.passkeys.clear();
+            fresh.quick_gen = fresh.quick_gen.wrapping_add(1);
+            n
+        })
+    }
+
+    /// Read again from disk (another process or session may have changed it).
+    pub(crate) fn reload(&mut self) -> Result<(), DeviceError> {
+        let fresh = Self::read(self.path.clone(), self.resolved)?;
+        if fresh.persisted_id && self.persisted_id && fresh.device_id != self.device_id {
+            return Err(DeviceError::Tampered);
+        }
+        if fresh.persisted_id {
+            *self = fresh;
+        }
+        Ok(())
+    }
+
+    /// Change device-wide parts (quick unlock, binding) under the lock, on a fresh
+    /// read, and write.
+    fn update<R>(&mut self, f: impl FnOnce(&mut DeviceState) -> R) -> Result<R, DeviceError> {
+        if let Some(dir) = self.path.parent() {
+            fsutil::create_private_dir(dir)?;
+        }
+        if !self.resolved {
+            self.path = fsutil::canonical(&self.path)?;
+            self.resolved = true;
+        }
+        let lock = passback_harden::fs::open_lock_private(&lock_path(&self.path)?)?;
+        lock.lock()?;
+        fsutil::remove_abandoned_temps(&self.path)?;
+        let mut fresh = Self::read(self.path.clone(), true)?;
+        if fresh.persisted_id && self.persisted_id && fresh.device_id != self.device_id {
+            return Err(DeviceError::Tampered);
+        }
+        if !fresh.persisted_id {
+            fresh.device_id = self.device_id;
+        }
+        let r = f(&mut fresh);
+        fresh.finish_save(self)?;
+        Ok(r)
+    }
+
     /// Serialized file contents (zeroized when dropped: they include Secret Keys).
     pub fn to_bytes(&self) -> Result<Zeroizing<Vec<u8>>, DeviceError> {
         let f = FileV1 {
             v: 1,
             device_id: hex::encode(self.device_id),
             accounts: self.accounts.iter().map(|(k, e)| (hex::encode(k), e.clone())).collect(),
+            quick: self.quick.iter().map(|(k, e)| (hex::encode(k), e.clone())).collect(),
+            passkeys: self.passkeys.iter().map(|(k, e)| (hex::encode(k), e.clone())).collect(),
+            binding: self.binding.clone(),
+            quick_gen: self.quick_gen,
         };
         // Serialize into a buffer that is allocated once and never grows: a reallocation
         // would leave a copy of the Secret Keys in freed memory. Anything larger than
@@ -595,7 +1075,8 @@ impl DeviceState {
     fn mac(&self, account: &Id, state: &AccountState, ak: &AccountKey) -> [u8; 32] {
         // Sized up front: the buffer holds the Secret Key and must never be reallocated
         // (a reallocation would leave a copy in freed memory).
-        let pending = state.pending.as_ref().map_or(0, |p| 5 + p.len() * 56);
+        let pending =
+            state.pending.as_ref().map_or(0, |p| 5 + p.len() * 56) + if state.audit.is_some() { 49 } else { 0 };
         let mut w = Writer::with_capacity(16 + 16 + 1 + 16 + 4 + state.checkpoints.len() * 56 + pending);
         w.fixed(&self.device_id).fixed(account);
         match &state.secret_key {
@@ -612,6 +1093,9 @@ impl DeviceState {
             for c in p.values() {
                 w.fixed(&c.to_bytes());
             }
+        }
+        if let Some(a) = &state.audit {
+            w.u8(2).u64(a.count).fixed(&a.hash).u64(a.len);
         }
         let input = Zeroizing::new(w.finish());
         let key = hash::hkdf_key(ak.key().expose(), b"", b"passback/v1/device-state-mac");
@@ -697,6 +1181,7 @@ mod tests {
             secret_key: None,
             checkpoints: [(v, cp)].into(),
             pending: None,
+            audit: None,
         };
         s.commit_account(account, key, &state, &always).unwrap();
     }
@@ -733,6 +1218,7 @@ mod tests {
             secret_key: None,
             checkpoints: cps,
             pending,
+            audit: None,
         };
         // Two sessions read the same entry (say, one with a pending restore).
         let mut first = DeviceState::load(path.clone()).unwrap();
@@ -1121,6 +1607,7 @@ mod tests {
             secret_key: Some(sk),
             checkpoints: BTreeMap::new(),
             pending: None,
+            audit: None,
         };
         let printed = format!("{state:?}");
         assert!(!printed.contains(&text) && !printed.contains("171"), "{printed}");
@@ -1152,6 +1639,7 @@ mod tests {
             secret_key: None,
             checkpoints,
             pending: None,
+            audit: None,
         };
         assert!(matches!(
             state.commit_account(&[1; 16], &ak, &big, &always),

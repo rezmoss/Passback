@@ -113,6 +113,16 @@ impl Vault {
     /// both sides). Trashed items are found too. An id is matched before any content
     /// is read, so an item another version wrote never blocks finding the others.
     pub fn find(&self, query: &str) -> Result<Entry> {
+        let e = self.find_untracked(query)?;
+        self.touched
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((e.vault, e.id));
+        Ok(e)
+    }
+
+    /// [`Vault::find`] without recording the lookup as touched.
+    fn find_untracked(&self, query: &str) -> Result<Entry> {
         self.usable()?;
         let q = query.trim().to_ascii_lowercase();
         let is_hex = q.len() >= MIN_ID_PREFIX && q.len() <= 32 && q.bytes().all(|b| b.is_ascii_hexdigit());
@@ -192,6 +202,11 @@ impl Vault {
             }
         };
         let version = self.put(vault, &id, &json, now_ms)?;
+        // The new item is what the command touched (for its audit entry).
+        self.touched
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push((*vault, id));
         Ok(Entry {
             vault: *vault,
             id,

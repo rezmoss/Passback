@@ -8,6 +8,7 @@ rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
+passback-daemon = { path = "../passback-daemon" }
 passback-crypto = { path = "../passback-crypto" }
 passback-format = { path = "../passback-format" }
 passback-vault = { path = "../passback-vault" }

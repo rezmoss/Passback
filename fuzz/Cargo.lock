@@ -19,6 +19,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "aes"
+version = "0.9.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "fc0fc36d7440d015b45468ba08a21e80e056ebbd014c611c6298bb7503e04bd1"
+dependencies = [
+ "cipher",
+ "cpubits",
+ "cpufeatures",
+ "zeroize",
+]
+
+[[package]]
 name = "aho-corasick"
 version = "1.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -105,10 +117,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "block-padding"
+version = "0.4.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "710f1dd022ef4e93f8a438b4ba958de7f64308434fa6a87104481645cc30068b"
+dependencies = [
+ "hybrid-array",
+]
+
+[[package]]
 name = "bumpalo"
 version = "3.20.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "87a0cf66fd1eb2fb7b822cb78370d82303750809bc6ba855f3f58e517d3238db"
+
+[[package]]
+name = "cbc"
+version = "0.2.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "ce2dc9ee5f88d11e0beb842c88b33c8a5cf0d1329c4b19494af42b07dbfe8896"
+dependencies = [
+ "cipher",
+]
 
 [[package]]
 name = "cc"
@@ -166,6 +196,7 @@ dependencies = [
  "block-buffer",
  "crypto-common",
  "inout",
+ "zeroize",
 ]
 
 [[package]]
@@ -188,6 +219,12 @@ checksum = "144e7f1de087984240b7816d47f698b414979faa6f40839c5b86d6bd47db57b7"
 dependencies = [
  "rustversion",
 ]
+
+[[package]]
+name = "cpubits"
+version = "0.1.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "15b85f9c39137c3a891689859392b1bd49812121d0d61c9caf00d46ed5ce06ae"
 
 [[package]]
 name = "cpufeatures"
@@ -464,6 +501,7 @@ version = "0.2.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3a580c13f0ffc335ef42dd3f6b1a41b726051c5e1656d9a3aa6fddb3c5dfbbf9"
 dependencies = [
+ "block-padding",
  "hybrid-array",
 ]
 
@@ -644,6 +682,7 @@ dependencies = [
  "hmac",
  "ml-dsa",
  "ml-kem",
+ "passback-harden",
  "sha1",
  "sha2",
  "sha3 0.11.0",
@@ -651,6 +690,16 @@ dependencies = [
  "thiserror",
  "unicode-normalization",
  "x25519-dalek",
+ "zeroize",
+]
+
+[[package]]
+name = "passback-daemon"
+version = "0.1.0-alpha.4"
+dependencies = [
+ "base64",
+ "serde",
+ "serde_json",
  "zeroize",
 ]
 
@@ -686,10 +735,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "passback-platform"
+version = "0.1.0-alpha.4"
+dependencies = [
+ "libc",
+ "windows-sys 0.101.0",
+ "zeroize",
+]
+
+[[package]]
 name = "passback-testkit"
 version = "0.1.0-alpha.4"
 dependencies = [
  "passback-crypto",
+ "passback-daemon",
  "passback-format",
  "passback-vault",
 ]
@@ -698,7 +757,11 @@ dependencies = [
 name = "passback-vault"
 version = "0.1.0-alpha.4"
 dependencies = [
+ "aes",
+ "argon2",
  "base64",
+ "cbc",
+ "chacha20",
  "csv",
  "flate2",
  "hex",
@@ -706,8 +769,10 @@ dependencies = [
  "passback-crypto",
  "passback-format",
  "passback-harden",
+ "passback-platform",
  "quick-xml",
  "regex",
+ "salsa20",
  "serde",
  "serde_json",
  "sha1",
@@ -859,6 +924,16 @@ name = "ryu"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9774ba4a74de5f7b1c1451ed6cd5285a32eddb5cccb8cc655a4e50009e06477f"
+
+[[package]]
+name = "salsa20"
+version = "0.11.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2f874456e72520ff1375a06c588eaf074b0f01f9e9e1aada45bd9b7954a6e42c"
+dependencies = [
+ "cfg-if",
+ "cipher",
+]
 
 [[package]]
 name = "semver"
