@@ -112,6 +112,7 @@ cargo build --release -p passback
 | `passback backup list` / `create` / `restore` / `delete` | Backups of the vault file, made automatically after every change; restoring one keeps your current password |
 | `passback change-password` / `kdf upgrade` | New master password, or stronger Argon2id parameters; local backups follow |
 | `passback secret-key show` / `emergency-kit` | Your Secret Key, and a page to print and keep offline for opening the vault on a new device |
+| `passback quick-unlock on` / `off` / `status` | Touch ID or a PIN instead of the master password on this Mac, for 14 days (the key stays in the Secure Enclave; a password change, the kill switch or 5 wrong PINs turn it off) |
 | `passback audit show` / `reset` | This device's audit log of the vault: every unlock (failed ones too), view, reveal and change, encrypted, hash-chained and signed |
 | `passback device reset` | Trust the vault as it is now on this device, after a backup was restored on purpose elsewhere |
 | `passback version` | Version, target, compiled-in features |

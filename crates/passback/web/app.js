@@ -93,6 +93,35 @@ function showUnlock() {
   $("unlock-error").textContent = "";
   show("unlock");
   $("password").focus();
+  showQuick();
+}
+
+/** Offer quick unlock (Touch ID or PIN) if it is on for this vault on this device. */
+async function showQuick() {
+  const r = await api("GET", "/api/dashboard");
+  const kind = r.status === 200 ? r.data.quick_unlock : null;
+  $("quick").hidden = !kind;
+  if (!kind) return;
+  $("quick").dataset.kind = kind;
+  $("quick-pin").hidden = kind !== "pin";
+  $("quick-text").textContent =
+    kind === "pin" ? "Or the quick unlock PIN set up on this device:" : "Or Touch ID on this Mac:";
+  $("quick-go").textContent = kind === "pin" ? "Unlock with PIN" : "Unlock with Touch ID";
+}
+
+async function quickUnlock(ev) {
+  ev.preventDefault();
+  const kind = $("quick").dataset.kind;
+  const pin = $("quick-pin").value;
+  $("quick-pin").value = "";
+  $("unlock-error").textContent = kind === "pin" ? "Unlocking..." : "Touch the sensor on this Mac...";
+  const r = await api("POST", "/api/unlock", { quick: true, pin });
+  if (r.status === 200) {
+    open("items");
+  } else if (!(r.status === 401 && /paired/.test(r.data.error || "")) || !common(r)) {
+    $("unlock-error").textContent = r.data.error || "quick unlock did not work";
+    showQuick();
+  }
 }
 
 async function unlock(ev) {
@@ -767,6 +796,7 @@ async function start() {
 document.addEventListener("DOMContentLoaded", () => {
   for (const t of document.querySelectorAll(".tab")) t.addEventListener("click", () => open(t.dataset.view));
   $("unlock-form").addEventListener("submit", unlock);
+  $("quick-form").addEventListener("submit", quickUnlock);
   $("new-item").addEventListener("click", () => editItem(null));
   $("show-trash").addEventListener("change", loadItems);
   $("modal").addEventListener("click", (ev) => {

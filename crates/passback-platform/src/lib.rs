@@ -1,5 +1,6 @@
 //! OS services the local daemon needs: who is at the other end of a local socket
-//! (user, process, terminal session), and stopping a process.
+//! (user, process, terminal session), stopping a process, and hardware keys for
+//! quick unlock (the macOS Secure Enclave).
 //!
 //! Like `passback-harden`, this crate may use `unsafe` for OS calls; every block has
 //! a `// SAFETY:` comment. Everything else in Passback forbids it.
@@ -9,6 +10,9 @@
 use std::io;
 
 pub mod ipc;
+
+#[cfg(target_os = "macos")]
+pub mod enclave;
 
 /// The process at the other end of a local socket, as the kernel reports it when
 /// the connection was made (not what the client says about itself).

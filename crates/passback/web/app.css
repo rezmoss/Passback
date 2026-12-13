@@ -65,6 +65,7 @@ form input { flex: 1; }
 .form { display: grid; grid-template-columns: max-content 1fr; gap: 8px 12px; align-items: center; }
 .form textarea { font: inherit; min-height: 80px; color: var(--text); background: var(--panel); border: 1px solid var(--line); border-radius: 6px; padding: 6px 8px; }
 .form select { font: inherit; }
+#quick form { margin-top: 4px; }
 .frow { display: flex; gap: 6px; align-items: center; margin-bottom: 6px; }
 .frow input[type=text], .frow input[type=password] { flex: 1; }
 .link { color: var(--accent); cursor: pointer; text-decoration: underline; background: none; border: none; padding: 0; }

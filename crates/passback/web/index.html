@@ -36,6 +36,13 @@
       <input type="password" id="password" placeholder="Master password" autocomplete="off" required>
       <button type="submit">Unlock</button>
     </form>
+    <div id="quick" hidden>
+      <p id="quick-text" class="muted"></p>
+      <form id="quick-form" autocomplete="off">
+        <input type="password" id="quick-pin" placeholder="PIN" autocomplete="off">
+        <button type="submit" id="quick-go"></button>
+      </form>
+    </div>
     <p id="unlock-error" class="error"></p>
   </section>
 

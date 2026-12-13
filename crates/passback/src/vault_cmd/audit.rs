@@ -118,6 +118,7 @@ fn describe(cmd: &VaultCmd) -> (&'static str, String) {
         C::Audit(AuditCmd::Show { .. }) => ("audit-read", String::new()),
         C::Audit(AuditCmd::Reset) => ("audit-reset", String::new()),
         C::Ui { .. } => ("web-pair", String::new()),
+        C::QuickUnlock(_) => ("quick-unlock-on", String::new()),
         C::Init { .. } | C::Strength => ("access", String::new()),
     };
     (action, clean(&detail))
@@ -163,6 +164,17 @@ pub(super) fn log_access(v: &mut Vault) {
 pub(super) fn log_unlock(v: &mut Vault) -> Res<()> {
     v.set_client(&client());
     v.audit("unlock", None, None, "", now_ms())?;
+    Ok(())
+}
+
+/// Log an unlock through quick unlock (Touch ID, PIN).
+pub(super) fn log_quick_unlock(v: &mut Vault) -> Res<()> {
+    v.set_client(&client());
+    let how = v.quick_kind().map_or("quick unlock", |k| match k {
+        passback_vault::quick::Kind::TouchId => "quick unlock (Touch ID)",
+        passback_vault::quick::Kind::Pin => "quick unlock (PIN)",
+    });
+    v.audit("unlock", None, None, how, now_ms())?;
     Ok(())
 }
 

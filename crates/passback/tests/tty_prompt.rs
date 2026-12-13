@@ -21,6 +21,11 @@ use common::{Home, PW};
 
 const DEADLINE: Duration = Duration::from_secs(60);
 
+thread_local! {
+    /// Run the binary with the debug-only software quick-unlock backend.
+    static QUICK_SOFTWARE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 struct KillOnDrop(std::process::Child);
 
 impl Drop for KillOnDrop {
@@ -75,6 +80,9 @@ fn run_tty(h: &Home, args: &[&str], typed: &[&[u8]], waits: &[&str], piped: Opti
         None => c.stdin(Stdio::null()),
     };
     c.stdout(Stdio::null()).stderr(Stdio::null());
+    if QUICK_SOFTWARE.with(std::cell::Cell::get) {
+        c.env("PASSBACK_TEST_QUICK", "software");
+    }
     // SAFETY: only async-signal-safe calls between fork and exec.
     unsafe {
         c.pre_exec(move || {
@@ -108,7 +116,8 @@ fn run_tty(h: &Home, args: &[&str], typed: &[&[u8]], waits: &[&str], piped: Opti
         });
     }
     let start = Instant::now();
-    while !String::from_utf8_lossy(&shown.lock().unwrap()).contains("password: ") {
+    let first = waits.first().copied().unwrap_or("password: ");
+    while !String::from_utf8_lossy(&shown.lock().unwrap()).contains(first) {
         assert!(start.elapsed() < DEADLINE, "no prompt appeared");
         std::thread::sleep(Duration::from_millis(20));
     }
@@ -496,4 +505,86 @@ fn strength_and_totp_seed_prompts_hide_what_is_typed() {
         String::from_utf8_lossy(&out.stdout).trim(),
         "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"
     );
+}
+
+const PIN_PROMPT: &str = "Quick unlock PIN (empty for the master password): ";
+
+/// Quick unlock with a PIN at the terminal (software backend: debug builds only;
+/// the Secure Enclave itself is tested in `passback-vault`). What breaks without
+/// it: the PIN isn't offered, a wrong one opens the vault, the password isn't the
+/// fallback, a script is asked for a PIN, or the kill switch leaves it on.
+#[cfg(debug_assertions)]
+#[test]
+fn a_quick_unlock_pin_stands_in_for_the_password_at_the_terminal() {
+    QUICK_SOFTWARE.with(|q| q.set(true));
+    let h = Home::new();
+    h.init(&[]);
+    let quick = |args: &[&str], stdin: &str| {
+        h.cmd(args)
+            .env("PASSBACK_TEST_QUICK", "software")
+            .write_stdin(stdin.to_owned())
+            .output()
+            .unwrap()
+    };
+    let out = quick(
+        &["quick-unlock", "on", "--pin", "--password-stdin"],
+        &format!("{PW}\n12345\n"),
+    );
+    assert_eq!(out.status.code(), Some(2), "a 5-character PIN is refused");
+    let out = quick(
+        &["quick-unlock", "on", "--pin", "--password-stdin"],
+        &format!("{PW}\n246810\n"),
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", common::text(&out.stderr));
+    let st: serde_json::Value =
+        serde_json::from_slice(&quick(&["quick-unlock", "status", "--json"], "").stdout).unwrap();
+    assert_eq!((st["on"].clone(), st["kind"].clone()), (true.into(), "pin".into()));
+
+    // The PIN instead of the password.
+    let (code, shown) = journey(&h, &["list"], &[(PIN_PROMPT, b"246810\n")]);
+    assert_eq!(code, 0, "{shown}");
+    assert!(!shown.contains("Master password"), "{shown}");
+    assert!(!shown.contains("246810"), "the PIN is not echoed");
+    // A wrong PIN: said, counted, then the password.
+    let pw = format!("{PW}\n");
+    let (code, shown) = journey(
+        &h,
+        &["list"],
+        &[(PIN_PROMPT, b"000000\n"), ("Master password: ", pw.as_bytes())],
+    );
+    assert_eq!(code, 0, "{shown}");
+    let st: serde_json::Value =
+        serde_json::from_slice(&quick(&["quick-unlock", "status", "--json"], "").stdout).unwrap();
+    assert_eq!(st["wrong_pins"], 1, "the wrong PIN was counted");
+    // An empty PIN goes straight to the password.
+    let (code, shown) = journey(
+        &h,
+        &["list"],
+        &[(PIN_PROMPT, b"\n"), ("Master password: ", pw.as_bytes())],
+    );
+    assert_eq!(code, 0, "{shown}");
+    // A script is never asked for the PIN: stdin holds exactly the password.
+    assert_eq!(common::code(&quick(&["list", "--password-stdin"], &pw)), 0);
+    // Steps that always want the password don't take the PIN.
+    let (code, shown) = journey(&h, &["secret-key", "show"], &[("Master password: ", pw.as_bytes())]);
+    assert_eq!(code, 0, "{shown}");
+    assert!(!shown.contains(PIN_PROMPT), "{shown}");
+
+    let log = h.json(&[PW], &["audit", "show"]);
+    let details: Vec<&str> = log["log"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|r| r["detail"].as_str())
+        .collect();
+    assert!(details.contains(&"quick unlock (PIN)"), "{details:?}");
+
+    // The kill switch turns it off, daemon or not.
+    assert_eq!(common::code(&quick(&["kill"], "")), 0);
+    let st: serde_json::Value =
+        serde_json::from_slice(&quick(&["quick-unlock", "status", "--json"], "").stdout).unwrap();
+    assert_eq!(st["on"], false);
+    let (code, shown) = journey(&h, &["list"], &[("Master password: ", pw.as_bytes())]);
+    assert_eq!(code, 0, "{shown}");
+    assert!(!shown.contains(PIN_PROMPT));
 }

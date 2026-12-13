@@ -226,6 +226,81 @@ struct FileV1 {
     device_id: String,
     #[serde(default)]
     accounts: BTreeMap<String, EntryV1>,
+    /// Quick-unlock enrolments by account (see [`QuickEntry`]). Outside the
+    /// accounts' MACs on purpose: a failed PIN is counted, and the kill switch
+    /// removes enrolments, without the account key. Each wrap authenticates its own
+    /// settings (see `crate::quick`), so editing one only breaks it.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    quick: BTreeMap<String, QuickV1>,
+}
+
+#[derive(Serialize, Deserialize, Clone)]
+#[serde(deny_unknown_fields)]
+struct QuickV1 {
+    kind: String,
+    backend: String,
+    blob: String,
+    peer: String,
+    salt: String,
+    binding: String,
+    sealed: String,
+    created_ms: u64,
+    fails: u32,
+}
+
+/// One account's quick-unlock enrolment on this device: its account key, wrapped
+/// under a key only this device's hardware (or a passkey) can give back.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct QuickEntry {
+    /// `touch-id` or `pin`.
+    pub kind: String,
+    /// `enclave` (macOS Secure Enclave), or `software` (debug builds, for tests).
+    pub backend: String,
+    /// The hardware key, as the hardware gave it back (encrypted to itself).
+    pub blob: Vec<u8>,
+    /// The public key the hardware key agrees with.
+    pub peer: Vec<u8>,
+    /// Salt for stretching the PIN.
+    pub salt: [u8; 32],
+    /// Which header (password) the wrap was made under.
+    pub binding: [u8; 32],
+    /// The wrapped account key.
+    pub sealed: Vec<u8>,
+    /// When it was enrolled (ms since the epoch).
+    pub created_ms: u64,
+    /// Wrong PINs since the last success.
+    pub fails: u32,
+}
+
+impl QuickEntry {
+    fn to_v1(&self) -> QuickV1 {
+        QuickV1 {
+            kind: self.kind.clone(),
+            backend: self.backend.clone(),
+            blob: hex::encode(&self.blob),
+            peer: hex::encode(&self.peer),
+            salt: hex::encode(self.salt),
+            binding: hex::encode(self.binding),
+            sealed: hex::encode(&self.sealed),
+            created_ms: self.created_ms,
+            fails: self.fails,
+        }
+    }
+
+    fn from_v1(v: &QuickV1) -> Option<Self> {
+        let fixed = |s: &str| hex::decode(s).ok().and_then(|b| <[u8; 32]>::try_from(b).ok());
+        Some(Self {
+            kind: v.kind.clone(),
+            backend: v.backend.clone(),
+            blob: hex::decode(&v.blob).ok()?,
+            peer: hex::decode(&v.peer).ok()?,
+            salt: fixed(&v.salt)?,
+            binding: fixed(&v.binding)?,
+            sealed: hex::decode(&v.sealed).ok()?,
+            created_ms: v.created_ms,
+            fails: v.fails,
+        })
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -300,6 +375,7 @@ pub struct DeviceState {
     path: PathBuf,
     device_id: Id,
     accounts: BTreeMap<Id, EntryV1>,
+    quick: BTreeMap<Id, QuickV1>,
     /// Whether `device_id` came from the file (true) or was generated because the
     /// file didn't exist yet (false, so another process may persist first).
     persisted_id: bool,
@@ -403,6 +479,7 @@ impl DeviceState {
                     path,
                     device_id,
                     accounts: BTreeMap::new(),
+                    quick: BTreeMap::new(),
                     persisted_id: false,
                     resolved,
                 })
@@ -430,10 +507,15 @@ impl DeviceState {
         for (k, e) in f.accounts {
             accounts.insert(parse_id(&k).ok_or_else(corrupt)?, e);
         }
+        let mut quick = BTreeMap::new();
+        for (k, e) in f.quick {
+            quick.insert(parse_id(&k).ok_or_else(corrupt)?, e);
+        }
         Ok(Self {
             path,
             device_id,
             accounts,
+            quick,
             persisted_id: true,
             resolved: false,
         })
@@ -691,12 +773,59 @@ impl DeviceState {
         self.save_account(account, ak, state, None, false)
     }
 
+    /// An account's quick-unlock enrolment on this device, as stored (unverified: the
+    /// wrap authenticates itself when used). A malformed one reads as none.
+    pub fn quick(&self, account: &Id) -> Option<QuickEntry> {
+        self.quick.get(account).and_then(QuickEntry::from_v1)
+    }
+
+    /// Accounts with a quick-unlock enrolment here.
+    pub fn quick_accounts(&self) -> Vec<Id> {
+        self.quick.keys().copied().collect()
+    }
+
+    /// Change quick-unlock enrolments, persisted the way every save is (device-state
+    /// lock, fresh re-read, atomic write); no account key needed. `f` gets the
+    /// enrolments as on disk and returns what to keep for each account it touches.
+    pub fn update_quick<R>(
+        &mut self,
+        f: impl FnOnce(&mut BTreeMap<Id, Option<QuickEntry>>) -> R,
+    ) -> Result<R, DeviceError> {
+        if let Some(dir) = self.path.parent() {
+            fsutil::create_private_dir(dir)?;
+        }
+        if !self.resolved {
+            self.path = fsutil::canonical(&self.path)?;
+            self.resolved = true;
+        }
+        let lock = passback_harden::fs::open_lock_private(&lock_path(&self.path)?)?;
+        lock.lock()?;
+        fsutil::remove_abandoned_temps(&self.path)?;
+        let mut fresh = Self::read(self.path.clone(), true)?;
+        if fresh.persisted_id && self.persisted_id && fresh.device_id != self.device_id {
+            return Err(DeviceError::Tampered);
+        }
+        if !fresh.persisted_id {
+            fresh.device_id = self.device_id;
+        }
+        let mut view: BTreeMap<Id, Option<QuickEntry>> =
+            fresh.quick.iter().map(|(k, v)| (*k, QuickEntry::from_v1(v))).collect();
+        let r = f(&mut view);
+        fresh.quick = view
+            .into_iter()
+            .filter_map(|(k, v)| v.map(|v| (k, v.to_v1())))
+            .collect();
+        fresh.finish_save(self)?;
+        Ok(r)
+    }
+
     /// Serialized file contents (zeroized when dropped: they include Secret Keys).
     pub fn to_bytes(&self) -> Result<Zeroizing<Vec<u8>>, DeviceError> {
         let f = FileV1 {
             v: 1,
             device_id: hex::encode(self.device_id),
             accounts: self.accounts.iter().map(|(k, e)| (hex::encode(k), e.clone())).collect(),
+            quick: self.quick.iter().map(|(k, e)| (hex::encode(k), e.clone())).collect(),
         };
         // Serialize into a buffer that is allocated once and never grows: a reallocation
         // would leave a copy of the Secret Keys in freed memory. Anything larger than

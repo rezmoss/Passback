@@ -77,6 +77,7 @@ struct State {
 /// What every web request needs to run a command like a CLI client would.
 struct Context {
     args: crate::vault_cmd::VaultArgs,
+    device: std::path::PathBuf,
     hardening: passback_harden::Report,
     vault: String,
     workdir: std::path::PathBuf,
@@ -114,7 +115,17 @@ pub(crate) fn dashboard() -> serde_json::Value {
         "killed": killed,
         "terminal_sessions": sessions,
         "browser_sessions": web,
+        "quick_unlock": quick_kind(),
     })
+}
+
+/// The quick unlock on for the daemon's vault on this device (`touch-id`, `pin`), so
+/// the page can offer it.
+fn quick_kind() -> Option<&'static str> {
+    let ctx = CONTEXT.get()?;
+    let env = passback_vault::paths::Env::from_process();
+    let paths = passback_vault::paths::Paths::resolve(ctx.args.vault.as_deref(), &env).ok()?;
+    passback_vault::quick_kind(&paths).ok().flatten().map(|k| k.as_str())
 }
 
 /// Lock now and revoke every terminal approval (paired browsers stay paired: they
@@ -128,6 +139,14 @@ pub(crate) fn lock(who: &str) {
 /// when done), revoke every terminal approval and every paired browser.
 pub(crate) fn kill_switch(who: &str) {
     crate::held::lock_now("kill switch", who);
+    if let Some(ctx) = CONTEXT.get()
+        && let Err(e) = crate::vault_cmd::kill_quick(&ctx.device)
+    {
+        note!(
+            "passback: kill switch: quick unlock could not be turned off: {}",
+            e.message
+        );
+    }
     state(|st| {
         st.approvals.revoke_all();
         st.web.revoke_all();
@@ -462,6 +481,21 @@ mod imp {
             }
         };
         let f = files(&paths.device);
+        // The kill switch's part that needs no daemon: quick unlock off on this
+        // device, before anything else can fail.
+        if matches!(op, Control::Kill) {
+            match crate::vault_cmd::kill_quick(&paths.device) {
+                Ok(0) => {}
+                Ok(_) => note!("passback: kill switch: quick unlock turned off on this device"),
+                Err(e) => {
+                    note!(
+                        "passback: kill switch: quick unlock could not be turned off: {}",
+                        e.message
+                    );
+                    return ExitCode::from(1);
+                }
+            }
+        }
         let msg = match op {
             Control::Lock => ClientMsg::Lock,
             Control::Kill => ClientMsg::Kill,
@@ -634,6 +668,7 @@ mod imp {
         });
         let _ = super::CONTEXT.set(super::Context {
             args: daemon_args.clone(),
+            device: paths.device.clone(),
             hardening: hardening.clone(),
             vault: paths.vault.to_string_lossy().into_owned(),
             workdir: paths.device.parent().unwrap_or(Path::new(".")).to_path_buf(),
@@ -930,6 +965,10 @@ mod imp {
             Ok(())
         }
         fn secret(&mut self, prompt: &str) -> std::io::Result<Zeroizing<String>> {
+            if prompt == crate::vault_cmd::PIN_PROMPT {
+                // Empty (Touch ID, or no PIN): quick unlock steps aside.
+                return Ok(self.input.quick.take().unwrap_or_default());
+            }
             if prompt.starts_with("Master password") {
                 return self
                     .input
@@ -951,6 +990,9 @@ mod imp {
         }
         fn stderr_is_terminal(&self) -> bool {
             false
+        }
+        fn quick_allowed(&self) -> bool {
+            self.input.quick.is_some()
         }
     }
 

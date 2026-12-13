@@ -1,6 +1,6 @@
 [package]
 name = "passback-platform"
-description = "Passback OS services: who is at the other end of a local socket, terminal sessions, process control"
+description = "Passback OS services: who is at the other end of a local socket, terminal sessions, process control, Secure Enclave keys"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -8,6 +8,7 @@ rust-version.workspace = true
 publish.workspace = true
 
 [dependencies]
+zeroize = "1.9"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

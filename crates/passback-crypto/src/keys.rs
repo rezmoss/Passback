@@ -110,6 +110,18 @@ impl AccountKey {
         Self::from_plain(&aead::open(unlock, "account-key", &ids(&[account_id]), b)?)
     }
 
+    /// Wrap for quick unlock on one device, under a key from hardware (Secure
+    /// Enclave, TPM) or a passkey. `aad` binds it to the device, the account and the
+    /// enrolment (see `passback_vault::quick`).
+    pub fn wrap_quick(&self, key: &Key32, aad: &[u8]) -> Result<SealedBox> {
+        aead::seal(key, "quick-unlock", aad, self.0.expose())
+    }
+
+    /// Unwrap a [`AccountKey::wrap_quick`] wrap.
+    pub fn unwrap_quick(key: &Key32, aad: &[u8], b: &SealedBox) -> Result<Self> {
+        Self::from_plain(&aead::open(key, "quick-unlock", aad, b)?)
+    }
+
     /// Encrypt the identity's private seeds.
     pub fn seal_identity(&self, account_id: &Id, id: &Identity) -> Result<SealedBox> {
         let mut pt = Zeroizing::new(Vec::with_capacity(64));

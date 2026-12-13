@@ -48,6 +48,8 @@ const APP_CSS: &[u8] = include_bytes!("../web/app.css");
 #[derive(Default)]
 pub(crate) struct WebInput {
     pub(crate) password: Option<Zeroizing<String>>,
+    /// Quick unlock asked for from the page: Touch ID (no PIN), or this PIN.
+    pub(crate) quick: Option<Zeroizing<String>>,
     pub(crate) answers: std::collections::VecDeque<Zeroizing<String>>,
     pub(crate) stdin: Option<Zeroizing<Vec<u8>>>,
 }
@@ -409,6 +411,15 @@ fn command(s: &mut TcpStream, argv: &[&str], input: WebInput, download: Option<&
     if input.password.is_none() && !crate::held::unlocked() {
         return error(s, 423, "locked");
     }
+    run_command(s, argv, input, download)
+}
+
+/// [`command`] for a quick unlock from the page: runs while locked (it unlocks).
+fn command_unlocking(s: &mut TcpStream, argv: &[&str], input: WebInput) -> std::io::Result<()> {
+    run_command(s, argv, input, None)
+}
+
+fn run_command(s: &mut TcpStream, argv: &[&str], input: WebInput, download: Option<&str>) -> std::io::Result<()> {
     let argv = argv.iter().map(|a| (*a).to_owned()).collect();
     let (code, out, err) = crate::daemon::run_web(argv, input);
     if code == 0 {
@@ -554,6 +565,15 @@ fn route(s: &mut TcpStream, post: bool, req: &Request, body: &Value, token: &str
     let parts: Vec<&str> = req.path.trim_start_matches("/api/").split('/').collect();
     match (post, parts.as_slice()) {
         (false, ["dashboard"]) => json_reply(s, 200, &crate::daemon::dashboard(), &[]),
+        (true, ["unlock"]) if body["quick"] == true => {
+            // Touch ID shows its prompt on this Mac; a PIN comes from the page. If
+            // it doesn't work the command stops at the password prompt (none given).
+            let input = WebInput {
+                quick: Some(Zeroizing::new(body["pin"].as_str().unwrap_or_default().to_owned())),
+                ..Default::default()
+            };
+            command_unlocking(s, &["list", "--json"], input)
+        }
         (true, ["unlock"]) => {
             let Some(pw) = body["password"].as_str() else {
                 return error(s, 400, "password missing");

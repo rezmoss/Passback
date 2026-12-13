@@ -31,6 +31,7 @@ pub mod items;
 pub mod merge;
 pub mod otp;
 pub mod paths;
+pub mod quick;
 pub mod refs;
 pub mod reports;
 pub mod search;
@@ -143,6 +144,9 @@ pub enum VaultError {
     /// The Pwned Passwords file can't be searched.
     #[error(transparent)]
     Pwned(#[from] reports::PwnedError),
+    /// Quick unlock didn't work (the password still does).
+    #[error(transparent)]
+    Quick(#[from] quick::QuickError),
     /// Crypto error outside unlocking (e.g. RNG failure).
     #[error(transparent)]
     Crypto(#[from] passback_crypto::Error),
@@ -159,7 +163,11 @@ impl VaultError {
     /// Classify the error.
     pub fn kind(&self) -> ErrorKind {
         match self {
-            VaultError::NeedSecretKey | VaultError::WrongFactors => ErrorKind::Auth,
+            VaultError::NeedSecretKey
+            | VaultError::WrongFactors
+            | VaultError::Quick(quick::QuickError::WrongPin { .. } | quick::QuickError::TooManyFails) => {
+                ErrorKind::Auth
+            }
             VaultError::Integrity(_)
             | VaultError::AttachmentCorrupt
             | VaultError::AuditDamaged(_)
@@ -253,6 +261,39 @@ fn factors<'a>(password: &'a str, sk: Option<&'a SecretKey>, key_file: Option<&'
 pub fn read_header(paths: &Paths) -> Result<passback_format::account::Header> {
     let paths = paths.prepare(false)?;
     backups::header_of(&paths.vault, true)
+}
+
+/// The kind of quick unlock on for the vault at `paths` on this device, without
+/// unlocking (for asking the right question first).
+pub fn quick_kind(paths: &Paths) -> Result<Option<quick::Kind>> {
+    let header = read_header(paths)?;
+    let paths = paths.clone().prepare(false)?;
+    let device = DeviceState::load(paths.device.clone())?;
+    Ok(quick::kind_of(&device, header.account_id()))
+}
+
+/// Quick unlock settings of the vault at `paths` on this device, without unlocking.
+pub fn quick_status(paths: &Paths) -> Result<Option<quick::Status>> {
+    let header = read_header(paths)?;
+    let paths = paths.clone().prepare(false)?;
+    let device = DeviceState::load(paths.device.clone())?;
+    Ok(quick::status_of(&device, header.account_id()))
+}
+
+/// Turn quick unlock off for the vault at `paths` without unlocking (turning a way
+/// in off needs no password). Whether it was on.
+pub fn disable_quick(paths: &Paths) -> Result<bool> {
+    let header = read_header(paths)?;
+    let paths = paths.clone().prepare(false)?;
+    let mut device = DeviceState::load(paths.device.clone())?;
+    quick::disable(&mut device, header.account_id())
+}
+
+/// Turn quick unlock off for every vault on this device (the kill switch). How many
+/// were on. Needs only the device-state location.
+pub fn disable_all_quick(device_path: &std::path::Path) -> Result<usize> {
+    let mut device = DeviceState::load(device_path.to_path_buf())?;
+    quick::disable_all(&mut device)
 }
 
 /// Unlock a vault file's account (header MAC, identity, file signature; the body
@@ -404,6 +445,31 @@ impl Vault {
 
     /// Unlock and fully verify the vault file. See the crate docs for what is checked.
     pub fn open(paths: Paths, unlock: Unlock<'_>) -> Result<(Self, Vec<Notice>)> {
+        Self::open_by(paths, |bytes, device| unlock_file(bytes, unlock, device))
+    }
+
+    /// [`Vault::open`] through quick unlock on this device (see [`quick`]): `pin` for
+    /// a PIN enrolment; `reason` is shown in the Touch ID prompt. The vault file is
+    /// verified exactly as with the password.
+    pub fn open_quick(paths: Paths, pin: Option<&str>, reason: &str, now_ms: u64) -> Result<(Self, Vec<Notice>)> {
+        Self::open_by(paths, |bytes, device| {
+            let header = passback_format::file::peek(bytes)?;
+            let ak = quick::unwrap(device, &header, pin, reason, now_ms)?;
+            let sk = device.secret_key(header.account_id());
+            match VaultFile::unlock_with_key(bytes, ak) {
+                Ok(u) => Ok((u, sk, false)),
+                Err(e) => Err(auth_error(e)),
+            }
+        })
+    }
+
+    fn open_by<F>(paths: Paths, unlock: F) -> Result<(Self, Vec<Notice>)>
+    where
+        F: for<'b> FnOnce(
+            &'b [u8],
+            &mut DeviceState,
+        ) -> Result<(passback_format::file::Unlocked<'b>, Option<SecretKey>, bool)>,
+    {
         // Checks the vault exists before creating anything (device-state directory).
         let paths = paths.prepare(false)?;
         let lock = lock(&paths)?;
@@ -418,8 +484,8 @@ impl Vault {
             }
             Err(e) => return Err(e.into()),
         };
-        let device = DeviceState::load(paths.device.clone())?;
-        let (unlocked, sk, provided) = unlock_file(&bytes, unlock, &device)?;
+        let mut device = DeviceState::load(paths.device.clone())?;
+        let (unlocked, sk, provided) = unlock(&bytes, &mut device)?;
         let account_id = *unlocked.account().account_id();
         let known = device.account(&account_id, unlocked.account().account_key())?;
         let had_entry = known.is_some();
@@ -541,6 +607,46 @@ impl Vault {
         }
     }
 
+    /// Turn quick unlock on for this vault on this device (replacing an earlier
+    /// one). Check the master password first: this is a new way in.
+    pub fn enable_quick(&mut self, kind: quick::Kind, pin: Option<&str>, now_ms: u64) -> Result<()> {
+        self.usable()?;
+        let account = self.file.account();
+        quick::enroll(
+            &mut self.device,
+            account.account_id(),
+            account.account_key(),
+            account.header(),
+            kind,
+            pin,
+            now_ms,
+        )
+    }
+
+    /// Turn quick unlock off for this vault on this device. Whether it was on.
+    pub fn disable_quick(&mut self) -> Result<bool> {
+        let account = *self.file.account().account_id();
+        quick::disable(&mut self.device, &account)
+    }
+
+    /// The kind of quick unlock on for this vault here, if any.
+    pub fn quick_kind(&self) -> Option<quick::Kind> {
+        quick::kind_of(&self.device, self.file.account().account_id())
+    }
+
+    /// Confirm the user with quick unlock instead of the password (an unlocked
+    /// daemon approving a new terminal, an item that asks again): the wrap must
+    /// give back this vault's own account key.
+    pub fn check_quick(&mut self, pin: Option<&str>, reason: &str, now_ms: u64) -> Result<()> {
+        let header = self.file.account().header().clone();
+        let ak = quick::unwrap(&mut self.device, &header, pin, reason, now_ms)?;
+        let mine = self.file.account().account_key().key().expose();
+        if !bool::from(subtle::ConstantTimeEq::ct_eq(&ak.key().expose()[..], &mine[..])) {
+            return Err(VaultError::WrongFactors);
+        }
+        Ok(())
+    }
+
     /// File locations.
     pub fn paths(&self) -> &Paths {
         &self.paths
@@ -618,6 +724,10 @@ impl Vault {
         // password exists: whatever stops this midway, no restored file under the old
         // password can be accepted afterwards.
         self.save_checkpoints_with(false)?;
+        // Quick unlock is bound to the old header (see `quick::binding`); turn it off
+        // first so it never outlives the password it was set up under.
+        let account = *self.file.account().account_id();
+        quick::disable(&mut self.device, &account)?;
         // From here a failure may leave the in-memory file half changed.
         self.poisoned = true;
         let sk = self.secret_key.as_ref().map(copy_key);

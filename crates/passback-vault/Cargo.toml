@@ -36,5 +36,9 @@ quick-xml = "0.42"
 csv = "1.4"
 base64 = "0.23"
 
+[target.'cfg(target_os = "macos")'.dependencies]
+# Secure Enclave keys for quick unlock.
+passback-platform = { path = "../passback-platform" }
+
 [dev-dependencies]
 tempfile = "3"

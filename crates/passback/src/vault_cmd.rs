@@ -335,6 +335,10 @@ pub enum VaultCmd {
     /// This device's audit log of the vault: every unlock, read, reveal and change.
     #[command(subcommand)]
     Audit(audit::AuditCmd),
+    /// Quick unlock on this device: Touch ID or a PIN instead of the master password,
+    /// for 14 days (macOS with a Secure Enclave).
+    #[command(name = "quick-unlock", subcommand)]
+    QuickUnlock(quick::QuickCmd),
     /// Open the web UI in the browser (starts the daemon if needed). The browser is
     /// paired with a one-time link; this terminal must be approved, or the master
     /// password is asked.
@@ -876,6 +880,18 @@ fn open(args: &VaultArgs, input: &mut Input) -> Res<Held> {
         // gives the password on every run: it is checked, not skipped. A refusal goes
         // back untouched: nothing was accessed (only the failed attempt is logged).
         if input.stdin.is_some() || !crate::daemon::approved() {
+            match quick::try_confirm(&mut v, input) {
+                Ok(true) => {
+                    PASSWORD_NOW.with(|p| p.set(true));
+                    crate::daemon::approve();
+                    return Ok(Held(Some(v)));
+                }
+                Ok(false) => {}
+                Err(e) => {
+                    crate::held::give_back(v);
+                    return Err(e);
+                }
+            }
             let checked = key_file(args).and_then(|kf| {
                 let password = input.secret("Master password: ")?;
                 Ok(v.check_password(&password, kf.as_deref().map(|k| k.as_slice()))?)
@@ -892,10 +908,22 @@ fn open(args: &VaultArgs, input: &mut Input) -> Res<Held> {
         }
         return Ok(Held(Some(v)));
     }
-    let v = Held(Some(unlock(args, input)?.0));
+    let v = Held(Some(unlock_quick_or_password(args, input)?));
     PASSWORD_NOW.with(|p| p.set(true));
     crate::daemon::approve();
     Ok(v)
+}
+
+/// Unlock with quick unlock where it is on and someone is there, else (or when it
+/// doesn't work) with the password.
+fn unlock_quick_or_password(args: &VaultArgs, input: &mut Input) -> Res<Vault> {
+    if let Some((mut vault, notices)) = quick::try_unlock(args, input)? {
+        tell(&notices);
+        crate::held::fresh();
+        audit::log_quick_unlock(&mut vault)?;
+        return Ok(vault);
+    }
+    Ok(unlock(args, input)?.0)
 }
 
 /// [`open`] for a sensitive step (show the Secret Key, change the password): the
@@ -984,7 +1012,7 @@ pub(crate) fn generate_saves(cmd: &VaultCmd) -> bool {
 /// Unlock the vault at the start of `shell` (prompting on the terminal).
 pub(crate) fn unlock_for_shell(args: &VaultArgs) -> Res<Vault> {
     let mut input = Input { stdin: None };
-    Ok(unlock(args, &mut input)?.0)
+    unlock_quick_or_password(args, &mut input)
 }
 
 /// Commands that take the vault's lock themselves instead of using an open vault
@@ -1078,6 +1106,8 @@ macro_rules! say {
 pub(crate) mod account;
 mod audit;
 pub(crate) use audit::{log_lock, set_remote_client};
+mod quick;
+pub(crate) use quick::{PIN_PROMPT, kill as kill_quick};
 mod report;
 mod transfer;
 
@@ -1436,8 +1466,12 @@ thread_local! {
 /// For an item with re-prompt: the master password, again, unless it was typed in
 /// this command (a plain command unlocks with it; an unlocked `shell`, daemon client
 /// or browser doesn't).
-fn reprompt(v: &Vault, e: &Entry, args: &VaultArgs, input: &mut Input) -> Res<()> {
+fn reprompt(v: &mut Vault, e: &Entry, args: &VaultArgs, input: &mut Input) -> Res<()> {
     if !e.item.reprompt || PASSWORD_NOW.with(|p| p.get()) {
+        return Ok(());
+    }
+    if quick::try_confirm(v, input)? {
+        PASSWORD_NOW.with(|p| p.set(true));
         return Ok(());
     }
     let kf = key_file(args)?;
@@ -1981,6 +2015,7 @@ pub fn run(cmd: VaultCmd, args: &VaultArgs, json_out: bool) -> Res<()> {
         | VaultCmd::Device(_)
         | VaultCmd::SecretKey(_)
         | VaultCmd::EmergencyKit { .. } => account::stdin_lines(&cmd).map(|n| (n, false)),
+        VaultCmd::QuickUnlock(c) => quick::stdin_lines(c).map(|n| (n, false)),
         _ => Some((1, false)),
     };
     if matches!(cmd, VaultCmd::Init { .. }) && args.secret_key_file.is_some() {
@@ -2127,10 +2162,10 @@ fn run_cmd(cmd: VaultCmd, args: &VaultArgs, json_out: bool, input: &mut Input) -
             qr,
             large,
         } => {
-            let v = open(args, input)?;
+            let mut v = open(args, input)?;
             let e = v.find(&item)?;
             if field.is_some() || reveal {
-                reprompt(&v, &e, args, input)?;
+                reprompt(&mut v, &e, args, input)?;
             }
             match field {
                 Some(name) if e.item.field(&name).is_none() && name.eq_ignore_ascii_case("notes") => {
@@ -2422,9 +2457,9 @@ fn run_cmd(cmd: VaultCmd, args: &VaultArgs, json_out: bool, input: &mut Input) -
                     "--out - writes raw bytes; it can't be combined with --json",
                 ));
             }
-            let v = open(args, input)?;
+            let mut v = open(args, input)?;
             let e = v.find(&item)?;
-            reprompt(&v, &e, args, input)?;
+            reprompt(&mut v, &e, args, input)?;
             let a = passback_vault::attachments::find_attachment(&e.item, &attachment)?;
             let data = v.read_attachment(&e, a)?;
             if to_stdout {
@@ -2536,6 +2571,7 @@ fn run_cmd(cmd: VaultCmd, args: &VaultArgs, json_out: bool, input: &mut Input) -
         VaultCmd::Backup(c) => account::backup(c, args, json_out, input)?,
         VaultCmd::Device(c) => account::device(c, args, json_out, input)?,
         VaultCmd::SecretKey(c) => account::secret_key(c, args, json_out, input)?,
+        VaultCmd::QuickUnlock(c) => quick::run(c, args, json_out, input)?,
         VaultCmd::EmergencyKit { out } => account::emergency_kit(out, args, json_out, input)?,
         VaultCmd::Audit(c) => audit::run(c, args, json_out, input)?,
         VaultCmd::Ui { .. } => {
@@ -2679,7 +2715,7 @@ fn run_cmd(cmd: VaultCmd, args: &VaultArgs, json_out: bool, input: &mut Input) -
         VaultCmd::Totp { item, field } => {
             let mut v = open(args, input)?;
             let e = v.find(&item)?;
-            reprompt(&v, &e, args, input)?;
+            reprompt(&mut v, &e, args, input)?;
             let f = match &field {
                 Some(name) => e.item.field(name),
                 None => e.item.fields.iter().find(|f| f.kind == FieldKind::Totp),

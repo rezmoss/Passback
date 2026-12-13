@@ -585,3 +585,50 @@ fn reports_duplicates_merge_and_the_generator_from_the_page() {
         200
     );
 }
+
+/// Quick unlock from the page (software backend: debug builds only). What breaks
+/// without it: the page can't use quick unlock, a wrong PIN unlocks, or the kill
+/// switch leaves it on.
+#[cfg(debug_assertions)]
+#[test]
+fn the_page_unlocks_with_the_quick_unlock_pin() {
+    let h = seeded();
+    let child = h
+        .std_cmd(&["serve", "--foreground"])
+        .env("PASSBACK_TEST_QUICK", "software")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let _d = Daemon(child);
+    let t = Instant::now();
+    while serde_json::from_slice::<Value>(&h.cmd(&["daemon", "status", "--json"]).output().unwrap().stdout)
+        .map(|v| v["running"] != true)
+        .unwrap_or(true)
+    {
+        assert!(t.elapsed() < Duration::from_secs(60), "the daemon never answered");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let on = h.run(&[PW, "246810"], &["quick-unlock", "on", "--pin"]);
+    assert_eq!(common::code(&on), 0, "{}", common::text(&on.stderr));
+    let b = paired(&h);
+    assert_eq!(b.get("/api/dashboard").json()["quick_unlock"], "pin");
+    assert_eq!(b.post("/api/lock", "{}").status, 200);
+    let wrong = b.post("/api/unlock", r#"{"quick":true,"pin":"000000"}"#);
+    assert_ne!(wrong.status, 200);
+    assert!(
+        wrong.json()["error"].as_str().unwrap().contains("wrong PIN"),
+        "{}",
+        wrong.body
+    );
+    assert_eq!(b.get("/api/items").status, 423, "a wrong PIN unlocked it");
+    assert_eq!(b.post("/api/unlock", r#"{"quick":true,"pin":"246810"}"#).status, 200);
+    let items = b.get("/api/items");
+    assert_eq!(items.status, 200);
+    assert!(!items.body.contains("CANARY"));
+    assert_eq!(b.post("/api/kill", "{}").status, 200);
+    let st: Value =
+        serde_json::from_slice(&h.cmd(&["quick-unlock", "status", "--json"]).output().unwrap().stdout).unwrap();
+    assert_eq!(st["on"], false, "the kill switch turned quick unlock off");
+}

@@ -25,6 +25,11 @@ pub(crate) trait Term: std::any::Any {
     fn stdin_all(&mut self, limit: u64) -> io::Result<Zeroizing<Vec<u8>>>;
     /// Whether standard error is a terminal.
     fn stderr_is_terminal(&self) -> bool;
+    /// Whether to offer quick unlock (Touch ID, PIN): a terminal yes; the web page
+    /// only when it asked for it.
+    fn quick_allowed(&self) -> bool {
+        true
+    }
 }
 
 /// This process's own terminal and streams.
@@ -97,6 +102,11 @@ pub(crate) fn secret(prompt: &str) -> io::Result<Zeroizing<String>> {
 /// All of this command's standard input (at most `limit + 1` bytes).
 pub(crate) fn stdin_all(limit: u64) -> io::Result<Zeroizing<Vec<u8>>> {
     on(|t| t.stdin_all(limit))
+}
+
+/// Whether to offer quick unlock to this command (see [`Term::quick_allowed`]).
+pub(crate) fn quick_allowed() -> bool {
+    on(|t| t.quick_allowed())
 }
 
 /// Whether this command's standard error is a terminal.

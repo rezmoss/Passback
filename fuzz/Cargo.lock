@@ -697,6 +697,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "passback-platform"
+version = "0.1.0-alpha.4"
+dependencies = [
+ "libc",
+ "windows-sys 0.101.0",
+ "zeroize",
+]
+
+[[package]]
 name = "passback-testkit"
 version = "0.1.0-alpha.4"
 dependencies = [
@@ -718,6 +727,7 @@ dependencies = [
  "passback-crypto",
  "passback-format",
  "passback-harden",
+ "passback-platform",
  "quick-xml",
  "regex",
  "serde",
