@@ -68,6 +68,25 @@ await step('new item, reveal, edit, history', async () => {
   await page.waitForSelector('#modal-box td >> text=Server A', t);
   await page.click('#modal-box button:has-text("Close")');
 });
+await step('an unrelated edit keeps a multi-line value exact', async () => {
+  await page.click('#list li:has(div:text-is("Multi"))');
+  await page.waitForSelector('#detail h1 >> text=Multi', t);
+  await page.click('#detail button:has-text("Edit")', t);
+  await page.waitForSelector('#detail form', t);
+  await page.fill('#detail form input[type=text] >> nth=0', 'Multi 2');
+  await page.click('#detail button[type=submit]');
+  await page.waitForSelector('#detail h1 >> text=Multi 2', t);
+  const value = await page.evaluate(async () => {
+    const h = { Authorization: 'Bearer ' + sessionStorage.getItem('passback-session') };
+    const list = await (await fetch('/api/items', { headers: h })).json();
+    const id = list.find((i) => i.title === 'Multi 2').id;
+    const item = await (await fetch('/api/items/' + id, { headers: h })).json();
+    return item.fields.find((f) => f.label === 'lines').value;
+  });
+  if (value !== 'one\ntwo') throw new Error('the value changed: ' + JSON.stringify(value));
+  await page.click('#list li:has(div:text-is("Server B"))');
+  await page.waitForSelector('#detail h1 >> text=Server B', t);
+});
 await step('trash and restore', async () => {
   await page.click('#detail button:has-text("Move to trash")');
   await page.waitForSelector('#detail .badge >> text=in the trash', t);
@@ -95,7 +114,56 @@ await step('audit log and access page', async () => {
   await page.click('.tab[data-view=dashboard]');
   await page.waitForSelector('#dash-facts >> text=unlocked', t);
 });
+await step('a lock from elsewhere wipes what is on screen', async () => {
+  // A secret in large type, and an edit with a value typed but not saved.
+  await page.click('.tab[data-view=items]');
+  await page.click('#list li:has(div:text-is("Server B"))');
+  await page.waitForSelector('#detail h1 >> text=Server B', t);
+  await page.click('#detail button[title="Large type"] >> nth=1');
+  await page.waitForSelector('#modal:visible', t);
+  // The secret really is on the page now (large type: one element per character).
+  const shown = await page.evaluate(() => [...document.querySelectorAll('#modal-box .ch')].map((e) => e.textContent).join(''));
+  if (shown !== 'PB-WEB-secret') throw new Error('large type not shown: ' + shown);
+  await page.evaluate(() => {
+    document.querySelector('#modal-box').append(Object.assign(document.createElement('input'), { value: 'PB-WEB-typed' }));
+  });
+  // Locked by another client (the request the page's own button would not make).
+  await page.evaluate(() =>
+    fetch('/api/lock', {
+      method: 'POST',
+      headers: { Authorization: 'Bearer ' + sessionStorage.getItem('passback-session'), 'Content-Type': 'application/json' },
+      body: '{}',
+    })
+  );
+  await page.waitForSelector('#unlock:visible', t);
+  if (await page.isVisible('#modal')) throw new Error('the dialog stayed open');
+  // Hidden parts too (textContent, not innerText): nothing kept out of sight.
+  const left = await page.evaluate(
+    () =>
+      document.querySelector('#modal-box').childElementCount > 0 ||
+      document.body.textContent.replace(/[0-9]/g, '').includes('PB-WEB') ||
+      [...document.querySelectorAll('input, textarea')].some((i) => i.value.includes('PB-WEB'))
+  );
+  if (left) throw new Error('a secret is still on the page');
+  await page.fill('#password', pw);
+  await page.click('#unlock-form button[type=submit]');
+  await page.waitForSelector('#list li', t);
+});
+await step('a lock and unlock between two polls still wipes the page', async () => {
+  await page.click('#list li:has(div:text-is("Server B"))');
+  await page.waitForSelector('#detail h1 >> text=Server B', t);
+  await page.click('#detail button[title="Large type"] >> nth=1');
+  await page.waitForSelector('#modal:visible', t);
+  await page.evaluate(async (pw) => {
+    const h = { Authorization: 'Bearer ' + sessionStorage.getItem('passback-session'), 'Content-Type': 'application/json' };
+    await fetch('/api/lock', { method: 'POST', headers: h, body: '{}' });
+    await fetch('/api/unlock', { method: 'POST', headers: h, body: JSON.stringify({ password: pw }) });
+  }, pw);
+  await page.waitForSelector('#modal', { state: 'hidden', timeout: 15000 });
+  await page.waitForSelector('#list li', t);
+});
 await step('set up passkey unlock', async () => {
+  await page.click('.tab[data-view=dashboard]');
   await page.click('#passkey-add');
   await modalPassword();
   await page.waitForSelector('#passkey-state >> text=On for this vault', t);
@@ -117,6 +185,60 @@ await step('another passkey does not unlock', async () => {
 await step('unlock with the password', async () => {
   await page.fill('#password', pw);
   await page.click('#unlock-form button[type=submit]');
+  await page.waitForSelector('#list li', t);
+});
+await step('a new lock clears a password typed in the unlock form', async () => {
+  await page.click('#lock');
+  await page.waitForSelector('#unlock:visible', t);
+  await page.fill('#password', 'PB-WEB-half-typed');
+  await page.evaluate(() =>
+    fetch('/api/lock', {
+      method: 'POST',
+      headers: { Authorization: 'Bearer ' + sessionStorage.getItem('passback-session'), 'Content-Type': 'application/json' },
+      body: '{}',
+    })
+  );
+  await page.waitForFunction(() => document.querySelector('#password').value === '', null, t);
+  await page.fill('#password', pw);
+  await page.click('#unlock-form button[type=submit]');
+  await page.waitForSelector('#list li', t);
+});
+await step('the page\'s own lock and unlock do not wipe a later edit', async () => {
+  await page.click('#lock');
+  await page.waitForSelector('#unlock:visible', t);
+  await page.fill('#password', pw);
+  await page.click('#unlock-form button[type=submit]');
+  await page.waitForSelector('#list li', t);
+  await page.click('#list li:has(div:text-is("Server B"))');
+  await page.click('#detail button:has-text("Edit")', t);
+  await page.fill('#detail form input[type=text] >> nth=0', 'Being edited');
+  // Two polls go by.
+  await page.waitForTimeout(11000);
+  const kept = await page.evaluate(() => {
+    const i = document.querySelector('#detail form input[type=text]');
+    return i ? i.value : null;
+  });
+  if (kept !== 'Being edited') throw new Error('the edit was wiped: ' + kept);
+  await page.click('#detail button:has-text("Cancel")');
+});
+await step('a daemon that stops answering leaves nothing on screen', async () => {
+  await page.click('#list li:has(div:text-is("Server B"))');
+  await page.click('#detail button:has-text("Edit")', t);
+  await page.fill('#detail .frow input[type=password] >> nth=0', 'PB-WEB-typed-secret');
+  await page.route('**/api/**', (r) => r.abort());
+  await page.waitForSelector('#message-title >> text=No connection', t);
+  const left = await page.evaluate(() => [...document.querySelectorAll('input, textarea')].some((i) => i.value.includes('PB-WEB')));
+  if (left) throw new Error('a typed secret is still on the page');
+  // The daemon answers again: the page comes back by itself.
+  await page.unroute('**/api/**');
+  await page.waitForSelector('#list li', t);
+});
+await step('a kill switch the daemon never confirms is not reported as done', async () => {
+  await page.route('**/api/kill', (r) => r.abort());
+  await page.click('#kill');
+  await page.waitForSelector('#message-title >> text=Kill switch not confirmed', t);
+  await page.unroute('**/api/kill');
+  await page.reload();
   await page.waitForSelector('#list li', t);
 });
 await step('the kill switch unpairs the page', async () => {

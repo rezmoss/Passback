@@ -126,6 +126,28 @@ fn open_secret(b: &BindingV1, peer: &[u8]) -> Result<Zeroizing<[u8; 32]>, Device
     }
 }
 
+/// Whether the stored public half belongs to the stored hardware key.
+fn public_matches(b: &BindingV1) -> bool {
+    let (Ok(blob), Ok(public)) = (hex::decode(&b.blob), hex::decode(&b.public)) else {
+        return false;
+    };
+    match b.backend.as_str() {
+        "software" if software_backend_built() => blob == public,
+        "enclave" => enclave_public(&blob).is_some_and(|p| p == public),
+        _ => false,
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn enclave_public(blob: &[u8]) -> Option<Vec<u8>> {
+    passback_platform::enclave::public_key(blob).ok()
+}
+
+#[cfg(not(target_os = "macos"))]
+fn enclave_public(_: &[u8]) -> Option<Vec<u8>> {
+    None
+}
+
 /// The software backend exists in debug and test builds only.
 fn software_backend_built() -> bool {
     cfg!(any(debug_assertions, test))
@@ -207,12 +229,15 @@ pub(crate) fn seal(b: &BindingV1, device: &Id, account: &Id, sk: &SecretKey) -> 
 
 /// Opened Secret Keys by sealed text: opening asks the Enclave (some ms), and one
 /// command reads the same entry several times. Bounded; wiped when dropped.
-static OPENED: Mutex<Vec<(String, Zeroizing<[u8; 16]>)>> = Mutex::new(Vec::new());
+/// (account, sealed text, Secret Key).
+type Opened = (Id, String, Zeroizing<[u8; 16]>);
+
+static OPENED: Mutex<Vec<Opened>> = Mutex::new(Vec::new());
 
 /// Open a sealed Secret Key (`text` starts with [`PREFIX`]).
 pub(crate) fn unseal(b: &BindingV1, device: &Id, account: &Id, text: &str) -> Result<SecretKey, DeviceError> {
     let mut cache = OPENED.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    if let Some((_, k)) = cache.iter().find(|(t, _)| t == text) {
+    if let Some((_, _, k)) = cache.iter().find(|(a, t, _)| a == account && t == text) {
         return Ok(SecretKey::from_bytes(**k));
     }
     let plain = open_bytes(b, device, account, text)?;
@@ -220,7 +245,7 @@ pub(crate) fn unseal(b: &BindingV1, device: &Id, account: &Id, text: &str) -> Re
     if cache.len() >= 16 {
         cache.remove(0);
     }
-    cache.push((text.to_owned(), Zeroizing::new(bytes)));
+    cache.push((*account, text.to_owned(), Zeroizing::new(bytes)));
     Ok(SecretKey::from_bytes(bytes))
 }
 
@@ -245,17 +270,47 @@ pub(crate) fn given(account: &Id) -> Option<SecretKey> {
         .map(|(_, k)| SecretKey::from_bytes(**k))
 }
 
+/// Wipe the opened and the typed Secret Keys of `account` kept by this process. Run
+/// whenever a vault of it is dropped (lock, idle lock, kill switch, end of a
+/// command): they are only needed while it is open.
+pub(crate) fn forget_secrets(account: &Id) {
+    OPENED
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .retain(|(a, _, _)| a != account);
+    GIVEN
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .retain(|(a, _)| a != account);
+}
+
+/// Wipe every opened or typed Secret Key this process keeps (a lock, the kill
+/// switch, a long-running process between commands with no vault open).
+pub(crate) fn forget_all_secrets() {
+    OPENED.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
+    GIVEN.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
+}
+
 /// Usability of bindings by check value, decided once per process.
 static USABLE: Mutex<Vec<(String, bool)>> = Mutex::new(Vec::new());
 
 /// Whether `b` opens on this device (its check value opens).
 pub(crate) fn usable(b: &BindingV1, device: &Id) -> bool {
     let mut cache = USABLE.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-    let id = format!("{}:{}", b.blob, b.check);
+    let id = format!(
+        "{}:{}:{}:{}:{}",
+        b.backend,
+        b.blob,
+        b.public,
+        b.check,
+        hex::encode(device)
+    );
     if let Some((_, ok)) = cache.iter().find(|(c, _)| *c == id) {
         return *ok;
     }
-    let ok = open_bytes(b, device, &[0; 16], &b.check).is_ok_and(|p| p.as_slice() == CHECK);
+    // Sealing uses the public half as stored: it must be the hardware key's own, or a
+    // swapped one would get every Secret Key saved from then on.
+    let ok = public_matches(b) && open_bytes(b, device, &[0; 16], &b.check).is_ok_and(|p| p.as_slice() == CHECK);
     cache.push((id, ok));
     ok
 }
@@ -308,6 +363,35 @@ mod tests {
         let (v, _) = Vault::open(paths.clone(), unlock(None)).unwrap();
         assert_eq!(v.secret_key().unwrap().expose(), sk.expose());
         assert!(!device_text(&paths).contains(sk.to_display().as_str()));
+    }
+
+    /// What breaks without it: a public key swapped into device state (by anything
+    /// running as the user) gets the Secret Key sealed to it at the next save; and a
+    /// bound account can't restore or reset (its audit save re-sealed the key and
+    /// looked like a concurrent change).
+    #[test]
+    fn a_swapped_public_key_is_never_sealed_to_and_bound_accounts_rewind() {
+        let (_d, paths, sk) = bound_vault();
+        // Rewind with the binding on: logged, then committed.
+        let mut plan = crate::backups::Rewind::prepare_reset(&paths, unlock(None)).unwrap();
+        plan.audit("device-reset", "test", "", 5).unwrap();
+        plan.commit(5).unwrap();
+        drop(Vault::open(paths.clone(), unlock(None)).unwrap());
+        // Another public key in place of the binding's own.
+        let mut json: serde_json::Value = serde_json::from_str(&device_text(&paths)).unwrap();
+        let public = json["binding"]["public"].as_str().unwrap().to_owned();
+        let other = if public.starts_with('0') { "1" } else { "0" }.to_owned() + &public[1..];
+        json["binding"]["public"] = serde_json::Value::String(other);
+        std::fs::write(&paths.device, json.to_string()).unwrap();
+        // The binding no longer counts as usable: the kit's key gets in, the binding is
+        // dropped, and the key is stored unsealed (never sealed to the swapped key).
+        let (mut v, _) = Vault::open(paths.clone(), unlock(Some(SecretKey::from_bytes(*sk.expose())))).unwrap();
+        let id = v.vault_ids()[0];
+        v.put(&id, &[9; 16], b"after", 6).unwrap();
+        drop(v);
+        let device = DeviceState::load(paths.device.clone()).unwrap();
+        assert!(device.binding().is_none());
+        assert!(!device_text(&paths).contains(super::PREFIX), "sealed to a swapped key");
     }
 
     /// What breaks without it: device state copied to another machine still

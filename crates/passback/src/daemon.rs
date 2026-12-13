@@ -46,14 +46,25 @@ pub(crate) fn approved() -> bool {
 /// Approve the current client's session (the password was just typed there). A
 /// password unlock also ends the kill switch's hold on quick unlock.
 pub(crate) fn approve() {
-    match CURRENT.with(Cell::get) {
-        Caller::Local => {}
-        Caller::Terminal(session) => state(|s| {
-            s.approvals.approve(session, now_ms());
-            s.killed = false;
-        }),
-        Caller::Web => state(|s| s.killed = false),
-    }
+    // Locked (kill switch) since this command started: the password it checked was
+    // typed before, so it approves nothing and doesn't end the kill switch. Checked
+    // under the state lock: the kill switch moves the epoch before it takes that lock
+    // to revoke, so an approval either lands before the revoke or not at all.
+    let caller = CURRENT.with(Cell::get);
+    let current = crate::held::still_current_fn();
+    state(|s| {
+        if !current() {
+            return;
+        }
+        match caller {
+            Caller::Local => {}
+            Caller::Terminal(session) => {
+                s.approvals.approve(session, now_ms());
+                s.killed = false;
+            }
+            Caller::Web => s.killed = false,
+        }
+    })
 }
 
 /// A browser pairing code for `passback ui` (the command checked the terminal's
@@ -63,7 +74,16 @@ pub(crate) fn pair_url() -> Option<String> {
         return None;
     }
     let port = state(|s| s.web_port)?;
-    let code = state(|s| s.web.new_pairing(now_ms()).ok())?;
+    // Not after a kill switch that came while this command ran: checked under the
+    // lock the kill switch revokes pairings under (see `approve`).
+    let current = crate::held::still_current_fn();
+    let code = state(|s| {
+        if current() {
+            s.web.new_pairing(now_ms()).ok()
+        } else {
+            None
+        }
+    })?;
     Some(format!("http://localhost:{port}/#code={code}"))
 }
 
@@ -116,6 +136,8 @@ pub(crate) fn dashboard() -> serde_json::Value {
         "terminal_sessions": sessions,
         "browser_sessions": web,
         "quick_unlock": quick_kind(),
+        // Moves on at every lock (the page wipes itself when it sees it move).
+        "epoch": crate::held::epoch_now(),
     })
 }
 
@@ -132,6 +154,9 @@ pub(crate) fn passkey_info() -> Option<serde_json::Value> {
         "user_id": hex::encode(i.account),
         "credential_id": i.credential_id.map(hex::encode),
         "expires_ms": i.status.map(|s| s.expires_ms),
+        // The lock epoch now: a passkey unlock sends it back, and is refused if a lock
+        // came while its prompt was open.
+        "epoch": crate::held::epoch_now(),
     }))
 }
 
@@ -153,21 +178,25 @@ pub(crate) fn lock(who: &str) {
 
 /// The kill switch: lock without waiting for a running command (it locks its copy
 /// when done), revoke every terminal approval and every paired browser.
-pub(crate) fn kill_switch(who: &str) {
+/// Everything else is done even if turning quick unlock off fails; that failure is
+/// returned, so the caller doesn't report the kill switch as complete.
+pub(crate) fn kill_switch(who: &str) -> Result<(), String> {
     crate::held::lock_now("kill switch", who);
-    if let Some(ctx) = CONTEXT.get()
-        && let Err(e) = crate::vault_cmd::kill_quick(&ctx.device)
-    {
-        note!(
-            "passback: kill switch: quick unlock could not be turned off: {}",
-            e.message
-        );
-    }
+    let quick = match CONTEXT.get() {
+        Some(ctx) => crate::vault_cmd::kill_quick(&ctx.device)
+            .map(|_| ())
+            .map_err(|e| e.message),
+        None => Ok(()),
+    };
     state(|st| {
         st.approvals.revoke_all();
         st.web.revoke_all();
         st.killed = true;
     });
+    quick.map_err(|m| {
+        note!("passback: kill switch: quick unlock could not be turned off: {m}");
+        format!("locked and every approval revoked, but quick unlock could not be turned off: {m}")
+    })
 }
 
 /// Revoke one approved terminal session (from the web dashboard).
@@ -318,6 +347,15 @@ mod imp {
     /// `passback ui`: start the daemon if needed, get a one-time link from it (the
     /// command checks this terminal's approval or asks the password), open it.
     pub(crate) fn ui(cli: &Cli, no_open: bool) -> ExitCode {
+        let code = ui_inner(cli, no_open);
+        // The link (or JSON) couldn't be written: a script gets no link, so not 0.
+        if PRINT_FAILED.load(std::sync::atomic::Ordering::SeqCst) {
+            return ExitCode::from(1);
+        }
+        code
+    }
+
+    fn ui_inner(cli: &Cli, no_open: bool) -> ExitCode {
         let paths = match resolved(&cli.vault) {
             Ok(p) => p,
             Err(e) => {
@@ -380,7 +418,7 @@ mod imp {
             note!("passback: the link works once, for a minute");
             return ExitCode::SUCCESS;
         }
-        match open_browser(&url) {
+        match open_via_file(&paths.device, &url) {
             Ok(()) => {
                 if !cli.json {
                     note!("passback: opened the web UI in your browser");
@@ -393,6 +431,28 @@ mod imp {
                 ExitCode::SUCCESS
             }
         }
+    }
+
+    /// Open `url` (which holds the one-time code) without putting it on a command
+    /// line, where other users of the machine may read it: an owner-only page in the
+    /// device-state folder redirects to it, and only that page's path is passed to the
+    /// browser. The page is replaced by the next `passback ui` (the code in it works
+    /// once, for a minute).
+    fn open_via_file(device: &Path, url: &str) -> std::io::Result<()> {
+        let dir = device.parent().unwrap_or(Path::new("."));
+        let page = dir.join("open-web-ui.html");
+        match std::fs::remove_file(&page) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
+        // The URL is ours (http://localhost:<port>/#code=<hex>): nothing to escape.
+        let html = format!(
+            "<!doctype html><meta charset=\"utf-8\"><meta name=\"referrer\" content=\"no-referrer\">\
+             <meta http-equiv=\"refresh\" content=\"0;url={url}\"><title>Passback</title>"
+        );
+        passback_harden::fs::write_new_private(&page, html.as_bytes())?;
+        open_browser(&page.to_string_lossy())
     }
 
     fn open_browser(url: &str) -> std::io::Result<()> {
@@ -464,8 +524,9 @@ mod imp {
                     Err(e) => ClientMsg::NoInput { reason: e.to_string() },
                 },
                 DaemonMsg::Stdin { limit } => {
-                    let mut buf = Zeroizing::new(Vec::new());
-                    match std::io::stdin().lock().take(limit + 1).read_to_end(&mut buf) {
+                    let limit = limit.min(proto::CHUNK as u64);
+                    let mut buf = Zeroizing::new(Vec::with_capacity(limit as usize));
+                    match std::io::stdin().lock().take(limit).read_to_end(&mut buf) {
                         Ok(_) => ClientMsg::Data { data: Bytes(buf) },
                         Err(e) => ClientMsg::NoInput { reason: e.to_string() },
                     }
@@ -488,30 +549,67 @@ mod imp {
     }
 
     /// `lock`, `kill`, `daemon status`, `daemon stop`.
+    /// Output of a control command that couldn't be written: the command fails.
+    static PRINT_FAILED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
     pub(crate) fn control(op: Control, args: &VaultArgs, json: bool) -> ExitCode {
-        let paths = match resolved(args) {
+        let code = control_inner(op, args, json);
+        if PRINT_FAILED.load(std::sync::atomic::Ordering::SeqCst) {
+            return ExitCode::from(1);
+        }
+        code
+    }
+
+    fn control_inner(op: Control, args: &VaultArgs, json: bool) -> ExitCode {
+        let device = match control_device(args) {
             Ok(p) => p,
             Err(e) => {
                 note!("passback: {e}");
                 return ExitCode::from(1);
             }
         };
-        let f = files(&paths.device);
-        // The kill switch's part that needs no daemon: quick unlock off on this
-        // device, before anything else can fail.
+        let f = files(&device);
+        // The daemon first: locking it must not wait on anything else.
+        let code = control_daemon(op, &f, json);
+        // Then the kill switch's part that needs no daemon: quick unlock off on this
+        // device, waiting at most a few seconds (a stopped process may hold device
+        // state's lock). A failure is reported and the exit code says so.
         if matches!(op, Control::Kill) {
-            match crate::vault_cmd::kill_quick(&paths.device) {
-                Ok(0) => {}
-                Ok(_) => note!("passback: kill switch: quick unlock turned off on this device"),
-                Err(e) => {
+            let dev = device.clone();
+            match within(Duration::from_secs(5), move || Some(crate::vault_cmd::kill_quick(&dev))) {
+                Some(Ok(0)) => {}
+                Some(Ok(_)) => note!("passback: kill switch: quick unlock turned off on this device"),
+                Some(Err(e)) => {
                     note!(
                         "passback: kill switch: quick unlock could not be turned off: {}",
                         e.message
                     );
                     return ExitCode::from(1);
                 }
+                None => {
+                    note!("passback: kill switch: quick unlock could not be turned off: device state is busy");
+                    return ExitCode::from(1);
+                }
             }
         }
+        code
+    }
+
+    /// The device-state file the daemon of `args` uses. Lock, kill and stop work even
+    /// when the vault file itself is gone or replaced (they only talk to the daemon).
+    fn control_device(args: &VaultArgs) -> Result<PathBuf, String> {
+        if let Ok(p) = resolved(args) {
+            return Ok(p.device);
+        }
+        let env = passback_vault::paths::Env::from_process();
+        let p = passback_vault::paths::Paths::resolve(args.vault.as_deref(), &env).map_err(|e| e.to_string())?;
+        let dir = p.device.parent().ok_or("no device-state folder")?;
+        let name = p.device.file_name().ok_or("no device-state file")?;
+        let dir = std::fs::canonicalize(dir).map_err(|e| format!("device state: {e}"))?;
+        Ok(dir.join(name))
+    }
+
+    fn control_daemon(op: Control, f: &Files, json: bool) -> ExitCode {
         let msg = match op {
             Control::Lock => ClientMsg::Lock,
             Control::Kill => ClientMsg::Kill,
@@ -525,7 +623,15 @@ mod imp {
             proto::write(&mut s, &msg).ok()?;
             proto::read::<DaemonMsg>(&mut s).ok()?
         });
-        let running = pid_of(&f).filter(|p| passback_platform::alive(*p));
+        // The pid file is only trusted while a daemon holds the daemon lock: after a
+        // crash the file stays, and its pid may since belong to another program.
+        // Only looked at when the daemon didn't answer (the fallback needs it).
+        let answered = answer.is_some();
+        let running = if answered || matches!(op, Control::Status) {
+            None
+        } else {
+            pid_of(f).filter(|p| passback_platform::alive(*p) && lock_held(f))
+        };
         match (op, answer) {
             (
                 Control::Status,
@@ -576,7 +682,7 @@ mod imp {
                 say_done(json, what);
                 ExitCode::SUCCESS
             }
-            (Control::Kill | Control::Stop, _) if running.is_some() => {
+            (Control::Lock | Control::Kill | Control::Stop, _) if running.is_some() => {
                 // It doesn't answer: stop the process. Its keys go with its memory.
                 let pid = running.expect("checked");
                 match passback_platform::kill(pid) {
@@ -604,7 +710,9 @@ mod imp {
     }
 
     fn print(s: &str) {
-        let _ = crate::io::out(s.as_bytes());
+        if crate::io::out(s.as_bytes()).is_err() {
+            PRINT_FAILED.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
     }
 
     fn say_done(json: bool, what: &str) {
@@ -615,8 +723,37 @@ mod imp {
         }
     }
 
+    /// Whether some process holds the daemon lock now (a running daemon holds it for
+    /// its whole life).
+    fn lock_held(f: &Files) -> bool {
+        // A regular file only, opened without waiting and never through a link: a FIFO
+        // put at the name must not hang the kill switch.
+        let l = match passback_harden::fs::open_read(&f.lock, false) {
+            Ok(l) => l,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return false,
+            // Windows refuses to open a file the daemon has open without sharing.
+            Err(_) if cfg!(windows) => return true,
+            Err(_) => return false,
+        };
+        match l.try_lock_shared() {
+            Ok(()) => {
+                let _ = l.unlock();
+                false
+            }
+            Err(std::fs::TryLockError::WouldBlock) => true,
+            Err(_) => false,
+        }
+    }
+
     fn pid_of(f: &Files) -> Option<i32> {
-        std::fs::read_to_string(&f.pid).ok()?.trim().parse().ok()
+        // As `lock_held`: a regular file, no waiting, a few bytes at most.
+        let mut text = String::new();
+        passback_harden::fs::open_read(&f.pid, false)
+            .ok()?
+            .take(32)
+            .read_to_string(&mut text)
+            .ok()?;
+        text.trim().parse().ok()
     }
 
     // ---------------------------------------------------------------- daemon side
@@ -668,6 +805,17 @@ mod imp {
         }
         let mut daemon_args = args.clone();
         daemon_args.vault = Some(paths.vault.clone());
+        // Commands run in each client's directory: a relative key file is resolved
+        // once, here, against the directory serve started in.
+        if let Some(k) = &args.key_file {
+            match std::fs::canonicalize(k) {
+                Ok(abs) => daemon_args.key_file = Some(abs),
+                Err(e) => {
+                    note!("passback: the key file: {e}");
+                    return ExitCode::from(1);
+                }
+            }
+        }
         held::install(Holder::Daemon, lock_after);
         let web_port = match crate::web::start() {
             Ok(p) => Some(p),
@@ -708,6 +856,12 @@ mod imp {
             if !peer.same_user {
                 continue;
             }
+            // A bounded number at once (any process of this user can connect). A
+            // daemon that is full still dies to `passback kill`, which stops a daemon
+            // that doesn't answer.
+            let Some(slot) = ConnSlot::take() else {
+                continue;
+            };
             let (args, vault, hardening, files) = (
                 daemon_args.clone(),
                 vault.clone(),
@@ -718,11 +872,42 @@ mod imp {
                     lock: f.lock.clone(),
                 },
             );
-            std::thread::spawn(move || {
+            // No thread (out of resources): the connection is dropped, the daemon
+            // goes on.
+            let _ = std::thread::Builder::new().spawn(move || {
+                let _slot = slot;
                 let _ = handle(stream, peer.session, &args, &vault, &hardening, &files);
             });
         }
     }
+
+    /// Most client connections served at once.
+    const MAX_CONNECTIONS: usize = 32;
+    static CONNECTIONS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+    /// One of the [`MAX_CONNECTIONS`]; given back on drop.
+    struct ConnSlot;
+
+    impl ConnSlot {
+        fn take() -> Option<ConnSlot> {
+            use std::sync::atomic::Ordering::SeqCst;
+            CONNECTIONS
+                .fetch_update(SeqCst, SeqCst, |n| (n < MAX_CONNECTIONS).then_some(n + 1))
+                .ok()
+                .map(|_| ConnSlot)
+        }
+    }
+
+    impl Drop for ConnSlot {
+        fn drop(&mut self) {
+            CONNECTIONS.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    /// Longest command line a client may send: what the daemon writes back before
+    /// the client is approved (a usage error repeats it) stays well under what a
+    /// socket or pipe buffers, so a client that stops reading can't hold a command.
+    const MAX_ARGV: usize = 32 * 1024;
     fn write_pid(path: &Path) -> std::io::Result<()> {
         let mut f = passback_harden::fs::open_lock_private(path)?;
         f.set_len(0)?;
@@ -788,8 +973,11 @@ mod imp {
         hardening: &passback_harden::Report,
         files: &Files,
     ) -> std::io::Result<()> {
-        s.set_read_timeout(Some(Duration::from_secs(5)))?;
-        let Some(ClientMsg::Hello { v, build: theirs }) = proto::read(&mut s)? else {
+        let hello = proto::read(&mut Deadline {
+            conn: &mut s,
+            until: std::time::Instant::now() + Duration::from_secs(5),
+        })?;
+        let Some(ClientMsg::Hello { v, build: theirs }) = hello else {
             return Ok(());
         };
         if v != proto::VERSION || theirs != build() {
@@ -810,11 +998,24 @@ mod imp {
                 vault: vault.to_owned(),
             },
         )?;
-        s.set_read_timeout(Some(CLIENT_WAIT))?;
-        let Some(req) = proto::read::<ClientMsg>(&mut s)? else {
+        // The request follows the hello at once; prompts later may take minutes.
+        let req = proto::read::<ClientMsg>(&mut Deadline {
+            conn: &mut s,
+            until: std::time::Instant::now() + Duration::from_secs(30),
+        })?;
+        let Some(req) = req else {
             return Ok(());
         };
+        s.set_read_timeout(Some(CLIENT_WAIT))?;
+        s.set_write_timeout(Some(CLIENT_WAIT))?;
         match req {
+            ClientMsg::Run { argv, .. } if argv.iter().map(|a| a.len() + 1).sum::<usize>() > MAX_ARGV => proto::write(
+                &mut s,
+                &DaemonMsg::Error {
+                    code: 2,
+                    message: "the command line is too long for the daemon; run it with --no-daemon".into(),
+                },
+            ),
             ClientMsg::Run { argv, cwd, stderr_tty } => {
                 let code = run_for(&s, session, argv, &cwd, stderr_tty, args, hardening);
                 proto::write(&mut s, &DaemonMsg::Done { code })
@@ -857,8 +1058,10 @@ mod imp {
                 // command that hangs. Taking the vault out of the slot is enough to
                 // lock it; a running command holding it finishes, then finds nothing
                 // to give back to (the slot's next take is empty after the revoke).
-                super::kill_switch("daemon: passback kill");
-                proto::write(&mut s, &DaemonMsg::Ok)
+                match super::kill_switch("daemon: passback kill") {
+                    Ok(()) => proto::write(&mut s, &DaemonMsg::Ok),
+                    Err(message) => proto::write(&mut s, &DaemonMsg::Error { code: 1, message }),
+                }
             }
             ClientMsg::Stop => {
                 let _g = COMMAND.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -880,53 +1083,137 @@ mod imp {
         }
     }
 
+    /// A client's reason for giving no input, as the daemon repeats it: short and
+    /// plain (an unapproved client chooses it, and a long one would fill the pipe back).
+    fn short(reason: &str) -> String {
+        reason
+            .chars()
+            .map(|c| if c.is_control() { '?' } else { c })
+            .take(200)
+            .collect()
+    }
+
     /// The client's terminal and streams, over the socket.
     struct Remote {
         s: Conn,
         stderr_tty: bool,
+        /// Bytes written to a client not approved (yet): bounded, so one that stops
+        /// reading can't make a write block (a Windows pipe write has no timeout).
+        unapproved: usize,
+    }
+
+    /// Most output a client that isn't approved gets (usage errors, prompts): well
+    /// under what a socket or pipe buffers, base64 and framing included.
+    const MAX_UNAPPROVED_OUT: usize = 16 * 1024;
+
+    impl Remote {
+        /// How much of `data` may go to the client now.
+        fn allowed<'d>(&mut self, data: &'d [u8]) -> &'d [u8] {
+            if super::approved() || crate::vault_cmd::password_now() {
+                return data;
+            }
+            let room = MAX_UNAPPROVED_OUT.saturating_sub(self.unapproved);
+            let part = &data[..data.len().min(room)];
+            self.unapproved += part.len();
+            part
+        }
     }
 
     impl Remote {
         fn ask(&mut self, msg: &DaemonMsg) -> std::io::Result<ClientMsg> {
             proto::write(&mut self.s, msg)?;
-            proto::read(&mut self.s)?.ok_or_else(|| std::io::Error::other("the client went away"))
+            // One deadline for the whole answer: bytes trickling in don't extend it.
+            let mut r = Deadline {
+                conn: &mut self.s,
+                until: std::time::Instant::now() + CLIENT_WAIT,
+            };
+            let answer = proto::read(&mut r);
+            let _ = self.s.set_read_timeout(Some(CLIENT_WAIT));
+            answer?.ok_or_else(|| std::io::Error::other("the client went away"))
+        }
+    }
+
+    /// Reads from a connection that fail once `until` has passed, however the bytes
+    /// arrive.
+    struct Deadline<'c> {
+        conn: &'c mut Conn,
+        until: std::time::Instant,
+    }
+
+    impl Read for Deadline<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            let left = self.until.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
+                return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "no answer in time"));
+            }
+            self.conn.set_read_timeout(Some(left))?;
+            self.conn.read(buf)
         }
     }
 
     impl crate::io::Term for Remote {
         fn out(&mut self, data: &[u8]) -> std::io::Result<()> {
-            proto::write(
-                &mut self.s,
-                &DaemonMsg::Out {
-                    data: Bytes(Zeroizing::new(data.to_vec())),
-                },
-            )
+            let allowed = self.allowed(data);
+            for part in allowed.chunks(proto::CHUNK) {
+                proto::write(
+                    &mut self.s,
+                    &DaemonMsg::Out {
+                        data: Bytes(Zeroizing::new(part.to_vec())),
+                    },
+                )?;
+            }
+            // Cut short: the command fails rather than seem complete.
+            if allowed.len() < data.len() {
+                return Err(std::io::Error::other("more output than a client not approved gets"));
+            }
+            Ok(())
         }
 
         fn err(&mut self, data: &[u8]) -> std::io::Result<()> {
-            proto::write(
-                &mut self.s,
-                &DaemonMsg::Err {
-                    data: Bytes(Zeroizing::new(data.to_vec())),
-                },
-            )
+            let allowed = self.allowed(data);
+            for part in allowed.chunks(proto::CHUNK) {
+                proto::write(
+                    &mut self.s,
+                    &DaemonMsg::Err {
+                        data: Bytes(Zeroizing::new(part.to_vec())),
+                    },
+                )?;
+            }
+            // Cut short: the command fails rather than seem complete.
+            if allowed.len() < data.len() {
+                return Err(std::io::Error::other("more output than a client not approved gets"));
+            }
+            Ok(())
         }
 
         fn secret(&mut self, prompt: &str) -> std::io::Result<Zeroizing<String>> {
             match self.ask(&DaemonMsg::Prompt { label: prompt.into() })? {
                 ClientMsg::Line { value } => Ok(value.0),
-                ClientMsg::NoInput { reason } => Err(std::io::Error::other(reason)),
+                ClientMsg::NoInput { reason } => Err(std::io::Error::other(short(&reason))),
                 _ => Err(std::io::Error::other("unexpected answer")),
             }
         }
 
         fn stdin_all(&mut self, limit: u64) -> std::io::Result<Zeroizing<Vec<u8>>> {
-            match self.ask(&DaemonMsg::Stdin { limit })? {
-                ClientMsg::Data { data } if data.0.len() as u64 <= limit + 1 => Ok(data.0),
-                ClientMsg::Data { .. } => Err(std::io::Error::other("more input than asked for")),
-                ClientMsg::NoInput { reason } => Err(std::io::Error::other(reason)),
-                _ => Err(std::io::Error::other("unexpected answer")),
+            // Up to one byte more than the limit, so "too large" shows; in parts of at
+            // most CHUNK bytes, into one pre-sized buffer (never reallocated).
+            let want = limit.saturating_add(1) as usize;
+            let mut buf = Zeroizing::new(Vec::with_capacity(want));
+            while buf.len() < want {
+                let n = (want - buf.len()).min(proto::CHUNK);
+                match self.ask(&DaemonMsg::Stdin { limit: n as u64 })? {
+                    ClientMsg::Data { data } if data.0.len() <= n => {
+                        buf.extend_from_slice(&data.0);
+                        if data.0.len() < n {
+                            break;
+                        }
+                    }
+                    ClientMsg::Data { .. } => return Err(std::io::Error::other("more input than asked for")),
+                    ClientMsg::NoInput { reason } => return Err(std::io::Error::other(short(&reason))),
+                    _ => return Err(std::io::Error::other("unexpected answer")),
+                }
             }
+            Ok(buf)
         }
 
         fn stderr_is_terminal(&self) -> bool {
@@ -945,14 +1232,23 @@ mod imp {
         hardening: &passback_harden::Report,
     ) -> u8 {
         let Ok(stream) = s.try_clone() else { return 1 };
-        let term = Box::new(Remote { s: stream, stderr_tty });
+        let term = Box::new(Remote {
+            s: stream,
+            stderr_tty,
+            unapproved: 0,
+        });
         let _g = COMMAND.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        // From here a lock counts against this request, even one that comes while its
+        // input (stdin, a prompt) is still arriving.
+        held::start_request(held::epoch_now());
         CURRENT.with(|c| c.set(super::Caller::Terminal(session)));
         vault_cmd::set_remote_client(Some(match session {
             Some(id) => format!("daemon, session {id}"),
             None => "daemon".into(),
         }));
         let (code, _) = crate::io::with_term(term, || run_parsed(argv, cwd, args, hardening));
+        held::end_request();
+        held::command_done();
         vault_cmd::set_remote_client(None);
         CURRENT.with(|c| c.set(super::Caller::Local));
         code
@@ -992,6 +1288,10 @@ mod imp {
                     .take()
                     .ok_or_else(|| std::io::Error::other("the master password is needed"));
             }
+            Err(std::io::Error::other("the page gives no answer to this question"))
+        }
+        fn secret_value(&mut self, _prompt: &str) -> std::io::Result<Zeroizing<String>> {
+            // Values the page sent, in order; whatever the field is called.
             self.input
                 .answers
                 .pop_front()
@@ -1021,16 +1321,38 @@ mod imp {
         let Some(ctx) = super::CONTEXT.get() else {
             return (1, Zeroizing::new(Vec::new()), "no daemon".into());
         };
+        let input_since = input.unlocked_since;
+        let no_lock_since = input.no_lock_since;
         let term = Box::new(Capture {
             out: Zeroizing::new(Vec::new()),
             err: String::new(),
             input,
         });
         let _g = COMMAND.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !crate::web::session_still_valid() {
+            return (
+                crate::web::UNPAIRED,
+                Zeroizing::new(Vec::new()),
+                "not paired; run `passback ui`".into(),
+            );
+        }
+        if let Some(e) = input_since
+            && (!held::unlocked() || held::epoch_now() != e)
+        {
+            return (crate::web::LOCKED, Zeroizing::new(Vec::new()), "locked".into());
+        }
+        // The epoch just checked (or now) is this command's start: a lock from here on
+        // (another request can lock without waiting for this one) still counts.
+        if no_lock_since.is_some_and(|e| held::epoch_now() != e) {
+            return (crate::web::LOCKED, Zeroizing::new(Vec::new()), "locked".into());
+        }
+        held::start_request(input_since.or(no_lock_since).unwrap_or_else(held::epoch_now));
         CURRENT.with(|c| c.set(super::Caller::Web));
         vault_cmd::set_remote_client(Some("web".into()));
         let workdir = ctx.workdir.to_string_lossy().into_owned();
         let (code, term) = crate::io::with_term(term, || run_parsed(argv, &workdir, &ctx.args, &ctx.hardening));
+        held::end_request();
+        held::command_done();
         vault_cmd::set_remote_client(None);
         CURRENT.with(|c| c.set(super::Caller::Local));
         (code, term.out, term.err)
@@ -1062,6 +1384,9 @@ mod imp {
         if vault_cmd::needs_own_lock(c) {
             held::lock_now("before a command that locks the vault itself", "daemon");
             state(|st| st.approvals.revoke_all());
+            // That lock is this command's own doing: it starts after it (and unlocks
+            // with the password itself).
+            held::start_request(held::epoch_now());
         }
         if std::env::set_current_dir(cwd).is_err() {
             note!("passback: the daemon cannot use your working directory");

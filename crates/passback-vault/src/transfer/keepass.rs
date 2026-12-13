@@ -27,7 +27,15 @@ const F: &str = "KeePass XML";
 const MAX_DEPTH: usize = 256;
 
 /// Most elements in one document (50,000 entries of ~40 elements fit easily).
-const MAX_NODES: usize = 4_000_000;
+pub(crate) const MAX_NODES: usize = 4_000_000;
+
+/// The title of an entry whose KeePass title was protected (that title becomes a
+/// secret field: titles are never secret here).
+pub(crate) const PROTECTED_TITLE: &str = "Protected title";
+/// The secret field a protected title is imported into.
+pub(crate) const TITLE_FIELD: &str = "Title (protected)";
+/// The secret field a protected URL is imported into.
+pub(crate) const URL_FIELD: &str = "URL (protected)";
 
 /// An XML element: local name, attributes, text, children.
 #[derive(Default)]
@@ -162,6 +170,20 @@ fn kp_time(s: &str) -> Option<u64> {
     secs.checked_sub(62_135_596_800)?.checked_mul(1000)
 }
 
+/// A KeePass time as a date, before 1970 too (expiry dates can be).
+fn kp_date(s: &str) -> Option<String> {
+    let secs = match super::iso_secs(s) {
+        Some((secs, _)) => secs,
+        None => {
+            let b = base64_decode(s, F).ok()?;
+            i64::from_le_bytes(b.as_slice().try_into().ok()?).checked_sub(62_135_596_800)?
+        }
+    };
+    let days = secs.div_euclid(86_400);
+    let (y, m, d) = crate::reports::civil_from_days(days);
+    Some(format!("{y:04}-{m:02}-{d:02}"))
+}
+
 fn gunzip(data: &[u8]) -> Result<Zeroizing<Vec<u8>>, ImportError> {
     let mut out = Zeroizing::new(Vec::new());
     flate2::read::GzDecoder::new(data)
@@ -236,6 +258,9 @@ pub(crate) fn unprotect(
             if n.name == "Value" {
                 let text = std::str::from_utf8(&raw).map_err(|_| bad(format, "a protected value isn't UTF-8"))?;
                 n.text = Zeroizing::new(text.to_owned());
+                // The only protection flag left: a `ProtectInMemory="False"` the file
+                // also carries must not make a decrypted value public.
+                n.attrs.retain(|(k, _)| k != "ProtectInMemory");
                 n.attrs.push(("ProtectInMemory".into(), "True".into()));
             } else {
                 // A protected pool binary (KDBX 3 `Meta/Binaries`): back to plain base64.
@@ -345,11 +370,37 @@ fn entry(e: &Node, path: &[String], ctx: &mut Ctx<'_>) -> Result<super::ImportIt
     } else {
         ItemType::Login
     };
-    let mut d = Draft::new(kind, get("Title"));
+    // A protected value (KeePass "protect in memory") stays secret here too: a user
+    // name becomes a secret field, a URL a secret field instead of a plain URL, and a
+    // title a secret field under a plain stand-in title (titles are never secret).
+    // Once per entry: looked up for every extra URL below.
+    let protected_keys: std::collections::HashSet<&str> = strings
+        .iter()
+        .filter(|(_, v)| {
+            v.attr("ProtectInMemory")
+                .is_some_and(|p| p.eq_ignore_ascii_case("true"))
+        })
+        .map(|(key, _)| *key)
+        .collect();
+    let protected = |k: &str| protected_keys.contains(k);
+    let title_protected = protected("Title");
+    let mut d = Draft::new(kind, if title_protected { PROTECTED_TITLE } else { get("Title") });
     let err = |e: crate::VaultError| bad(F, e.to_string());
-    d.field("username", user, FieldKind::Text).map_err(err)?;
+    if title_protected {
+        d.relocated("title", TITLE_FIELD, get("Title")).map_err(err)?;
+    }
+    let user_kind = if protected("UserName") {
+        FieldKind::Secret
+    } else {
+        FieldKind::Text
+    };
+    d.field("username", user, user_kind).map_err(err)?;
     d.field("password", pass, FieldKind::Secret).map_err(err)?;
-    d.url(url);
+    if protected("URL") {
+        d.relocated("url", URL_FIELD, url).map_err(err)?;
+    } else {
+        d.url(url);
+    }
     d.notes(get("Notes"));
     // KeePass's own TOTP settings, as one otpauth URI.
     let b32 = get("TimeOtp-Secret-Base32");
@@ -379,7 +430,7 @@ fn entry(e: &Node, path: &[String], ctx: &mut Ctx<'_>) -> Result<super::ImportIt
         }
         if *key == "otp" {
             d.otp("one-time password", &v.text).map_err(err)?;
-        } else if key.starts_with("KP2A_URL") {
+        } else if key.starts_with("KP2A_URL") && !protected(key) {
             d.url(&v.text);
         } else {
             let protected = v
@@ -403,7 +454,7 @@ fn entry(e: &Node, path: &[String], ctx: &mut Ctx<'_>) -> Result<super::ImportIt
             kp_time(times.text_of("LastModificationTime")),
         );
         if times.text_of("Expires").trim().eq_ignore_ascii_case("true") {
-            d.expires(kp_time(times.text_of("ExpiryTime")).map(super::date_of_ms));
+            d.expires(kp_date(times.text_of("ExpiryTime")));
         }
     }
     for b in e.children("Binary") {
@@ -457,6 +508,52 @@ fn entry(e: &Node, path: &[String], ctx: &mut Ctx<'_>) -> Result<super::ImportIt
 mod tests {
     use super::*;
 
+    /// What breaks without it: a protected value that also says
+    /// `ProtectInMemory="False"` imports as public.
+    #[test]
+    fn a_decrypted_value_stays_protected_whatever_else_it_says() {
+        let xml = "<KeePassFile><Root><Group><Name>R</Name><Entry>\
+            <String><Key>Title</Key><Value Protected=\"True\" ProtectInMemory=\"False\">AAAA</Value></String>\
+            </Entry></Group></Root></KeePassFile>";
+        let mut doc = parse(xml, F).unwrap();
+        unprotect(&mut doc, &mut |b: &mut [u8]| b.copy_from_slice(b"PB-"), F).unwrap();
+        let t = &read_doc(&doc, &[]).unwrap().items[0].item;
+        assert!(!t.title.contains("PB-"), "a protected title is shown");
+    }
+
+    /// What breaks without it: a user name KeePass protects shows in lists and
+    /// masked views after import.
+    #[test]
+    fn a_protected_user_name_stays_secret() {
+        let xml = "<KeePassFile><Root><Group><Name>R</Name><Entry>\
+            <String><Key>Title</Key><Value>T</Value></String>\
+            <String><Key>UserName</Key><Value ProtectInMemory=\"True\">PB-CANARY-user</Value></String>\
+            </Entry></Group></Root></KeePassFile>";
+        let set = read_doc(&parse(xml, F).unwrap(), &[]).unwrap();
+        let it = &set.items[0].item;
+        let f = it.field("username").unwrap();
+        assert_eq!(f.value.as_str(), "PB-CANARY-user");
+        assert!(it.is_secret(f));
+        let xml = "<KeePassFile><Root><Group><Name>R</Name><Entry>\
+            <String><Key>Title</Key><Value>T</Value></String>\
+            <String><Key>URL</Key><Value ProtectInMemory=\"True\">https://u:PB-CANARY@x.example</Value></String>\
+            <String><Key>KP2A_URL_1</Key><Value ProtectInMemory=\"True\">https://PB-CANARY-2@y.example</Value></String>\
+            </Entry></Group></Root></KeePassFile>";
+        let set = read_doc(&parse(xml, F).unwrap(), &[]).unwrap();
+        let it = &set.items[0].item;
+        assert!(it.urls.is_empty(), "a protected URL became a plain one");
+        let xml = "<KeePassFile><Root><Group><Name>R</Name><Entry>\
+            <String><Key>Title</Key><Value ProtectInMemory=\"True\">PB-CANARY-title</Value></String>\
+            </Entry></Group></Root></KeePassFile>";
+        let t = &read_doc(&parse(xml, F).unwrap(), &[]).unwrap().items[0].item;
+        assert!(!t.title.contains("CANARY"), "a protected title is shown");
+        let f = t.field(TITLE_FIELD).unwrap();
+        assert!(t.is_secret(f) && f.value.as_str() == "PB-CANARY-title");
+        let canaries: Vec<_> = it.fields.iter().filter(|f| f.value.contains("PB-CANARY")).collect();
+        assert_eq!(canaries.len(), 2);
+        assert!(canaries.iter().all(|f| it.is_secret(f)));
+    }
+
     #[test]
     fn entities_and_char_refs_decode_and_others_are_refused() {
         let n = parse("<a>x &amp; &lt;&#65;&#x42;<![CDATA[<c>]]></a>", F).unwrap();
@@ -506,5 +603,18 @@ mod tests {
         let b64 = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, secs.to_le_bytes());
         assert_eq!(kp_time(&b64), Some(10_000));
         assert_eq!(kp_time("2000-01-01T00:00:00Z"), Some(946_684_800_000));
+    }
+
+    /// What breaks without it: an expiry before 1970 (KDBX 3 writes ISO text, KDBX 4
+    /// seconds) imports as "never expires".
+    #[test]
+    fn expiry_dates_before_1970_are_read_in_both_forms() {
+        assert_eq!(kp_date("1969-12-31T00:00:00Z").as_deref(), Some("1969-12-31"));
+        assert_eq!(kp_date("1901-02-03T23:59:59Z").as_deref(), Some("1901-02-03"));
+        let secs: i64 = 62_135_596_800 - 86_400;
+        let b64 = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, secs.to_le_bytes());
+        assert_eq!(kp_date(&b64).as_deref(), Some("1969-12-31"));
+        assert_eq!(kp_date("2031-07-08T12:00:00Z").as_deref(), Some("2031-07-08"));
+        assert_eq!(kp_date("garbage"), None);
     }
 }

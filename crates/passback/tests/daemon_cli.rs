@@ -248,3 +248,356 @@ fn find(dir: &std::path::Path, name: &str) -> Option<std::path::PathBuf> {
     }
     None
 }
+
+#[cfg(unix)]
+fn audit_log(h: &Home) -> std::path::PathBuf {
+    fn walk(dir: &std::path::Path) -> Option<std::path::PathBuf> {
+        for e in std::fs::read_dir(dir).ok()? {
+            let p = e.ok()?.path();
+            let n = p.file_name()?.to_string_lossy().into_owned();
+            if n.starts_with("audit-") && n.ends_with(".log") {
+                return Some(p);
+            }
+            if p.is_dir()
+                && let Some(f) = walk(&p)
+            {
+                return Some(f);
+            }
+        }
+        None
+    }
+    walk(h.dir.path()).expect("an audit log")
+}
+
+/// What breaks without it: a terminal never approved sets the audit log aside
+/// without the password, or a log damaged after the unlock doesn't stop the daemon
+/// from handing out secrets whose access it can no longer record.
+#[cfg(unix)]
+#[test]
+fn the_daemon_guards_its_audit_log() {
+    let h = seeded();
+    let _d = start(&h, "600");
+    h.json(&[PW], &["list"]);
+    let log = audit_log(&h);
+    // Another terminal, never approved: no reset without the password.
+    let other = from_new_session(&h, &["audit", "reset"]);
+    assert_ne!(code(&other), 0);
+    // An approved terminal still needs the password: a wrong one is refused.
+    assert_eq!(code(&h.run(&["nope"], &["audit", "reset"])), 3);
+    let dir = log.parent().unwrap();
+    let set_aside = || {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .filter(|e| e.as_ref().unwrap().file_name().to_string_lossy().contains(".damaged-"))
+            .count()
+    };
+    assert_eq!(set_aside(), 0, "the log was reset without the password");
+    // The log is cut short behind the daemon's back: the next access is refused.
+    let bytes = std::fs::read(&log).unwrap();
+    std::fs::write(&log, &bytes[..bytes.len() - 10]).unwrap();
+    let out = from_here(&h, &["get", "Mail", "--field", "password"]);
+    assert_ne!(code(&out), 0);
+    assert!(!text(&out.stdout).contains("CANARY"));
+    assert!(text(&out.stderr).contains("audit"), "{}", text(&out.stderr));
+    // With the password the log is set aside and access works again.
+    assert_eq!(code(&h.run(&[PW], &["audit", "reset"])), 0);
+    assert_eq!(set_aside(), 1);
+    let out = from_here(&h, &["get", "Mail", "--field", "password"]);
+    assert_eq!(text(&out.stdout), "PB-CANARY-pw\n", "{}", text(&out.stderr));
+}
+
+/// What breaks without it: output or input larger than one protocol frame (a 1 MiB
+/// attachment, long notes on stdin) fails through the daemon but works without it.
+#[test]
+fn large_input_and_output_cross_the_daemon_intact() {
+    let h = seeded();
+    let _d = start(&h, "600");
+    // Notes near the stdin limit, given on stdin after the password.
+    let notes: String = (0..900_000u32).map(|i| (b'a' + (i % 26) as u8) as char).collect();
+    let out = h.run(&[PW, &notes], &["add", "note", "--title", "Long", "--notes-file", "-"]);
+    assert_eq!(code(&out), 0, "{}", text(&out.stderr));
+    let out = h.run(&[PW], &["get", "Long", "--field", "notes"]);
+    assert_eq!(code(&out), 0, "{}", text(&out.stderr));
+    assert_eq!(text(&out.stdout).trim_end_matches('\n'), notes);
+    // A 1 MiB attachment written to stdout.
+    let files = tempfile::tempdir().unwrap();
+    let data: Vec<u8> = (0..(1u32 << 20)).map(|i| (i % 253) as u8).collect();
+    let src = files.path().join("blob.bin");
+    std::fs::write(&src, &data).unwrap();
+    h.json(&[PW], &["attach", "Mail", src.to_str().unwrap()]);
+    let out = h.run(&[PW], &["attachment", "Mail", "blob.bin", "--out", "-"]);
+    assert_eq!(code(&out), 0, "{}", text(&out.stderr));
+    assert!(
+        out.stdout == data,
+        "the attachment came back changed ({} bytes)",
+        out.stdout.len()
+    );
+}
+
+/// What breaks without it: device state the kill switch can't write keeps the daemon
+/// unlocked; a status nobody received counts as success; a huge command line makes
+/// the daemon write more than a client that stops reading takes.
+#[cfg(unix)]
+#[test]
+fn the_kill_switch_locks_even_when_device_state_is_damaged() {
+    let h = seeded();
+    let _d = start(&h, "600");
+    h.json(&[PW], &["list"]);
+    assert_eq!(status(&h)["unlocked"], true);
+    // A command line over the daemon's limit is refused, not echoed back.
+    let long = "x".repeat(40 * 1024);
+    let out = from_here(&h, &["get", &long]);
+    assert_eq!(code(&out), 2, "{}", text(&out.stderr));
+    assert!(text(&out.stderr).contains("--no-daemon"));
+    // Output that can't be written: exit 1.
+    let mut child = h
+        .std_cmd(&["daemon", "status", "--json"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    drop(child.stdout.take());
+    assert_eq!(child.wait().unwrap().code(), Some(1), "status with nowhere to write");
+    // Device state that doesn't parse: quick unlock can't be turned off, the daemon
+    // is locked anyway, and the exit code says something failed.
+    let device = find(h.dir.path(), "device.json").expect("device state");
+    let good = std::fs::read(&device).unwrap();
+    std::fs::write(&device, b"{ not json").unwrap();
+    let out = from_here(&h, &["kill"]);
+    assert_eq!(code(&out), 1, "{}", text(&out.stderr));
+    std::fs::write(&device, &good).unwrap();
+    let s = status(&h);
+    assert_eq!(
+        (s["unlocked"].clone(), s["killed"].clone()),
+        (Value::Bool(false), Value::Bool(true))
+    );
+}
+
+/// What breaks without it: an approved terminal exports everything, re-prompt items
+/// included, without the master password.
+#[cfg(unix)]
+#[test]
+fn an_export_from_an_approved_terminal_needs_the_password_again() {
+    let h = seeded();
+    let _d = start(&h, "600");
+    h.json(&[PW], &["list"]);
+    let out_dir = tempfile::tempdir().unwrap();
+    let out = out_dir.path().join("all.json");
+    let o = from_here(
+        &h,
+        &[
+            "export",
+            "--out",
+            out.to_str().unwrap(),
+            "--format",
+            "json",
+            "--plaintext",
+            "--i-understand",
+        ],
+    );
+    assert_ne!(code(&o), 0, "{}", text(&o.stderr));
+    assert!(!out.exists(), "exported without the password");
+    let o = h.run(
+        &[PW],
+        &[
+            "export",
+            "--out",
+            out.to_str().unwrap(),
+            "--format",
+            "json",
+            "--plaintext",
+            "--i-understand",
+        ],
+    );
+    assert_eq!(code(&o), 0, "{}", text(&o.stderr));
+}
+
+/// What breaks without it: with the vault file moved away the kill switch can't find
+/// the daemon and leaves it unlocked; a FIFO named by a client holds every command up.
+#[cfg(unix)]
+#[test]
+fn the_kill_switch_works_without_the_vault_file_and_a_fifo_blocks_nothing() {
+    let h = seeded();
+    let _d = start(&h, "600");
+    h.json(&[PW], &["list"]);
+    let dir = tempfile::tempdir().unwrap();
+    let fifo = dir.path().join("pipe");
+    let c = std::ffi::CString::new(fifo.to_str().unwrap()).unwrap();
+    // SAFETY: a valid C path.
+    assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+    let mut child = h
+        .std_cmd(&["attach", "Mail", fifo.to_str().unwrap()])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let t = Instant::now();
+    let st = loop {
+        if let Some(st) = child.try_wait().unwrap() {
+            break st;
+        }
+        if t.elapsed() > Duration::from_secs(20) {
+            let _ = child.kill();
+            panic!("the daemon waits on a FIFO");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert!(!st.success());
+    assert_eq!(code(&from_here(&h, &["list"])), 0, "commands still run");
+    let moved = h.vault_file().with_extension("moved");
+    std::fs::rename(h.vault_file(), &moved).unwrap();
+    let out = from_here(&h, &["kill"]);
+    assert_eq!(code(&out), 0, "{}", text(&out.stderr));
+    assert_eq!(status(&h)["unlocked"], false);
+    std::fs::rename(&moved, h.vault_file()).unwrap();
+}
+
+/// What breaks without it: wrong passwords sent now and then keep the vault from ever
+/// locking when idle.
+#[test]
+fn refused_attempts_dont_keep_the_vault_unlocked() {
+    let h = seeded();
+    let _d = start(&h, "3");
+    h.json(&[PW], &["list"]);
+    let t = Instant::now();
+    while status(&h)["unlocked"] == true {
+        assert!(
+            t.elapsed() < Duration::from_secs(20),
+            "kept unlocked by refused attempts"
+        );
+        assert_eq!(code(&h.run(&["nope"], &["list"])), 3);
+        std::thread::sleep(Duration::from_millis(500));
+    }
+}
+
+/// What breaks without it: `serve --key-file ./key` reads the key file relative to
+/// each client's directory; and `lock` on a daemon that doesn't answer says "no
+/// daemon running" and leaves it unlocked.
+#[cfg(unix)]
+#[test]
+fn a_relative_key_file_and_a_hung_daemon_on_lock() {
+    let h = Home::new();
+    {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(h.dir.path().join("data"))
+            .unwrap();
+        let key = h.dir.path().join("data").join("key.bin");
+        std::fs::write(&key, [7u8; 64]).unwrap();
+        std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    h.init(&["--key-file", "data/key.bin"]);
+    let child = h
+        .std_cmd(&[
+            "serve",
+            "--foreground",
+            "--lock-after",
+            "600",
+            "--key-file",
+            "data/key.bin",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut d = Daemon(child);
+    let t = Instant::now();
+    while status(&h)["running"] != true {
+        assert!(t.elapsed() < DEADLINE, "the daemon never answered");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let elsewhere = tempfile::tempdir().unwrap();
+    let out = h
+        .cmd(&["list", "--json", "--password-stdin"])
+        .current_dir(elsewhere.path())
+        .write_stdin(format!("{PW}\n"))
+        .output()
+        .unwrap();
+    assert_eq!(code(&out), 0, "{}", text(&out.stderr));
+    let pid = status(&h)["pid"].as_i64().unwrap() as i32;
+    // SAFETY: plain signal to our own child.
+    assert_eq!(unsafe { libc::kill(pid, libc::SIGSTOP) }, 0);
+    let out = from_here(&h, &["lock"]);
+    assert_eq!(code(&out), 0, "{}", text(&out.stderr));
+    assert!(text(&out.stdout).contains("stopped"), "{}", text(&out.stdout));
+    assert!(!d.0.wait().unwrap().success(), "the daemon was stopped");
+}
+
+/// What breaks without it: a client never approved makes the daemon write more than
+/// a pipe holds (escaped control characters grow a usage error six-fold), and a
+/// client that then stops reading holds every command up.
+#[cfg(unix)]
+#[test]
+fn an_unapproved_client_gets_little_output() {
+    let h = seeded();
+    let _d = start(&h, "600");
+    let esc = "\u{1b}".repeat(16_000);
+    let out = from_new_session(&h, &["add", &esc]);
+    assert_ne!(code(&out), 0);
+    assert!(
+        out.stderr.len() + out.stdout.len() <= 16 * 1024,
+        "{} bytes",
+        out.stderr.len()
+    );
+}
+
+/// What breaks without it: commands that lock the vault first (backups) or use it
+/// for a confirmed step (device status) fail through the daemon with "locked while
+/// unlocking" every time.
+#[test]
+fn backup_and_device_commands_work_through_the_daemon() {
+    let h = seeded();
+    let _d = start(&h, "600");
+    h.json(&[PW], &["list"]);
+    for args in [&["device", "status"][..], &["list"][..]] {
+        let out = h.run(&[PW], &[args, &["--json"]].concat());
+        assert_eq!(code(&out), 0, "{args:?}: {}", text(&out.stderr));
+    }
+    // Takes the vault's lock itself (the daemon locks first): needs no password.
+    let out = from_here(&h, &["backup", "create", "--json"]);
+    assert_eq!(code(&out), 0, "{}", text(&out.stderr));
+}
+
+/// What breaks without it: a FIFO put in place of the daemon's pid or lock file makes
+/// the kill switch's fallback wait forever on a daemon that doesn't answer.
+#[cfg(unix)]
+#[test]
+fn fifos_at_the_daemon_files_dont_hang_the_kill_switch() {
+    let h = seeded();
+    let mut d = start(&h, "600");
+    h.json(&[PW], &["list"]);
+    let pid = status(&h)["pid"].as_i64().unwrap() as i32;
+    for name in ["daemon.pid", "daemon.lock"] {
+        let p = find(h.dir.path(), name).expect(name);
+        std::fs::remove_file(&p).unwrap();
+        let c = std::ffi::CString::new(p.to_str().unwrap()).unwrap();
+        // SAFETY: a valid C path.
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+    }
+    // SAFETY: plain signal to our own child.
+    assert_eq!(unsafe { libc::kill(pid, libc::SIGSTOP) }, 0);
+    let mut child = h
+        .std_cmd(&["kill"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let t = Instant::now();
+    while child.try_wait().unwrap().is_none() {
+        if t.elapsed() > Duration::from_secs(30) {
+            let _ = child.kill();
+            // SAFETY: as above.
+            unsafe { libc::kill(pid, libc::SIGCONT) };
+            panic!("the kill switch hung on a FIFO");
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    // SAFETY: as above.
+    unsafe { libc::kill(pid, libc::SIGKILL) };
+    let _ = d.0.wait();
+}

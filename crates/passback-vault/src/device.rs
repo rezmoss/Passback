@@ -87,6 +87,25 @@ fn same_entry(a: &EntryV1, b: &EntryV1) -> bool {
         && same_cps(&a.vaults, &b.vaults)
 }
 
+/// Whether `a` and `b` hold the same entry for `account` apart from its audit head
+/// (and the MAC that covers it): no checkpoint, pending state or Secret Key changed.
+pub(crate) fn same_but_audit(a: &DeviceState, b: &DeviceState, account: &Id) -> bool {
+    match (a.accounts.get(account), b.accounts.get(account)) {
+        (None, None) => true,
+        (Some(x), Some(y)) => {
+            let pending = match (&x.pending, &y.pending) {
+                (None, None) => true,
+                (Some(p), Some(q)) => same_cps(p, q),
+                _ => false,
+            };
+            pending
+                && x.secret_key.as_deref().map(String::as_str) == y.secret_key.as_deref().map(String::as_str)
+                && same_cps(&x.vaults, &y.vaults)
+        }
+        _ => false,
+    }
+}
+
 /// Result of [`move_state`].
 #[derive(Debug, PartialEq, Eq)]
 pub enum Move {
@@ -247,6 +266,14 @@ struct FileV1 {
     /// The hardware key Secret Keys are sealed to (see `crate::binding`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     binding: Option<crate::binding::BindingV1>,
+    /// Moves on at every kill switch: an enrolment started before one (password
+    /// checked, PIN still being typed) is refused instead of undoing it.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    quick_gen: u64,
+}
+
+fn is_zero(n: &u64) -> bool {
+    *n == 0
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -402,6 +429,7 @@ pub struct DeviceState {
     quick: BTreeMap<Id, QuickV1>,
     passkeys: BTreeMap<Id, QuickV1>,
     binding: Option<crate::binding::BindingV1>,
+    quick_gen: u64,
     /// Whether `device_id` came from the file (true) or was generated because the
     /// file didn't exist yet (false, so another process may persist first).
     persisted_id: bool,
@@ -508,6 +536,7 @@ impl DeviceState {
                     quick: BTreeMap::new(),
                     passkeys: BTreeMap::new(),
                     binding: None,
+                    quick_gen: 0,
                     persisted_id: false,
                     resolved,
                 })
@@ -550,6 +579,7 @@ impl DeviceState {
             quick,
             passkeys,
             binding: f.binding,
+            quick_gen: f.quick_gen,
             persisted_id: true,
             resolved: false,
         })
@@ -583,6 +613,16 @@ impl DeviceState {
     fn store_secret_key(&self, account: &Id, sk: &SecretKey) -> Result<Zeroizing<String>, DeviceError> {
         match &self.binding {
             Some(b) if crate::binding::usable(b, &self.device_id) => {
+                // The same key sealed already: kept as it is, so a save that changes
+                // nothing else (an audit head) leaves the entry's Secret Key text alone.
+                if let Some(existing) = self.accounts.get(account).and_then(|e| e.secret_key.as_ref())
+                    && existing.starts_with(crate::binding::PREFIX)
+                    && self
+                        .read_secret_key(account, existing)
+                        .is_ok_and(|k| bool::from(subtle::ConstantTimeEq::ct_eq(&k.expose()[..], &sk.expose()[..])))
+                {
+                    return Ok(existing.clone());
+                }
                 crate::binding::seal(b, &self.device_id, account, sk)
             }
             _ => Ok(sk.to_display()),
@@ -937,6 +977,57 @@ impl DeviceState {
         })
     }
 
+    /// The kill-switch generation as last read.
+    pub fn quick_gen(&self) -> u64 {
+        self.quick_gen
+    }
+
+    /// Add an enrolment in `slot`, unless the kill switch was used since generation
+    /// `seen` (then nothing is written and the result is false).
+    pub(crate) fn enroll_slot(
+        &mut self,
+        slot: Slot,
+        account: &Id,
+        e: QuickEntry,
+        seen: u64,
+    ) -> Result<bool, DeviceError> {
+        self.update(|fresh| {
+            if fresh.quick_gen != seen {
+                return false;
+            }
+            let map = match slot {
+                Slot::Hardware => &mut fresh.quick,
+                Slot::Passkey => &mut fresh.passkeys,
+            };
+            map.insert(*account, e.to_v1());
+            true
+        })
+    }
+
+    /// Remove every enrolment of both slots and move the kill-switch generation on.
+    /// How many there were.
+    pub(crate) fn kill_quick(&mut self) -> Result<usize, DeviceError> {
+        self.update(|fresh| {
+            let n = fresh.quick.len() + fresh.passkeys.len();
+            fresh.quick.clear();
+            fresh.passkeys.clear();
+            fresh.quick_gen = fresh.quick_gen.wrapping_add(1);
+            n
+        })
+    }
+
+    /// Read again from disk (another process or session may have changed it).
+    pub(crate) fn reload(&mut self) -> Result<(), DeviceError> {
+        let fresh = Self::read(self.path.clone(), self.resolved)?;
+        if fresh.persisted_id && self.persisted_id && fresh.device_id != self.device_id {
+            return Err(DeviceError::Tampered);
+        }
+        if fresh.persisted_id {
+            *self = fresh;
+        }
+        Ok(())
+    }
+
     /// Change device-wide parts (quick unlock, binding) under the lock, on a fresh
     /// read, and write.
     fn update<R>(&mut self, f: impl FnOnce(&mut DeviceState) -> R) -> Result<R, DeviceError> {
@@ -971,6 +1062,7 @@ impl DeviceState {
             quick: self.quick.iter().map(|(k, e)| (hex::encode(k), e.clone())).collect(),
             passkeys: self.passkeys.iter().map(|(k, e)| (hex::encode(k), e.clone())).collect(),
             binding: self.binding.clone(),
+            quick_gen: self.quick_gen,
         };
         // Serialize into a buffer that is allocated once and never grows: a reallocation
         // would leave a copy of the Secret Keys in freed memory. Anything larger than

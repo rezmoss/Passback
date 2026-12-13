@@ -121,6 +121,11 @@ pub enum QuickError {
     /// The enrolment doesn't open (edited, or its hardware key is gone).
     #[error("quick unlock failed: {0}")]
     Failed(String),
+    /// The kill switch was used while it was being turned on.
+    #[error(
+        "the kill switch was used meanwhile: quick unlock stays off; unlock with the password and turn it on again"
+    )]
+    Killed,
 }
 
 /// Which hardware holds the key.
@@ -256,13 +261,13 @@ type HardwareKey = (Vec<u8>, Vec<u8>, Zeroizing<[u8; 32]>);
 /// has just checked the master password.
 pub(crate) fn enroll(
     device: &mut DeviceState,
-    account: &Id,
-    ak: &AccountKey,
-    header: &Header,
+    acct: &passback_format::account::Account,
     kind: Kind,
     pin: Option<&str>,
     now_ms: u64,
+    seen_gen: u64,
 ) -> Result<(), VaultError> {
+    let (account, ak, header) = (acct.account_id(), acct.account_key(), acct.header());
     let pin = match (kind, pin) {
         (Kind::Pin, Some(p)) => {
             check_pin(p)?;
@@ -296,9 +301,9 @@ pub(crate) fn enroll(
     let device_id = device.device_id();
     let wk = wrap_key(&shared, stretched.as_ref(), &salt, &device_id, account);
     e.sealed = ak.wrap_quick(&wk, &aad(&device_id, account, &e))?.to_bytes();
-    device.update_quick(|m| {
-        m.insert(*account, Some(e));
-    })?;
+    if !device.enroll_slot(Slot::Hardware, account, e, seen_gen)? {
+        return Err(QuickError::Killed.into());
+    }
     Ok(())
 }
 
@@ -346,6 +351,9 @@ pub(crate) fn unwrap(
     now_ms: u64,
 ) -> Result<AccountKey, VaultError> {
     let account = *header.account_id();
+    // As on disk now: an enrolment turned off (or killed) since this state was read,
+    // say by a daemon holding the vault, must not work.
+    device.reload()?;
     let e = device.quick(&account).ok_or(QuickError::NotEnrolled)?;
     let remove = |device: &mut DeviceState, why: QuickError| -> VaultError {
         match device.update_quick(|m| {
@@ -355,6 +363,9 @@ pub(crate) fn unwrap(
             Err(d) => d.into(),
         }
     };
+    if e.fails >= MAX_FAILS {
+        return Err(remove(device, QuickError::TooManyFails));
+    }
     if now_ms >= e.created_ms.saturating_add(LIFETIME_MS) {
         return Err(remove(device, QuickError::Expired));
     }
@@ -396,21 +407,33 @@ pub(crate) fn unwrap(
         .and_then(|sealed| AccountKey::unwrap_quick(&wk, &aad(&device_id, &account, &e), &sealed));
     match opened {
         Ok(ak) => {
-            if e.fails > 0 {
-                device.update_quick(|m| {
-                    if let Some(Some(cur)) = m.get_mut(&account)
-                        && cur.sealed == e.sealed
-                    {
-                        cur.fails = 0;
-                    }
-                })?;
-            }
+            #[cfg(test)]
+            tests::DURING_AUTH.with(|h| h.borrow_mut().take().map(|mut f| f()));
+            still_enrolled(device, Slot::Hardware, &account, &e)?;
             Ok(ak)
         }
         // With a PIN this is how a wrong one shows when the hardware doesn't check
         // it itself (the software backend); the Enclave refuses a wrong PIN before.
         Err(_) if kind == Kind::Pin && backend != Backend::Enclave => Err(wrong_pin(device, &account)),
         Err(_) => Err(QuickError::Failed("the stored wrap doesn't open (edited?)".into()).into()),
+    }
+}
+
+/// After a successful try: under the device-state lock, the enrolment used must still
+/// be the one on disk (not turned off, killed or replaced while the PIN was stretched
+/// or Touch ID waited). Its fail count goes back to zero.
+fn still_enrolled(device: &mut DeviceState, slot: Slot, account: &Id, used: &QuickEntry) -> Result<(), VaultError> {
+    let current = device.update_slot(slot, |m| match m.get_mut(account) {
+        Some(Some(cur)) if cur.sealed == used.sealed && cur.blob == used.blob && cur.salt == used.salt => {
+            cur.fails = 0;
+            true
+        }
+        _ => false,
+    })?;
+    if current {
+        Ok(())
+    } else {
+        Err(QuickError::NotEnrolled.into())
     }
 }
 
@@ -480,17 +503,7 @@ pub(crate) fn disable_passkey(device: &mut DeviceState, account: &Id) -> Result<
 /// Turn quick unlock (both slots) off for every account on this device (kill
 /// switch). How many were on.
 pub(crate) fn disable_all(device: &mut DeviceState) -> Result<usize, VaultError> {
-    let mut n = 0;
-    for slot in [Slot::Hardware, Slot::Passkey] {
-        n += device.update_slot(slot, |m| {
-            let n = m.values().filter(|v| v.is_some()).count();
-            for v in m.values_mut() {
-                *v = None;
-            }
-            n
-        })?;
-    }
-    Ok(n)
+    Ok(device.kill_quick()?)
 }
 
 // ---- passkeys (WebAuthn PRF, through the web UI) ---------------------------------
@@ -510,13 +523,13 @@ pub fn prf_salt(account: &Id, device: &Id) -> [u8; 32] {
 /// the master password.
 pub(crate) fn enroll_passkey(
     device: &mut DeviceState,
-    account: &Id,
-    ak: &AccountKey,
-    header: &Header,
+    acct: &passback_format::account::Account,
     credential_id: &[u8],
     prf: &[u8; 32],
     now_ms: u64,
+    seen_gen: u64,
 ) -> Result<(), VaultError> {
+    let (account, ak, header) = (acct.account_id(), acct.account_key(), acct.header());
     if credential_id.is_empty() || credential_id.len() > MAX_CREDENTIAL_ID {
         return Err(QuickError::Failed("the passkey's id is empty or too long".into()).into());
     }
@@ -534,9 +547,9 @@ pub(crate) fn enroll_passkey(
     let device_id = device.device_id();
     let wk = wrap_key(prf, None, &e.salt, &device_id, account);
     e.sealed = ak.wrap_quick(&wk, &aad(&device_id, account, &e))?.to_bytes();
-    device.update_slot(Slot::Passkey, |m| {
-        m.insert(*account, Some(e));
-    })?;
+    if !device.enroll_slot(Slot::Passkey, account, e, seen_gen)? {
+        return Err(QuickError::Killed.into());
+    }
     Ok(())
 }
 
@@ -549,6 +562,7 @@ pub(crate) fn unwrap_passkey(
     now_ms: u64,
 ) -> Result<AccountKey, VaultError> {
     let account = *header.account_id();
+    device.reload()?;
     let e = device
         .quick_in(Slot::Passkey, &account)
         .ok_or(QuickError::NotEnrolled)?;
@@ -560,6 +574,9 @@ pub(crate) fn unwrap_passkey(
             Err(d) => d.into(),
         }
     };
+    if e.fails >= MAX_FAILS {
+        return Err(remove(device, QuickError::TooManyFails));
+    }
     if now_ms >= e.created_ms.saturating_add(LIFETIME_MS) {
         return Err(remove(device, QuickError::Expired));
     }
@@ -575,15 +592,7 @@ pub(crate) fn unwrap_passkey(
         .and_then(|sealed| AccountKey::unwrap_quick(&wk, &aad(&device_id, &account, &e), &sealed));
     match opened {
         Ok(ak) => {
-            if e.fails > 0 {
-                device.update_slot(Slot::Passkey, |m| {
-                    if let Some(Some(cur)) = m.get_mut(&account)
-                        && cur.sealed == e.sealed
-                    {
-                        cur.fails = 0;
-                    }
-                })?;
-            }
+            still_enrolled(device, Slot::Passkey, &account, &e)?;
             Ok(ak)
         }
         Err(_) => Err(failed(device, &account, Slot::Passkey)),
@@ -638,6 +647,10 @@ pub(crate) mod tests {
     use crate::{Paths, Unlock, Vault};
 
     thread_local! {
+        /// Runs once, after a PIN opened the wrap and before it is accepted (as if
+        /// another process acted while the PIN was being stretched).
+        pub(crate) static DURING_AUTH: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
+            const { std::cell::RefCell::new(None) };
         pub(crate) static SOFTWARE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     }
 
@@ -798,6 +811,117 @@ pub(crate) mod tests {
             quick(&paths, Some("246810"), DAY),
             Err(VaultError::Quick(QuickError::NotEnrolled))
         ));
+    }
+
+    /// What breaks without it: a daemon holding the vault still accepts a PIN whose
+    /// enrolment was turned off or killed since it unlocked; an enrolment typed while
+    /// the kill switch is used puts quick unlock back on after it.
+    #[test]
+    fn revoked_and_killed_enrolments_stay_off_for_sessions_already_open() {
+        let (_d, paths) = setup();
+        let unlock = || Unlock {
+            password: "pw",
+            key_file: None,
+            secret_key: None,
+        };
+        let (mut held, _) = Vault::open(paths.clone(), unlock()).unwrap();
+        held.enable_quick(Kind::Pin, Some("246810"), DAY).unwrap();
+        held.check_quick(Some("246810"), "t", DAY).unwrap();
+        // Turned off by another process: the held vault's copy of device state is old.
+        assert!(crate::disable_quick(&paths).unwrap());
+        assert!(matches!(
+            held.check_quick(Some("246810"), "t", DAY),
+            Err(VaultError::Quick(QuickError::NotEnrolled))
+        ));
+        drop(held);
+        // The kill switch while this session was asking for a PIN to enroll.
+        let (mut enrolling, _) = Vault::open(paths.clone(), unlock()).unwrap();
+        crate::disable_all_quick(&paths.device).unwrap();
+        assert!(matches!(
+            enrolling.enable_quick(Kind::Pin, Some("246810"), DAY),
+            Err(VaultError::Quick(QuickError::Killed))
+        ));
+        assert!(matches!(
+            enrolling.enable_passkey(b"cred", &[9; 32], DAY),
+            Err(VaultError::Quick(QuickError::Killed))
+        ));
+        // Device state read again after the kill (an audit entry does that) doesn't
+        // make this session's unlock count as after it.
+        enrolling.set_client("test");
+        enrolling.audit("access", None, None, "", DAY).unwrap();
+        assert!(matches!(
+            enrolling.enable_quick(Kind::Pin, Some("246810"), DAY),
+            Err(VaultError::Quick(QuickError::Killed))
+        ));
+        assert_eq!(crate::quick_status(&paths).unwrap(), None);
+        drop(enrolling);
+        // Unlocked with the password after the kill switch: it can be turned on again.
+        enable(&paths, Kind::Pin, Some("246810"));
+        drop(quick(&paths, Some("246810"), DAY + 1).unwrap());
+        // Turned off while a PIN was being checked: that PIN isn't accepted.
+        let p2 = paths.clone();
+        DURING_AUTH.with(|h| {
+            *h.borrow_mut() = Some(Box::new(move || {
+                crate::disable_quick(&p2).unwrap();
+            }))
+        });
+        assert!(matches!(
+            quick(&paths, Some("246810"), DAY + 1),
+            Err(VaultError::Quick(QuickError::NotEnrolled))
+        ));
+        enable(&paths, Kind::Pin, Some("246810"));
+        // A count at the limit (edited, or a crash before the removal) is the end.
+        let mut dev = DeviceState::load(paths.device.clone()).unwrap();
+        dev.update_quick(|m| {
+            for e in m.values_mut().flatten() {
+                e.fails = MAX_FAILS;
+            }
+        })
+        .unwrap();
+        assert!(matches!(
+            quick(&paths, Some("246810"), DAY + 2),
+            Err(VaultError::Quick(QuickError::TooManyFails))
+        ));
+        assert_eq!(crate::quick_status(&paths).unwrap(), None);
+    }
+
+    /// What breaks without it: a Secret Key typed in (or opened from the device
+    /// binding) stays in the daemon's memory after the vault is locked.
+    #[test]
+    fn secret_keys_kept_for_an_open_vault_go_with_it() {
+        let (_d, paths) = setup();
+        let account = *crate::read_header(&paths).unwrap().account_id();
+        let sk = passback_crypto::secret_key::SecretKey::from_bytes([3; 16]);
+        crate::binding::remember_given(&account, &sk);
+        assert!(crate::binding::given(&account).is_some());
+        let (v, _) = Vault::open(
+            paths.clone(),
+            Unlock {
+                password: "pw",
+                key_file: None,
+                secret_key: None,
+            },
+        )
+        .unwrap();
+        drop(v);
+        assert!(
+            crate::binding::given(&account).is_none(),
+            "kept after the vault was dropped"
+        );
+        // An unlock that fails keeps what was typed until the process says no vault is
+        // open (the daemon after every command, lock and kill switch).
+        crate::binding::remember_given(&account, &sk);
+        let failed = Vault::open(
+            paths.clone(),
+            Unlock {
+                password: "wrong",
+                key_file: None,
+                secret_key: None,
+            },
+        );
+        assert!(failed.is_err());
+        crate::forget_cached_secrets();
+        assert!(crate::binding::given(&account).is_none());
     }
 
     /// What breaks without it: a short PIN is accepted, or a held vault is approved

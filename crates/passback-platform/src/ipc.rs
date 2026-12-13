@@ -90,18 +90,38 @@ pub struct Conn {
     inner: std::os::unix::net::UnixStream,
     #[cfg(windows)]
     inner: std::fs::File,
+    /// Read timeout in ms (0 = none). Pipes here are synchronous and have no timeout
+    /// of their own: a read first waits (polling) for data to arrive.
+    #[cfg(windows)]
+    timeout_ms: std::sync::atomic::AtomicU64,
 }
 
 impl Conn {
-    /// A second handle to the same connection.
-    pub fn try_clone(&self) -> io::Result<Conn> {
-        Ok(Conn {
-            inner: self.inner.try_clone()?,
-        })
+    #[cfg(unix)]
+    fn new(inner: std::os::unix::net::UnixStream) -> Conn {
+        Conn { inner }
     }
 
-    /// Fail reads that wait longer than `t` (Unix; pipes here are synchronous and
-    /// callers bound their waits with a helper thread instead).
+    #[cfg(windows)]
+    fn new(inner: std::fs::File) -> Conn {
+        Conn {
+            inner,
+            timeout_ms: std::sync::atomic::AtomicU64::new(0),
+        }
+    }
+
+    /// A second handle to the same connection (with the same read timeout).
+    pub fn try_clone(&self) -> io::Result<Conn> {
+        let c = Conn::new(self.inner.try_clone()?);
+        #[cfg(windows)]
+        c.timeout_ms.store(
+            self.timeout_ms.load(std::sync::atomic::Ordering::SeqCst),
+            std::sync::atomic::Ordering::SeqCst,
+        );
+        Ok(c)
+    }
+
+    /// Fail reads that wait longer than `t` (`ErrorKind::WouldBlock` or `TimedOut`).
     pub fn set_read_timeout(&self, t: Option<Duration>) -> io::Result<()> {
         #[cfg(unix)]
         {
@@ -109,14 +129,68 @@ impl Conn {
         }
         #[cfg(windows)]
         {
+            let ms = t.map_or(0, |t| (t.as_millis() as u64).max(1));
+            self.timeout_ms.store(ms, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    /// Fail writes that wait longer than `t` (Unix; a Windows pipe write blocks only
+    /// once the client's 64 KiB buffer is full, which callers keep from happening
+    /// before a client is trusted).
+    pub fn set_write_timeout(&self, t: Option<Duration>) -> io::Result<()> {
+        #[cfg(unix)]
+        {
+            self.inner.set_write_timeout(t)
+        }
+        #[cfg(windows)]
+        {
             let _ = t;
             Ok(())
+        }
+    }
+
+    /// Windows: wait until data (or the end of the pipe) can be read, at most the
+    /// read timeout. A client that never answers can't hold a daemon thread forever.
+    #[cfg(windows)]
+    fn wait_readable(&self) -> io::Result<()> {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::System::Pipes::PeekNamedPipe;
+        let ms = self.timeout_ms.load(std::sync::atomic::Ordering::SeqCst);
+        if ms == 0 {
+            return Ok(());
+        }
+        let deadline = std::time::Instant::now() + Duration::from_millis(ms);
+        loop {
+            let mut avail = 0u32;
+            // SAFETY: a valid pipe handle owned by `inner`; no buffer is read (size 0);
+            // `avail` is valid for writes.
+            let ok = unsafe {
+                PeekNamedPipe(
+                    self.inner.as_raw_handle() as _,
+                    std::ptr::null_mut(),
+                    0,
+                    std::ptr::null_mut(),
+                    &mut avail,
+                    std::ptr::null_mut(),
+                )
+            };
+            // A broken or closed pipe: the read reports it.
+            if ok == 0 || avail > 0 {
+                return Ok(());
+            }
+            if std::time::Instant::now() >= deadline {
+                return Err(io::Error::new(io::ErrorKind::TimedOut, "no answer in time"));
+            }
+            std::thread::sleep(Duration::from_millis(20));
         }
     }
 }
 
 impl Read for Conn {
     fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        #[cfg(windows)]
+        self.wait_readable()?;
         self.inner.read(buf)
     }
 }
@@ -189,9 +263,7 @@ mod imp {
         if !e.path.exists() {
             return Err(io::Error::new(io::ErrorKind::NotFound, "no daemon"));
         }
-        Ok(Conn {
-            inner: in_dir(&e.path, |p| UnixStream::connect(p))?,
-        })
+        Ok(Conn::new(in_dir(&e.path, |p| UnixStream::connect(p))?))
     }
 
     pub struct Listener(UnixListener);
@@ -210,11 +282,11 @@ mod imp {
             let (s, _) = self.0.accept()?;
             let p = crate::peer(&s)?;
             Ok((
-                Conn { inner: s },
+                Conn::new(s),
                 Peer {
                     same_user: p.uid == crate::euid(),
                     pid: p.pid.map(|x| x as u32),
-                    session: p.pid.and_then(crate::session_of).map(|s| s as u64),
+                    session: p.pid.and_then(crate::session_key),
                 },
             ))
         }
@@ -273,7 +345,7 @@ mod imp {
                             "the daemon's pipe belongs to another user",
                         ));
                     }
-                    return Ok(Conn { inner: f });
+                    return Ok(Conn::new(f));
                 }
                 Err(err) if err.raw_os_error() == Some(ERROR_PIPE_BUSY as i32) => {
                     // SAFETY: `name` is NUL-terminated UTF-16.
@@ -398,7 +470,7 @@ mod imp {
                     session: None,
                 }
             };
-            Ok((Conn { inner: file }, peer))
+            Ok((Conn::new(file), peer))
         }
     }
 }

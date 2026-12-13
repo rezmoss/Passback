@@ -50,6 +50,11 @@ const MAX_HEADER: usize = 1 << 20;
 const MAX_BLOCK: usize = 64 << 20;
 /// Block size written.
 const BLOCK: usize = 1 << 20;
+/// Deepest folder exported (the reader's XML depth limit, less the elements around
+/// the groups).
+const MAX_FOLDER_DEPTH: usize = 200;
+/// Most attachments (inner-header binaries) in one database.
+const MAX_BINARIES: usize = 10_000;
 
 const fn uuid(hex: &str) -> [u8; 16] {
     let b = hex.as_bytes();
@@ -519,6 +524,41 @@ impl Inner {
     }
 }
 
+type Binaries = Vec<Zeroizing<Vec<u8>>>;
+
+/// The KDBX 4 inner header: the protected-value stream, the binaries, and the XML
+/// that follows.
+fn inner_header(plain: &[u8]) -> Result<(Inner, Binaries, &[u8]), ImportError> {
+    let mut ic = Cursor { data: plain, at: 0 };
+    let (mut sid, mut skey, mut bins) = (None, None, Vec::new());
+    loop {
+        let id = ic.u8()?;
+        let n = usize::try_from(i32::from_le_bytes(ic.take(4)?.try_into().expect("4")))
+            .map_err(|_| bad(F, "malformed inner header"))?;
+        let v = ic.take(n)?;
+        match id {
+            0 => break,
+            1 => sid = Some(le_u32(v)?),
+            2 => skey = Some(v),
+            3 => {
+                // Counted, not only sized: millions of empty records would each cost
+                // far more memory than their six bytes.
+                if bins.len() >= MAX_BINARIES {
+                    return Err(bad(F, "too many attachments"));
+                }
+                let (_flags, content) = v.split_first().ok_or_else(|| bad(F, "malformed binary"))?;
+                bins.push(Zeroizing::new(content.to_vec()));
+            }
+            _ => {}
+        }
+    }
+    let stream = Inner::new(
+        sid.ok_or_else(|| bad(F, "no protected-value stream"))?,
+        skey.ok_or_else(|| bad(F, "no protected-value key"))?,
+    )?;
+    Ok((stream, bins, ic.rest()))
+}
+
 /// Read a KeePass database: decrypt, check, and read its entries as a KeePass XML
 /// export is read. A wrong password or key file is [`ImportError::WrongKey`].
 pub fn read(data: &[u8], key: KdbxKey<'_>) -> Result<ImportSet, ImportError> {
@@ -558,36 +598,17 @@ pub fn read(data: &[u8], key: KdbxKey<'_>) -> Result<ImportSet, ImportError> {
                 return Err(bad(F, "a block is damaged"));
             }
             if len == 0 {
+                if !c.rest().is_empty() {
+                    return Err(bad(F, "data after the last block"));
+                }
                 break;
             }
             body.extend_from_slice(block);
         }
         let plain = decrypt(h.cipher, &enc_key, h.iv, &body)?;
         let plain = if h.gzip { gunzip(&plain)? } else { plain };
-        // Inner header: the protected-value stream and the binaries.
-        let mut ic = Cursor { data: &plain, at: 0 };
-        let (mut sid, mut skey, mut bins) = (None, None, Vec::new());
-        loop {
-            let id = ic.u8()?;
-            let n = usize::try_from(i32::from_le_bytes(ic.take(4)?.try_into().expect("4")))
-                .map_err(|_| bad(F, "malformed inner header"))?;
-            let v = ic.take(n)?;
-            match id {
-                0 => break,
-                1 => sid = Some(le_u32(v)?),
-                2 => skey = Some(v),
-                3 => {
-                    let (_flags, content) = v.split_first().ok_or_else(|| bad(F, "malformed binary"))?;
-                    bins.push(Zeroizing::new(content.to_vec()));
-                }
-                _ => {}
-            }
-        }
-        let stream = Inner::new(
-            sid.ok_or_else(|| bad(F, "no protected-value stream"))?,
-            skey.ok_or_else(|| bad(F, "no protected-value key"))?,
-        )?;
-        (Zeroizing::new(ic.rest().to_vec()), bins, stream)
+        let (stream, bins, rest) = inner_header(&plain)?;
+        (Zeroizing::new(rest.to_vec()), bins, stream)
     } else {
         let plain = decrypt(h.cipher, &enc_key, h.iv, c.rest())?;
         let mut pc = Cursor { data: &plain, at: 0 };
@@ -595,14 +616,21 @@ pub fn read(data: &[u8], key: KdbxKey<'_>) -> Result<ImportSet, ImportError> {
             return Err(wrong_key());
         }
         let mut body = Zeroizing::new(Vec::new());
-        loop {
-            let _index = pc.u32()?;
+        // Every byte up to the end is checked: block numbers in order, the final empty
+        // block with an all-zero hash, nothing after it.
+        for expect in 0u32.. {
+            if pc.u32()? != expect {
+                return Err(bad(F, "a block is damaged"));
+            }
             let hash = pc.take(32)?;
             let len = pc.u32()? as usize;
             if len > MAX_BLOCK {
                 return Err(bad(F, "a block is too large"));
             }
             if len == 0 {
+                if hash.iter().any(|b| *b != 0) || !pc.rest().is_empty() {
+                    return Err(bad(F, "a block is damaged"));
+                }
                 break;
             }
             let block = pc.take(len)?;
@@ -616,6 +644,27 @@ pub fn read(data: &[u8], key: KdbxKey<'_>) -> Result<ImportSet, ImportError> {
     };
     let text = std::str::from_utf8(&xml).map_err(|_| bad(F, "the database's XML isn't UTF-8"))?;
     let mut doc = keepass::parse(text.trim_start_matches('\u{feff}'), F)?;
+    if h.major == 3 {
+        // KDBX 3 has no header MAC: the encrypted body carries a hash of the header
+        // instead. Without it, the protected-value key (in the clear header) could be
+        // changed and every protected value would read as something else.
+        let want = doc
+            .child("Meta")
+            .and_then(|m| m.child("HeaderHash"))
+            .map(|n| n.text().trim())
+            .filter(|t| !t.is_empty())
+            .ok_or_else(|| {
+                bad(
+                    F,
+                    "the header can't be checked (no header hash); save the file in KeePassXC first",
+                )
+            })?;
+        let want = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, want)
+            .map_err(|_| bad(F, "the header is damaged"))?;
+        if sha256(&[&data[..h.len]])[..] != want[..] {
+            return Err(bad(F, "the header is damaged"));
+        }
+    }
     let mut stream = stream;
     keepass::unprotect(&mut doc, &mut |b| stream.apply(b), F)?;
     keepass::read_doc(&doc, &binaries)
@@ -663,7 +712,16 @@ pub(crate) struct OutEntry<'a> {
     pub(crate) files: Vec<(String, Zeroizing<Vec<u8>>)>,
 }
 
-fn esc(s: &str, out: &mut String) {
+/// Characters XML 1.0 can't hold at all, not even as character references.
+fn not_xml(c: char) -> bool {
+    ((c as u32) < 0x20 && !matches!(c, '\t' | '\n' | '\r')) || matches!(c, '\u{fffe}' | '\u{ffff}')
+}
+
+/// Escape `s` as XML text. A carriage return goes as a reference (a literal one would
+/// be read back as a newline). False if `s` holds a character XML can't (written as
+/// U+FFFD; the caller refuses the export).
+fn esc(s: &str, out: &mut String) -> bool {
+    let mut exact = true;
     for c in s.chars() {
         match c {
             '&' => out.push_str("&amp;"),
@@ -671,12 +729,15 @@ fn esc(s: &str, out: &mut String) {
             '>' => out.push_str("&gt;"),
             '"' => out.push_str("&quot;"),
             '\'' => out.push_str("&apos;"),
-            // Characters XML 1.0 can't hold at all.
-            c if (c as u32) < 0x20 && !matches!(c, '\t' | '\n' | '\r') => out.push('\u{fffd}'),
-            '\u{fffe}' | '\u{ffff}' => out.push('\u{fffd}'),
+            '\r' => out.push_str("&#13;"),
+            c if not_xml(c) => {
+                out.push('\u{fffd}');
+                exact = false;
+            }
             c => out.push(c),
         }
     }
+    exact
 }
 
 fn b64(data: &[u8]) -> String {
@@ -685,13 +746,22 @@ fn b64(data: &[u8]) -> String {
 }
 
 /// KDBX 4 time: seconds since 0001-01-01, little-endian, base64.
+/// Seconds from 0001-01-01 to 1970-01-01 (KeePass counts from year 1).
+const KP_EPOCH_S: i64 = 62_135_596_800;
+
 fn kp_time(ms: u64) -> String {
-    b64(&(ms / 1000 + 62_135_596_800).to_le_bytes())
+    kp_seconds((ms / 1000) as i64 + KP_EPOCH_S)
+}
+
+fn kp_seconds(s: i64) -> String {
+    b64(&s.max(0).to_le_bytes())
 }
 
 struct XmlOut<'s> {
     xml: Zeroizing<String>,
     stream: &'s mut Inner,
+    /// Something couldn't be written exactly (see [`esc`]).
+    lossy: bool,
 }
 
 impl XmlOut<'_> {
@@ -699,13 +769,13 @@ impl XmlOut<'_> {
         self.xml.push_str(s);
     }
     fn text(&mut self, s: &str) {
-        esc(s, &mut self.xml);
+        self.lossy |= !esc(s, &mut self.xml);
     }
     fn element(&mut self, name: &str, value: &str) {
         self.xml.push('<');
         self.xml.push_str(name);
         self.xml.push('>');
-        esc(value, &mut self.xml);
+        self.lossy |= !esc(value, &mut self.xml);
         self.xml.push_str("</");
         self.xml.push_str(name);
         self.xml.push('>');
@@ -713,7 +783,8 @@ impl XmlOut<'_> {
     fn string(&mut self, key: &str, value: &str, protect: bool) {
         self.raw("<String><Key>");
         self.text(key);
-        if protect {
+        // A protected value is base64 of bytes: any text survives it exactly.
+        if protect || value.chars().any(not_xml) {
             let mut b = Zeroizing::new(value.as_bytes().to_vec());
             self.stream.apply(&mut b);
             self.raw("</Key><Value Protected=\"True\">");
@@ -750,12 +821,15 @@ fn write_entry(out: &mut XmlOut<'_>, e: &OutEntry<'_>, bins: &mut Vec<Zeroizing<
     out.element("CreationTime", &kp_time(it.created));
     out.element("LastModificationTime", &kp_time(it.updated));
     out.element("LastAccessTime", &kp_time(it.updated));
+    // Seconds since year 1, signed: an expiry before 1970 is a valid date too.
     let expiry = it.expires.as_deref().and_then(|d| {
         let mut p = d.split('-').map(|x| x.parse::<i64>().ok());
         let (y, m, dd) = (p.next()??, p.next()??, p.next()??);
-        Some(crate::reports::days_from_civil(y, m, dd) as u64 * 86_400_000)
+        crate::reports::days_from_civil(y, m, dd)
+            .checked_mul(86_400)?
+            .checked_add(KP_EPOCH_S)
     });
-    out.element("ExpiryTime", &kp_time(expiry.unwrap_or(it.updated)));
+    out.element("ExpiryTime", &expiry.map_or_else(|| kp_time(it.updated), kp_seconds));
     out.element("Expires", if expiry.is_some() { "True" } else { "False" });
     out.raw("</Times>");
     let mut used = vec![
@@ -794,15 +868,12 @@ fn write_entry(out: &mut XmlOut<'_>, e: &OutEntry<'_>, bins: &mut Vec<Zeroizing<
     }
     if let Some(f) = otp.as_ref().and_then(|i| it.fields.iter().find(|f| &f.id == i)) {
         let k = unique_key(&mut used, "otp");
-        let v = f.value.trim();
-        let uri = if v.starts_with("otpauth://") {
-            Zeroizing::new(v.to_owned())
-        } else {
-            Zeroizing::new(format!(
-                "otpauth://totp/{}?secret={}",
-                it.title.replace(['?', '&', '#', '/'], "_"),
-                v.replace(' ', "")
-            ))
+        // Parsed and written out again: a `steam://` seed, an upper-case scheme or a bare
+        // secret all become one URI KeePass(XC) and this reader understand. A value
+        // that doesn't parse goes as it is (the reader keeps it as a secret).
+        let uri = match crate::otp::Otp::parse(f.value.trim()) {
+            Ok(o) => o.to_otpauth(),
+            Err(_) => Zeroizing::new(f.value.to_string()),
         };
         out.string(&k, &uri, true);
     }
@@ -810,7 +881,19 @@ fn write_entry(out: &mut XmlOut<'_>, e: &OutEntry<'_>, bins: &mut Vec<Zeroizing<
         if Some(&f.id) == user.as_ref() || Some(&f.id) == pass.as_ref() || Some(&f.id) == otp.as_ref() {
             continue;
         }
-        let k = unique_key(&mut used, &f.label);
+        // A name KeePass (and this reader) give a meaning (a TOTP setting, an extra
+        // URL) is kept from it: the field would come back as something else.
+        let reserved = {
+            // As it will be written (`unique_key` trims).
+            let l = f.label.trim().to_ascii_lowercase();
+            l == "otp" || l.starts_with("timeotp-") || l.starts_with("kp2a_url")
+        };
+        let label = if reserved {
+            format!("field: {}", f.label)
+        } else {
+            f.label.clone()
+        };
+        let k = unique_key(&mut used, &label);
         out.string(&k, &f.value, it.is_secret(f));
     }
     let mut names: Vec<String> = Vec::new();
@@ -858,6 +941,54 @@ pub(crate) fn write(
     password: &str,
     kdf: KdfParams,
 ) -> Result<Zeroizing<Vec<u8>>, ImportError> {
+    // What the reader accepts back (KeePassXC has no lower limit).
+    if entries.iter().map(|e| e.files.len()).sum::<usize>() > MAX_BINARIES {
+        return Err(ImportError::TooLarge(
+            "more than 10,000 attachments for one KeePass database",
+        ));
+    }
+    // Every field comes back as one (plus the user name and password the reader
+    // always makes): no more than an imported item may have.
+    // URLs XML can't hold are written protected and come back as secret fields.
+    let fields_back =
+        |it: &crate::item::Item| it.fields.len() + 2 + it.urls.iter().filter(|u| u.url.chars().any(not_xml)).count();
+    if entries.iter().any(|e| fields_back(e.item) > super::MAX_IMPORT_FIELDS) {
+        return Err(ImportError::TooLarge(
+            "an item has more fields than a KeePass import takes (998)",
+        ));
+    }
+    // KeePass separates tags with ';' or ',': a tag holding one can't come back whole.
+    if entries
+        .iter()
+        .any(|e| e.item.tags.iter().any(|t| t.contains([';', ','])))
+    {
+        return Err(ImportError::Unsupported(
+            "a tag holds ';' or ',', which KeePass reads as two tags; rename it first".into(),
+        ));
+    }
+    // Groups nest one per folder level inside a few fixed elements; the reader refuses
+    // XML nested deeper than it accepts.
+    let too_deep = entries.iter().any(|e| {
+        e.item
+            .folder
+            .as_deref()
+            .unwrap_or("")
+            .split('/')
+            .filter(|s| !s.is_empty())
+            .count()
+            > MAX_FOLDER_DEPTH
+    });
+    if too_deep {
+        return Err(ImportError::TooLarge("a folder nested more than 200 levels deep"));
+    }
+    // The reader counts each attachment twice (the pool's copy and the entry's)
+    // against its import budget.
+    let bytes: u64 = entries.iter().flat_map(|e| &e.files).map(|(_, d)| d.len() as u64).sum();
+    if bytes.saturating_mul(2) > super::MAX_IMPORT_ATTACHMENTS {
+        return Err(ImportError::TooLarge(
+            "more than 256 MiB of attachments for one KeePass database (export one vault at a time with --in)",
+        ));
+    }
     let rand = |e: passback_crypto::Error| bad(F, e.to_string());
     let master_seed: [u8; 32] = passback_crypto::rand::array().map_err(rand)?;
     let iv: [u8; 12] = passback_crypto::rand::array().map_err(rand)?;
@@ -920,6 +1051,7 @@ pub(crate) fn write(
         let mut out = XmlOut {
             xml: Zeroizing::new(String::with_capacity(4096)),
             stream: &mut stream,
+            lossy: false,
         };
         out.raw("<?xml version=\"1.0\" encoding=\"utf-8\" standalone=\"yes\"?>\n<KeePassFile><Meta>");
         out.element("Generator", "Passback");
@@ -929,6 +1061,23 @@ pub(crate) fn write(
                  </MemoryProtection></Meta><Root>");
         write_group(&mut out, "Passback", &tree, &mut bins)?;
         out.raw("</Root></KeePassFile>");
+        // As many elements as the reader takes (every '<' here starts a tag or ends
+        // one: text has '<' escaped).
+        let b = out.xml.as_bytes();
+        let elements = b
+            .windows(2)
+            .filter(|w| w[0] == b'<' && w[1] != b'/' && w[1] != b'?')
+            .count();
+        if elements > keepass::MAX_NODES {
+            return Err(ImportError::TooLarge(
+                "too many items and fields for one KeePass database (export one vault at a time with --in)",
+            ));
+        }
+        if out.lossy {
+            return Err(ImportError::Unsupported(
+                "a name, tag or folder holds control characters a KeePass file can't hold".into(),
+            ));
+        }
         out.xml
     };
 
@@ -949,6 +1098,12 @@ pub(crate) fn write(
     }
     inner(0, &[]);
     plain.extend_from_slice(xml.as_bytes());
+    // The reader decompresses at most this much.
+    if plain.len() as u64 > MAX_UNZIPPED {
+        return Err(ImportError::TooLarge(
+            "the KeePass database would be over 1 GiB uncompressed (export one vault at a time with --in)",
+        ));
+    }
     // (The binary's allocator wipes the encoder's growing buffer as it moves.)
     let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
     gz.write_all(&plain).map_err(|_| bad(F, "compression failed"))?;
@@ -982,6 +1137,12 @@ pub(crate) fn write(
         file.extend_from_slice(&block_mac(&hmac_key, index, &[&index.to_le_bytes(), &len, chunk]));
         file.extend_from_slice(&len);
         file.extend_from_slice(chunk);
+    }
+    // Never a file `import` would refuse for its size.
+    if file.len() as u64 > super::MAX_IMPORT {
+        return Err(ImportError::TooLarge(
+            "the KeePass database would be over 256 MiB (export one vault at a time with --in)",
+        ));
     }
     Ok(file)
 }
@@ -1030,6 +1191,216 @@ mod tests {
             version: 0x13,
         };
         assert!(matches!(transform(&argon, &[0; 32]), Err(ImportError::Unsupported(_))));
+    }
+
+    /// What breaks without it: a small compressed inner header of empty binaries
+    /// makes the reader allocate gigabytes of bookkeeping.
+    #[test]
+    fn an_inner_header_with_too_many_binaries_is_refused() {
+        let header = |n: usize| {
+            let mut b = Vec::new();
+            let mut rec = |id: u8, v: &[u8]| {
+                b.push(id);
+                b.extend_from_slice(&(v.len() as i32).to_le_bytes());
+                b.extend_from_slice(v);
+            };
+            rec(1, &3u32.to_le_bytes());
+            rec(2, &[7; 64]);
+            for _ in 0..n {
+                rec(3, &[0]);
+            }
+            rec(0, &[]);
+            b.extend_from_slice(b"<KeePassFile/>");
+            b
+        };
+        let ok = header(MAX_BINARIES);
+        let (_, bins, rest) = inner_header(&ok).unwrap();
+        assert_eq!((bins.len(), rest), (MAX_BINARIES, &b"<KeePassFile/>"[..]));
+        assert!(inner_header(&header(MAX_BINARIES + 1)).is_err());
+    }
+
+    /// What breaks without it: an export with more attachments than the reader takes
+    /// succeeds and then can't be imported back.
+    #[test]
+    fn an_export_the_reader_would_refuse_is_refused() {
+        let item = crate::item::Item::new(crate::item::ItemType::Note, "many", 1);
+        let files = |n: usize| (0..n).map(|i| (format!("f{i}"), Zeroizing::new(vec![1u8]))).collect();
+        let kdf = KdfParams::MIN;
+        let one = |n| {
+            write(
+                &[OutEntry {
+                    uuid: [1; 16],
+                    item: &item,
+                    files: files(n),
+                }],
+                "pw",
+                kdf,
+            )
+        };
+        assert!(matches!(one(MAX_BINARIES + 1), Err(ImportError::TooLarge(_))));
+        let out = one(MAX_BINARIES).unwrap();
+        assert!(
+            read(
+                &out,
+                KdbxKey {
+                    password: Some("pw"),
+                    key_file: None
+                }
+            )
+            .is_ok()
+        );
+    }
+
+    /// What breaks without it: an export that succeeds but changes text (a carriage
+    /// return read back as a newline, a NUL as U+FFFD), nests folders deeper than the
+    /// reader takes, or holds more attachment bytes than it accepts.
+    #[test]
+    fn exports_are_exact_or_refused() {
+        use crate::item::{FieldKind, Item, ItemType};
+        let kdf = KdfParams::MIN;
+        let key = || KdbxKey {
+            password: Some("pw"),
+            key_file: None,
+        };
+        let export = |item: &Item, files: Vec<(String, Zeroizing<Vec<u8>>)>| {
+            write(
+                &[OutEntry {
+                    uuid: [1; 16],
+                    item,
+                    files,
+                }],
+                "pw",
+                kdf,
+            )
+        };
+        // Names (title, labels, tags, folders) can't hold control characters in a
+        // valid item; values can.
+        let mut it = Item::new(ItemType::Login, "title", 1);
+        it.notes = Some(Zeroizing::new("a\0b\rc\r\nd".into()));
+        it.set_field("username", Zeroizing::new("u\rser".into()), None).unwrap();
+        it.set_field("comment", Zeroizing::new("x\u{1}y\rz".into()), Some(FieldKind::Text))
+            .unwrap();
+        it.folder = Some("A/C".into());
+        let set = read(&export(&it, Vec::new()).unwrap(), key()).unwrap();
+        let back = &set.items[0].item;
+        assert_eq!(back.notes.as_deref().map(|n| n.as_str()), Some("a\0b\rc\r\nd"));
+        assert_eq!(back.field("username").unwrap().value.as_str(), "u\rser");
+        assert_eq!(back.field("comment").unwrap().value.as_str(), "x\u{1}y\rz");
+        assert_eq!(back.folder.as_deref(), Some("A/C"));
+        // Field names KeePass reads as TOTP settings or extra URLs come back as fields
+        // (spaces around them too: the written name is trimmed).
+        let mut special = Item::new(ItemType::Login, "special", 1);
+        special
+            .set_field(
+                " TimeOtp-Secret-Base32",
+                Zeroizing::new("abc def".into()),
+                Some(FieldKind::Secret),
+            )
+            .unwrap();
+        special
+            .set_field("KP2A_URL_7 ", Zeroizing::new("not a url".into()), Some(FieldKind::Text))
+            .unwrap();
+        let set = read(&export(&special, Vec::new()).unwrap(), key()).unwrap();
+        let back = &set.items[0].item;
+        assert!(back.urls.is_empty());
+        assert!(
+            back.fields
+                .iter()
+                .any(|f| f.value.as_str() == "abc def" && back.is_secret(f))
+        );
+        assert!(back.fields.iter().any(|f| f.value.as_str() == "not a url"));
+        assert!(!back.fields.iter().any(|f| f.kind == FieldKind::Totp));
+        // A tag KeePass would split is refused, not split.
+        let mut split = Item::new(ItemType::Note, "t", 1);
+        split.tags = vec!["work,urgent".into()];
+        assert!(matches!(export(&split, Vec::new()), Err(ImportError::Unsupported(_))));
+        // A name XML can't hold at all (only in an invalid item) is refused, not changed.
+        let mut bad_tag = Item::new(ItemType::Note, "t", 1);
+        bad_tag.tags = vec!["a\u{1}b".into()];
+        assert!(matches!(export(&bad_tag, Vec::new()), Err(ImportError::Unsupported(_))));
+        // Folder depth: the most the reader nests, and one more.
+        let mut deep = Item::new(ItemType::Note, "deep", 1);
+        deep.folder = Some(vec!["f"; MAX_FOLDER_DEPTH].join("/"));
+        let set = read(&export(&deep, Vec::new()).unwrap(), key()).unwrap();
+        assert_eq!(set.items[0].item.folder, deep.folder);
+        deep.folder = Some(vec!["f"; MAX_FOLDER_DEPTH + 1].join("/"));
+        assert!(matches!(export(&deep, Vec::new()), Err(ImportError::TooLarge(_))));
+        // Attachment bytes the reader would refuse (it counts each twice).
+        let shallow = Item::new(ItemType::Note, "files", 1);
+        let big = (0..11)
+            .map(|i| (format!("f{i}"), Zeroizing::new(vec![0u8; 24 << 20])))
+            .collect();
+        assert!(matches!(
+            export(&shallow, big),
+            Err(ImportError::TooLarge(m)) if m.contains("attachments")
+        ));
+        // More fields than an import takes.
+        let max = crate::transfer::MAX_IMPORT_FIELDS;
+        let mut many = Item::new(ItemType::Note, "fields", 1);
+        for i in 0..max {
+            many.set_field(&format!("f{i}"), Zeroizing::new("v".into()), Some(FieldKind::Text))
+                .unwrap();
+        }
+        assert!(matches!(export(&many, Vec::new()), Err(ImportError::TooLarge(m)) if m.contains("fields")));
+        many.fields.truncate(max - 2);
+        assert!(read(&export(&many, Vec::new()).unwrap(), key()).is_ok());
+        // URLs written protected count as the fields they come back as.
+        let mut urls = Item::new(ItemType::Login, "urls", 1);
+        for i in 0..max {
+            let mut u: crate::item::ItemUrl = serde_json::from_str(r#"{"url":"x"}"#).unwrap();
+            u.url = format!("https://x{i}.example/\u{1}");
+            urls.urls.push(u);
+        }
+        assert!(matches!(export(&urls, Vec::new()), Err(ImportError::TooLarge(m)) if m.contains("fields")));
+    }
+
+    /// What breaks without it: a Steam seed, an upper-case URI or a bare secret is
+    /// exported as an otpauth URI with the whole value as its secret, and comes back
+    /// as something that makes no codes (or the wrong ones).
+    #[test]
+    fn one_time_password_seeds_survive_an_export() {
+        use crate::{
+            item::{FieldKind, Item, ItemType},
+            otp::Otp,
+        };
+        const B32: &str = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ";
+        for seed in [
+            format!("steam://{B32}"),
+            format!("OTPAUTH://TOTP/x?secret={B32}&digits=8&period=60"),
+            B32.to_owned(),
+            format!("otpauth://totp/x?secret={B32}&algorithm=SHA256"),
+        ] {
+            let mut it = Item::new(ItemType::Login, "otp", 1);
+            it.set_field("one-time password", Zeroizing::new(seed.clone()), Some(FieldKind::Totp))
+                .unwrap();
+            let out = write(
+                &[OutEntry {
+                    uuid: [1; 16],
+                    item: &it,
+                    files: Vec::new(),
+                }],
+                "pw",
+                KdfParams::MIN,
+            )
+            .unwrap();
+            let set = read(
+                &out,
+                KdbxKey {
+                    password: Some("pw"),
+                    key_file: None,
+                },
+            )
+            .unwrap();
+            let back = &set.items[0].item;
+            let f = back
+                .fields
+                .iter()
+                .find(|f| f.kind == FieldKind::Totp)
+                .expect("a one-time password field");
+            let (a, b) = (Otp::parse(&seed).unwrap(), Otp::parse(&f.value).unwrap());
+            assert_eq!(a.kind, b.kind, "{seed}");
+            assert_eq!(a.fingerprint(), b.fingerprint(), "{seed}");
+        }
     }
 
     #[test]

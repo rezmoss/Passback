@@ -54,6 +54,59 @@ pub fn own_session() -> Option<i32> {
     session_of(0)
 }
 
+/// When process `pid` started, in an OS-specific unit (only compared for
+/// equality): with the pid, it names one process even after the pid is reused.
+/// `None` if it is gone or can't be told.
+#[cfg(target_os = "macos")]
+pub fn started(pid: i32) -> Option<u64> {
+    // SAFETY: an all-zero proc_bsdinfo is valid; the call fills at most its size.
+    let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
+    let size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
+    // SAFETY: `info` is valid for `size` bytes of writes.
+    let n = unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDTBSDINFO, 0, (&raw mut info).cast(), size) };
+    (n == size).then(|| {
+        info.pbi_start_tvsec
+            .wrapping_mul(1_000_000)
+            .wrapping_add(info.pbi_start_tvusec)
+    })
+}
+
+/// See the macOS `started`: field 22 of `/proc/<pid>/stat` (clock ticks since boot).
+#[cfg(any(target_os = "linux", target_os = "android"))]
+pub fn started(pid: i32) -> Option<u64> {
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    // The command name (field 2) may hold spaces and parentheses: count from the last ')'.
+    let rest = &stat[stat.rfind(')')? + 1..];
+    rest.split_whitespace().nth(19)?.parse().ok()
+}
+
+/// Other Unix systems: not known (sessions are then keyed by id alone).
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "linux", target_os = "android"))))]
+pub fn started(_pid: i32) -> Option<u64> {
+    None
+}
+
+/// The approval key of the terminal session of process `pid`: the session id and
+/// when its leader (the terminal's shell) started, so a new session that gets a reused
+/// id is another key. `None` if the leader is gone (a session left without its shell
+/// gets no approval).
+#[cfg(unix)]
+pub fn session_key(pid: i32) -> Option<u64> {
+    let sid = session_of(pid)?;
+    let start = started(sid);
+    #[cfg(any(target_os = "macos", target_os = "linux", target_os = "android"))]
+    let start = start?;
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "android")))]
+    let start = start.unwrap_or(0);
+    // FNV-1a over both (a key, not a secret).
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in (sid as u64).to_le_bytes().into_iter().chain(start.to_le_bytes()) {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0100_0000_01b3);
+    }
+    Some(h)
+}
+
 /// Stop process `pid` at once (`SIGKILL`): for the kill switch when the daemon no
 /// longer answers. Its memory, keys included, goes with it.
 #[cfg(unix)]

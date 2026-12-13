@@ -115,8 +115,8 @@ impl Surface {
         Surface::PwnedFile,
         Surface::ImportFile,
         Surface::AuditFile,
-        Surface::DaemonFrame,
         Surface::KdbxHeader,
+        Surface::DaemonFrame,
     ];
 
     /// Selector byte to surface.

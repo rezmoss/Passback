@@ -242,3 +242,83 @@ fn records_past_the_head_are_carried_on_and_copies_share_one_chain() {
     let v = open(&paths);
     assert_eq!(actions(&v), ["unlock", "reveal", "view", "export"]);
 }
+
+/// What breaks without it: a log grown past the size that can be read back stops
+/// every access for good, because `reset` reads it first and fails too.
+#[test]
+fn a_log_over_the_size_limit_stops_access_until_reset() {
+    let d = tempfile::tempdir().unwrap();
+    let paths = init(d.path());
+    let mut v = open(&paths);
+    v.audit("unlock", None, None, "", 1).unwrap();
+    let path = log_file(&paths, &v);
+    // Sparse: no gigabyte is written.
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&path)
+        .unwrap()
+        .set_len(audit::MAX_AUDIT_FILE + 1)
+        .unwrap();
+    assert!(matches!(v.check_audit(), Err(VaultError::AuditDamaged(_))));
+    assert!(matches!(
+        v.audit("view", None, None, "", 2),
+        Err(VaultError::AuditDamaged(_))
+    ));
+    let kept = audit::reset(&mut v, 3).unwrap().expect("the full log is kept");
+    assert_eq!(std::fs::metadata(&kept).unwrap().len(), audit::MAX_AUDIT_FILE + 1);
+    v.check_audit().unwrap();
+    v.audit("unlock", None, None, "", 4).unwrap();
+    assert_eq!(actions(&v), ["unlock"]);
+}
+
+/// What breaks without it: a damaged signed checkpoint before the recorded head goes
+/// unnoticed by every access (only `audit show` fails), so a daemon keeps serving
+/// secrets against a log nobody can verify.
+#[test]
+fn a_damaged_checkpoint_stops_access() {
+    let d = tempfile::tempdir().unwrap();
+    let paths = init(d.path());
+    let mut v = open(&paths);
+    // Exactly one checkpoint, written last.
+    while v.audit_log().unwrap().checkpoints == 0 {
+        v.audit("view", None, None, "", 1).unwrap();
+    }
+    let path = log_file(&paths, &v);
+    let mut bytes = std::fs::read(&path).unwrap();
+    let last = bytes.len() - 1;
+    bytes[last] ^= 1;
+    std::fs::write(&path, &bytes).unwrap();
+    assert!(matches!(v.check_audit(), Err(VaultError::AuditDamaged(_))));
+    assert!(matches!(
+        v.audit("view", None, None, "", 2),
+        Err(VaultError::AuditDamaged(_))
+    ));
+}
+
+/// What breaks without it: reading the log while another copy of the vault appends
+/// to it reports a healthy log as damaged. (The race window is small: this run doesn't
+/// reliably hit it without the lock; it guards against the lock causing a deadlock or
+/// a refusal.)
+#[test]
+fn reading_the_log_while_another_copy_appends_never_sees_damage() {
+    let d = tempfile::tempdir().unwrap();
+    let paths = init(d.path());
+    let mut copy = paths.clone();
+    copy.vault = d.path().join("copy").join("vault.pbv");
+    std::fs::create_dir_all(copy.vault.parent().unwrap()).unwrap();
+    std::fs::copy(&paths.vault, &copy.vault).unwrap();
+    let reader = open(&paths);
+    let mut writer = open(&copy);
+    let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stop = done.clone();
+    let t = std::thread::spawn(move || {
+        for i in 0..300 {
+            writer.audit("view", None, None, "", i).unwrap();
+        }
+        stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    });
+    while !done.load(std::sync::atomic::Ordering::SeqCst) {
+        reader.audit_log().unwrap();
+    }
+    t.join().unwrap();
+}

@@ -6,7 +6,11 @@
 //! the master password) asks the daemon for a one-time code and opens
 //! `http://localhost:<port>/#code=...`. The code sits in the URL fragment (never sent
 //! in a request line or a Referer), the page posts it to `/api/pair` once, and gets
-//! an `HttpOnly; SameSite=Strict` session cookie. Codes last a minute and work once.
+//! a session token it keeps in the tab's `sessionStorage` and sends in an
+//! `Authorization: Bearer` header. Never a cookie: cookies are shared by every port
+//! of `localhost`, so a page served by any other local program (another user's too)
+//! would receive it. Storage is per origin, port included. Codes last a minute and
+//! work once.
 //!
 //! Every request: `Host` must be exactly `localhost:<port>` (DNS rebinding), a
 //! browser's `Sec-Fetch-Site` must be `same-origin` for the API, every `POST` must
@@ -57,6 +61,12 @@ pub(crate) struct WebInput {
     pub(crate) passkey: bool,
     pub(crate) answers: std::collections::VecDeque<Zeroizing<String>>,
     pub(crate) stdin: Option<Zeroizing<Vec<u8>>>,
+    /// Run only if the vault is still unlocked, with no lock since this epoch, once
+    /// the command's turn comes (it may wait behind another).
+    pub(crate) unlocked_since: Option<u64>,
+    /// Run only if no lock happened since this epoch (the vault may be locked: an
+    /// unlock that must not undo a newer lock).
+    pub(crate) no_lock_since: Option<u64>,
 }
 
 /// Paired browsers and the pending pairing code, by SHA-256 of their secrets.
@@ -146,19 +156,26 @@ pub(crate) fn start() -> std::io::Result<u16> {
         let port = v4.local_addr()?.port();
         let v6 = match TcpListener::bind(SocketAddr::from((std::net::Ipv6Addr::LOCALHOST, port))) {
             Ok(l) => Some(l),
-            // No IPv6 loopback here: the browser falls back to 127.0.0.1.
-            Err(e) if e.kind() == std::io::ErrorKind::AddrNotAvailable => None,
             // That port is taken on ::1: try another one.
-            Err(e) => {
+            Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
                 last = Some(e);
                 continue;
             }
+            // No IPv6 loopback here (no address, IPv6 turned off, no such address
+            // family): the browser falls back to 127.0.0.1.
+            Err(_) => None,
         };
         for l in std::iter::once(v4).chain(v6) {
             std::thread::spawn(move || {
                 for s in l.incoming() {
                     let Ok(s) = s else { continue };
+                    // A bounded number at once: anyone on this machine can connect.
+                    let Some(slot) = Slot::take() else {
+                        drop(s);
+                        continue;
+                    };
                     std::thread::spawn(move || {
+                        let _slot = slot;
                         let _ = serve(s, port);
                     });
                 }
@@ -169,12 +186,59 @@ pub(crate) fn start() -> std::io::Result<u16> {
     Err(last.unwrap_or_else(|| std::io::Error::other("no free loopback port")))
 }
 
+/// Most connections served at once (a page makes a few at a time).
+const MAX_CONNECTIONS: usize = 32;
+/// Longest time a request may take to arrive, head and body, however it trickles in.
+const REQUEST_DEADLINE: Duration = Duration::from_secs(10);
+/// Longest body before the session is checked (the pairing request).
+const MAX_UNAUTHENTICATED_BODY: usize = 1024;
+
+static CONNECTIONS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// One of the [`MAX_CONNECTIONS`]; given back on drop.
+struct Slot;
+
+impl Slot {
+    fn take() -> Option<Slot> {
+        use std::sync::atomic::Ordering::SeqCst;
+        CONNECTIONS
+            .fetch_update(SeqCst, SeqCst, |n| (n < MAX_CONNECTIONS).then_some(n + 1))
+            .ok()
+            .map(|_| Slot)
+    }
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        CONNECTIONS.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+/// Read into `buf` within `deadline` (an absolute time, not per read).
+fn read_by(s: &mut TcpStream, buf: &mut [u8], deadline: std::time::Instant) -> Result<usize, u16> {
+    let left = deadline.saturating_duration_since(std::time::Instant::now());
+    if left.is_zero() {
+        return Err(408);
+    }
+    s.set_read_timeout(Some(left)).map_err(|_| 400u16)?;
+    s.read(buf).map_err(|e| {
+        if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) {
+            408
+        } else {
+            400
+        }
+    })
+}
+
 struct Request {
     method: String,
     path: String,
     query: String,
     headers: Vec<(String, String)>,
+    /// What has arrived of the body (all of it after [`read_body`]).
     body: Vec<u8>,
+    /// Its declared length.
+    body_len: usize,
 }
 
 impl Request {
@@ -189,12 +253,11 @@ impl Request {
         }
     }
 
-    fn cookie(&self, name: &str) -> Option<String> {
-        let all = self.header("cookie")?;
-        all.split(';').find_map(|c| {
-            let (k, v) = c.trim().split_once('=')?;
-            (k == name).then(|| v.to_owned())
-        })
+    /// The session token from `Authorization: Bearer <token>`.
+    fn bearer(&self) -> Option<String> {
+        let v = self.header("authorization")?;
+        let (scheme, token) = v.trim().split_once(' ')?;
+        scheme.eq_ignore_ascii_case("bearer").then(|| token.trim().to_owned())
     }
 
     fn query_param(&self, name: &str) -> Option<String> {
@@ -228,11 +291,15 @@ fn percent_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-fn read_request(s: &mut TcpStream) -> Result<Request, u16> {
+/// The request head; the body is read by [`read_body`] once the caller knows how
+/// much it accepts from this client.
+fn read_request(s: &mut TcpStream, deadline: std::time::Instant) -> Result<Request, u16> {
     let mut buf = Vec::with_capacity(4096);
-    let mut chunk = [0u8; 4096];
+    // Wiped on every return: requests carry tokens, passwords and secrets, and the
+    // stack isn't covered by the wiping allocator.
+    let mut chunk = Zeroizing::new([0u8; 4096]);
     let head_len = loop {
-        let n = s.read(&mut chunk).map_err(|_| 400u16)?;
+        let n = read_by(s, &mut chunk[..], deadline)?;
         if n == 0 {
             return Err(400);
         }
@@ -261,27 +328,45 @@ fn read_request(s: &mut TcpStream) -> Result<Request, u16> {
     if headers.iter().any(|(n, _)| n.eq_ignore_ascii_case("transfer-encoding")) {
         return Err(501);
     }
-    let len: usize = match headers.iter().find(|(n, _)| n.eq_ignore_ascii_case("content-length")) {
-        Some((_, v)) => v.trim().parse().map_err(|_| 400u16)?,
-        None => 0,
+    let mut lens = headers.iter().filter(|(n, _)| n.eq_ignore_ascii_case("content-length"));
+    let len: usize = match (lens.next(), lens.next()) {
+        (Some((_, v)), None) => v.trim().parse().map_err(|_| 400u16)?,
+        (None, _) => 0,
+        (Some(_), Some(_)) => return Err(400),
     };
     if len > MAX_BODY {
         return Err(413);
     }
-    let mut body = buf[head_len..].to_vec();
+    let body = buf[head_len..].to_vec();
     if body.len() > len {
         return Err(400);
     }
-    let mut rest = vec![0u8; len - body.len()];
-    s.read_exact(&mut rest).map_err(|_| 400u16)?;
-    body.extend_from_slice(&rest);
     Ok(Request {
         method,
         path: path.to_owned(),
         query: query.to_owned(),
         headers,
         body,
+        body_len: len,
     })
+}
+
+/// Read the rest of the body, at most `max` bytes, by `deadline`.
+fn read_body(s: &mut TcpStream, req: &mut Request, max: usize, deadline: std::time::Instant) -> Result<(), u16> {
+    if req.body_len > max {
+        return Err(413);
+    }
+    let have = req.body.len();
+    req.body.resize(req.body_len, 0);
+    let mut at = have;
+    while at < req.body_len {
+        let n = read_by(s, &mut req.body[at..], deadline)?;
+        if n == 0 {
+            return Err(400);
+        }
+        at += n;
+    }
+    Ok(())
 }
 
 const CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self'; \
@@ -296,6 +381,7 @@ fn reason(status: u16) -> &'static str {
         404 => "Not Found",
         405 => "Method Not Allowed",
         409 => "Conflict",
+        408 => "Request Timeout",
         413 => "Content Too Large",
         415 => "Unsupported Media Type",
         421 => "Misdirected Request",
@@ -337,9 +423,10 @@ fn error(s: &mut TcpStream, status: u16, msg: &str) -> std::io::Result<()> {
 }
 
 fn serve(mut s: TcpStream, port: u16) -> std::io::Result<()> {
-    s.set_read_timeout(Some(Duration::from_secs(10)))?;
     s.set_write_timeout(Some(Duration::from_secs(30)))?;
-    let req = match read_request(&mut s) {
+    REQUEST_EPOCH.with(|e| e.set(crate::held::epoch_now()));
+    let deadline = std::time::Instant::now() + REQUEST_DEADLINE;
+    let mut req = match read_request(&mut s, deadline) {
         Ok(r) => r,
         Err(status) => return error(&mut s, status, "bad request"),
     };
@@ -378,6 +465,20 @@ fn serve(mut s: TcpStream, port: u16) -> std::io::Result<()> {
         {
             return error(&mut s, 415, "JSON only");
         }
+        // The body only once its sender may send one: a paired page, or a pairing
+        // request (small). Nobody else makes the daemon hold a large buffer.
+        let max = if req.path == "/api/pair" {
+            MAX_UNAUTHENTICATED_BODY
+        } else {
+            let token = req.bearer().unwrap_or_default();
+            if token.is_empty() || !crate::daemon::web_state(|w, _| w.check(&token, now_ms())) {
+                return error(&mut s, 401, "not paired; run `passback ui`");
+            }
+            MAX_BODY
+        };
+        if let Err(status) = read_body(&mut s, &mut req, max, deadline) {
+            return error(&mut s, status, "bad request");
+        }
         match serde_json::from_slice(&req.body) {
             Ok(v) => v,
             Err(_) => return error(&mut s, 400, "malformed JSON"),
@@ -385,19 +486,10 @@ fn serve(mut s: TcpStream, port: u16) -> std::io::Result<()> {
     } else {
         Value::Null
     };
-    let cookie_name = format!("pb{port}");
     if (post, req.path.as_str()) == (true, "/api/pair") {
         let code = body["code"].as_str().unwrap_or_default();
         return match crate::daemon::web_state(|w, _| w.pair(code, now_ms())) {
-            Some(token) => json_reply(
-                &mut s,
-                200,
-                &json!({"paired": true}),
-                &[(
-                    "Set-Cookie",
-                    format!("{cookie_name}={token}; HttpOnly; SameSite=Strict; Path=/"),
-                )],
-            ),
+            Some(token) => json_reply(&mut s, 200, &json!({"paired": true, "token": token}), &[]),
             None => error(
                 &mut s,
                 401,
@@ -405,11 +497,40 @@ fn serve(mut s: TcpStream, port: u16) -> std::io::Result<()> {
             ),
         };
     }
-    let token = req.cookie(&cookie_name).unwrap_or_default();
+    let token = req.bearer().unwrap_or_default();
     if token.is_empty() || !crate::daemon::web_state(|w, _| w.check(&token, now_ms())) {
         return error(&mut s, 401, "not paired; run `passback ui`");
     }
-    route(&mut s, post, &req, &body, &token)
+    SESSION.with(|c| *c.borrow_mut() = Some(Zeroizing::new(token.clone())));
+    let r = route(&mut s, post, &req, &body, &token);
+    SESSION.with(|c| *c.borrow_mut() = None);
+    r
+}
+
+thread_local! {
+    /// The lock epoch when the request this thread serves started arriving: a lock
+    /// while its body trickles in counts against it.
+    static REQUEST_EPOCH: std::cell::Cell<u64> = const { std::cell::Cell::new(u64::MAX) };
+}
+
+fn request_epoch() -> u64 {
+    REQUEST_EPOCH.with(std::cell::Cell::get)
+}
+
+thread_local! {
+    /// The session of the request this thread serves.
+    static SESSION: std::cell::RefCell<Option<Zeroizing<String>>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Whether the session of the request on this thread is still paired. Checked again
+/// once a command's turn comes: a request that waited behind another command must not
+/// run after a logout or the kill switch ended its session.
+pub(crate) fn session_still_valid() -> bool {
+    SESSION.with(|c| {
+        c.borrow()
+            .as_ref()
+            .is_some_and(|t| crate::daemon::web_state(|w, _| w.check(t, now_ms())))
+    })
 }
 
 /// The master password the page sent for a re-prompt item, if any.
@@ -429,16 +550,29 @@ fn is_item_id(s: &str) -> bool {
     s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
+/// A field id the page may name: generated ones (`f` + 12 hex digits) and the ones
+/// imports keep (`f1`, `username`...), as long as they can't be read as anything else
+/// on a command line: no leading `-`, no `=`, no spaces or control characters (always
+/// passed as `--option=ID`).
 fn is_field_id(s: &str) -> bool {
-    s == "notes" || (s.len() == 13 && s.starts_with('f') && s[1..].bytes().all(|b| b.is_ascii_hexdigit()))
+    (1..=64).contains(&s.len())
+        && !s.starts_with('-')
+        && s.bytes().all(|b| b.is_ascii_alphanumeric() || b"._:-".contains(&b))
 }
 
 /// Run a command and answer with its JSON (or its error). `download`: send stdout
 /// as a file with this name instead.
+/// Run a command on the unlocked vault. Never unlocks it: a request that waited
+/// behind another command while the vault was locked is refused in its turn (423),
+/// even if it carries a password (re-prompt); only the unlock routes unlock.
 fn command(s: &mut TcpStream, argv: &[&str], input: WebInput, download: Option<&str>) -> std::io::Result<()> {
-    if input.password.is_none() && !crate::held::unlocked() {
+    if !crate::held::unlocked() {
         return error(s, 423, "locked");
     }
+    let input = WebInput {
+        unlocked_since: input.unlocked_since.or(Some(request_epoch())),
+        ..input
+    };
     run_command(s, argv, input, download)
 }
 
@@ -481,18 +615,29 @@ fn run_command(s: &mut TcpStream, argv: &[&str], input: WebInput, download: Opti
         return respond(s, 200, "application/json", &out, &[]);
     }
     let msg = err.lines().next().unwrap_or("failed").trim_start_matches("passback: ");
+    if msg.contains("changed since it was read") {
+        return json_reply(s, 409, &json!({"error": msg, "conflict": true}), &[]);
+    }
     if msg.contains("asks for the master password again") {
         return json_reply(s, 428, &json!({"error": msg, "reprompt": true}), &[]);
     }
     let status = match code {
+        LOCKED => 423,
+        UNPAIRED => 401,
         2 => 400,
-        3 => 401,
+        // A wrong password (or other factor): not the page's pairing, which stays.
+        3 => 403,
         4 => 409,
         5 => 404,
         _ => 500,
     };
     error(s, status, msg)
 }
+
+/// Exit code `run_web` gives a command refused because the vault locked meanwhile.
+pub(crate) const LOCKED: u8 = 75;
+/// Exit code `run_web` gives when the page's session ended while the command waited.
+pub(crate) const UNPAIRED: u8 = 76;
 
 /// A string from the request body, or an error answer.
 fn text_of<'a>(v: &'a Value, what: &str) -> Result<&'a str, String> {
@@ -515,7 +660,8 @@ fn label_of(v: &Value) -> Result<String, String> {
 /// `edit ID`). Every value goes as `--option=value`, so none can turn into an option.
 fn item_argv(head: &[&str], b: &Value) -> Result<(Vec<String>, WebInput), String> {
     let mut argv: Vec<String> = head.iter().map(|s| (*s).to_owned()).collect();
-    let mut input = WebInput::default();
+    // The master password, when the page asks again (turning re-prompt off).
+    let mut input = reprompt_input(b);
     let mut opt = |name: &str, v: &str| argv.push(format!("--{name}={v}"));
     for (key, name) in [("title", "title"), ("folder", "folder"), ("expires", "expires")] {
         if !b[key].is_null() {
@@ -545,16 +691,44 @@ fn item_argv(head: &[&str], b: &Value) -> Result<(Vec<String>, WebInput), String
         }
         opt("unset", id);
     }
+    if head[0] == "edit"
+        && let Some(n) = b["version"].as_u64()
+    {
+        opt("expect-version", &n.to_string());
+    }
+    for r in b["rename"].as_array().into_iter().flatten() {
+        let id = text_of(&r["id"], "rename")?;
+        if !is_field_id(id) || id == "notes" {
+            return Err("unknown field".into());
+        }
+        opt("rename", &format!("{id}={}", label_of(&r["label"])?));
+    }
+    // An existing field by its id (labels may repeat); a new one with `--new-field` /
+    // `--new-secret`, which never land on an existing field (not even one whose id is
+    // the new name). Secret values go in the order the command reads them: those of
+    // existing fields first, then the new ones.
+    let mut new_answers = Vec::new();
     for f in b["set"].as_array().into_iter().flatten() {
-        let label = label_of(&f["label"])?;
+        let existing = match f["id"].as_str() {
+            Some(id) if is_field_id(id) && id != "notes" => Some(id.to_owned()),
+            Some(_) => return Err("unknown field".into()),
+            None => None,
+        };
         let value = text_of(&f["value"], "a value")?;
-        if f["secret"] == true {
-            opt("secret", &label);
-            input.answers.push_back(Zeroizing::new(value.to_owned()));
-        } else {
-            opt("field", &format!("{label}={value}"));
+        match (existing, f["secret"] == true) {
+            (Some(id), true) => {
+                opt("secret", &id);
+                input.answers.push_back(Zeroizing::new(value.to_owned()));
+            }
+            (Some(id), false) => opt("field", &format!("{id}={value}")),
+            (None, true) => {
+                opt("new-secret", &label_of(&f["label"])?);
+                new_answers.push(Zeroizing::new(value.to_owned()));
+            }
+            (None, false) => opt("new-field", &format!("{}={value}", label_of(&f["label"])?)),
         }
     }
+    input.answers.extend(new_answers);
     for (key, on, off) in [
         ("favorite", "favorite", "unfavorite"),
         ("reprompt", "reprompt", "no-reprompt"),
@@ -597,9 +771,15 @@ fn route(s: &mut TcpStream, post: bool, req: &Request, body: &Value, token: &str
             let Some(prf) = body["prf"].as_str().filter(|p| is_hex(p, 64)) else {
                 return error(s, 400, "prf must be 32 bytes in hex");
             };
+            // The epoch from before the passkey prompt: a lock (or kill switch) while it
+            // was open isn't undone by the prompt finishing.
+            let Some(epoch) = body["epoch"].as_u64().filter(|e| *e == crate::held::epoch_now()) else {
+                return error(s, 409, "locked again while the passkey was asked; try again");
+            };
             let input = WebInput {
                 quick: Some(Zeroizing::new(prf.to_owned())),
                 passkey: true,
+                no_lock_since: Some(epoch),
                 ..Default::default()
             };
             command_unlocking(s, &["list", "--json"], input)
@@ -618,12 +798,21 @@ fn route(s: &mut TcpStream, post: bool, req: &Request, body: &Value, token: &str
             ) else {
                 return error(s, 400, "password, credential_id (hex) and prf (32 bytes hex) needed");
             };
+            // The epoch from before the passkey prompt: a lock (and unlock) while it was
+            // open makes the password typed before it stale.
+            let Some(epoch) = body["epoch"].as_u64().filter(|e| *e == crate::held::epoch_now()) else {
+                return error(s, 409, "locked meanwhile; set the passkey up again");
+            };
             let input = WebInput {
                 password: Some(Zeroizing::new(pw.to_owned())),
                 quick: Some(Zeroizing::new(prf.to_owned())),
                 passkey: true,
+                unlocked_since: Some(epoch),
                 ..Default::default()
             };
+            // Only while unlocked: a request that waited out a lock (the passkey
+            // prompt takes a while, or it queued behind another command) must not
+            // unlock again with a password typed before. Checked again in its turn.
             let id_arg = format!("--credential-id={id}");
             command(s, &["quick-unlock", "on", "--passkey", &id_arg, "--json"], input, None)
         }
@@ -638,6 +827,8 @@ fn route(s: &mut TcpStream, post: bool, req: &Request, body: &Value, token: &str
             // it doesn't work the command stops at the password prompt (none given).
             let input = WebInput {
                 quick: Some(Zeroizing::new(body["pin"].as_str().unwrap_or_default().to_owned())),
+                // A lock that comes while this waits for its turn isn't undone by it.
+                no_lock_since: Some(request_epoch()),
                 ..Default::default()
             };
             command_unlocking(s, &["list", "--json"], input)
@@ -648,17 +839,23 @@ fn route(s: &mut TcpStream, post: bool, req: &Request, body: &Value, token: &str
             };
             let input = WebInput {
                 password: Some(Zeroizing::new(pw.to_owned())),
+                no_lock_since: Some(request_epoch()),
                 ..Default::default()
             };
-            command(s, &["list", "--json"], input, None)
+            command_unlocking(s, &["list", "--json"], input)
         }
         (true, ["lock"]) => {
             crate::daemon::lock("web");
-            json_reply(s, 200, &json!({"ok": true}), &[])
+            // The page records this lock as seen (its next poll doesn't treat it as
+            // someone else's).
+            json_reply(s, 200, &json!({"ok": true, "epoch": crate::held::epoch_now()}), &[])
         }
         (true, ["kill"]) => {
-            crate::daemon::kill_switch("web");
-            json_reply(s, 200, &json!({"ok": true}), &[])
+            match crate::daemon::kill_switch("web") {
+                Ok(()) => json_reply(s, 200, &json!({"ok": true}), &[]),
+                // Locked and revoked, but not all of it: the page doesn't say "done".
+                Err(m) => error(s, 500, &m),
+            }
         }
         (true, ["logout"]) => {
             crate::daemon::web_state(|w, _| w.end(token));
@@ -715,9 +912,12 @@ fn route(s: &mut TcpStream, post: bool, req: &Request, body: &Value, token: &str
         (false, ["items", id, "history"]) if is_item_id(id) => {
             command(s, &["history", id, "--json"], WebInput::default(), None)
         }
-        (true, ["items", id, "history", n, "restore"]) if is_item_id(id) && n.parse::<u64>().is_ok() => {
-            command(s, &["history", id, "--restore", n, "--json"], WebInput::default(), None)
-        }
+        (true, ["items", id, "history", n, "restore"]) if is_item_id(id) && n.parse::<u64>().is_ok() => command(
+            s,
+            &["history", id, "--restore", n, "--json"],
+            reprompt_input(body),
+            None,
+        ),
         (true, ["items", id, "reveal"]) if is_item_id(id) => {
             let field = body["field"].as_str().unwrap_or_default();
             if !is_field_id(field) {
@@ -728,13 +928,22 @@ fn route(s: &mut TcpStream, post: bool, req: &Request, body: &Value, token: &str
                 Some("large") => Some("--large"),
                 _ => None,
             };
-            let mut argv = vec!["get", id, "--field", field, "--json"];
+            let field_arg = format!("--field={field}");
+            let mut argv = vec!["get", id, field_arg.as_str(), "--json"];
             argv.extend(mode);
             command(s, &argv, reprompt_input(body), None)
         }
         // POST: an HOTP code moves its counter.
         (true, ["items", id, "totp"]) if is_item_id(id) => {
-            command(s, &["totp", id, "--json"], reprompt_input(body), None)
+            // The field the page asked about (several seeds may sit in one item).
+            let field = match body["field"].as_str() {
+                Some(f) if is_field_id(f) && f != "notes" => Some(format!("--field={f}")),
+                Some(_) => return error(s, 400, "unknown field"),
+                None => None,
+            };
+            let mut argv = vec!["totp", id, "--json"];
+            argv.extend(field.as_deref());
+            command(s, &argv, reprompt_input(body), None)
         }
         (true, ["items", id, "attachment"]) if is_item_id(id) => {
             let att = body["attachment"].as_str().unwrap_or_default();
@@ -831,8 +1040,10 @@ mod tests {
         for bad in ["", "--json", &"a".repeat(31), &"g".repeat(32), "../x"] {
             assert!(!is_item_id(bad), "{bad}");
         }
-        assert!(is_field_id("f0123456789ab") && is_field_id("notes"));
-        for bad in ["--raw", "password", "f0123456789a", "fzzzzzzzzzzzz"] {
+        for good in ["f0123456789ab", "notes", "f1", "username", "a.b:c_d-e"] {
+            assert!(is_field_id(good), "{good}");
+        }
+        for bad in ["", "--raw", "-x", "a=b", "a b", "x\n", &"f".repeat(65)] {
             assert!(!is_field_id(bad), "{bad}");
         }
         assert_eq!(percent_decode("a%20b+c%2Fd%zz%"), "a b c/d%zz%");

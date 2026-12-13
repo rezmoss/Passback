@@ -119,6 +119,10 @@ pub struct ImportItem {
     /// The source's id for it (Passback hex id, KeePass UUID), to point references at
     /// the new item.
     pub source_id: Option<String>,
+    /// Standard values imported into a secret field of their own instead (KeePass
+    /// `title`/`url` that were protected), with that field's id: references to them
+    /// follow.
+    pub relocated: Vec<(String, String)>,
 }
 
 /// What an importer read.
@@ -271,6 +275,7 @@ impl Draft {
                 item: Item::new(kind, &title, 0),
                 attachments: vec![],
                 source_id: None,
+                relocated: vec![],
             },
             Default::default(),
             Default::default(),
@@ -291,6 +296,21 @@ impl Draft {
         self.0
             .item
             .push_field(&label, Zeroizing::new(value.to_owned()), kind, Map::new())?;
+        Ok(())
+    }
+
+    /// A standard value (`title`, `url`) kept as a secret field `label` instead, and
+    /// remembered so references to the standard value find it.
+    pub(crate) fn relocated(&mut self, standard: &str, label: &str, value: &str) -> Result<()> {
+        let before = self.0.item.fields.len();
+        self.field(label, value, FieldKind::Secret)?;
+        if self.0.item.fields.len() > before {
+            let id = self.0.item.fields[before..]
+                .last()
+                .map(|f| f.id.clone())
+                .expect("a field was added");
+            self.0.relocated.push((standard.to_owned(), id));
+        }
         Ok(())
     }
 
@@ -378,6 +398,12 @@ impl Draft {
 /// Milliseconds since the epoch from an RFC 3339 / ISO 8601 time
 /// (`2024-01-31T10:20:30Z`, fractions and `±HH:MM` offsets accepted).
 pub(crate) fn iso_ms(s: &str) -> Option<u64> {
+    let (secs, frac_ms) = iso_secs(s)?;
+    u64::try_from(secs).ok()?.checked_mul(1000)?.checked_add(frac_ms as u64)
+}
+
+/// An ISO 8601 time as signed Unix seconds (before 1970 too) and milliseconds.
+pub(crate) fn iso_secs(s: &str) -> Option<(i64, i64)> {
     let s = s.trim();
     let b = s.as_bytes();
     if b.len() < 19
@@ -425,7 +451,7 @@ pub(crate) fn iso_ms(s: &str) -> Option<u64> {
     };
     let days = crate::reports::days_from_civil(y, mo, d);
     let secs = days * 86_400 + h * 3600 + mi * 60 + se - offset_min * 60;
-    u64::try_from(secs).ok()?.checked_mul(1000)?.checked_add(frac_ms as u64)
+    Some((secs, frac_ms))
 }
 
 /// Milliseconds from Unix seconds given as a JSON number (or numeric string).
@@ -541,10 +567,19 @@ fn remap_refs(value: &str, ids: &HashMap<String, (Id, usize)>, items: &[ImportIt
             // KeePass: {REF:<T|U|P|A|N>@I:<uuid>}
             ids.get(&uuid.to_ascii_lowercase()).and_then(|(nid, idx)| {
                 let item = &items[*idx].item;
+                // A protected title or URL was imported as a secret field (see
+                // `keepass`): the reference follows it there.
+                let moved = |standard: &str| {
+                    items[*idx]
+                        .relocated
+                        .iter()
+                        .find(|(s, _)| s == standard)
+                        .map(|(_, id)| id.clone())
+                };
                 let field = match what.to_ascii_uppercase().as_str() {
-                    "T" => Some("title".to_owned()),
+                    "T" => moved("title").or_else(|| Some("title".to_owned())),
                     "N" => Some("notes".to_owned()),
-                    "A" => Some("url".to_owned()),
+                    "A" => moved("url").or_else(|| Some("url".to_owned())),
                     "U" => item.field("username").map(|f| f.id.clone()),
                     "P" => item.field("password").map(|f| f.id.clone()),
                     _ => None,
@@ -1035,6 +1070,7 @@ pub fn read_pbv(
                 item,
                 attachments: atts,
                 source_id: Some(hex::encode(id)),
+                relocated: vec![],
             })
             .map_err(VaultError::Import)?;
         }
@@ -1124,6 +1160,7 @@ pub fn read_json(data: &[u8]) -> std::result::Result<ImportSet, ImportError> {
                 item,
                 attachments,
                 source_id: source,
+                relocated: vec![],
             })?;
         }
         v.items.iter_mut().for_each(crate::item::wipe);

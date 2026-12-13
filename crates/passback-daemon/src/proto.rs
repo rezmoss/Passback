@@ -23,6 +23,10 @@ pub const VERSION: u32 = 1;
 /// Largest frame.
 pub const MAX_FRAME: usize = 1 << 20;
 
+/// Most data bytes in one `Out`, `Err` or stdin frame: base64 and JSON framing keep it
+/// well under [`MAX_FRAME`]. Larger output and input go in several frames.
+pub const CHUNK: usize = 256 << 10;
+
 /// Bytes as base64 in JSON.
 #[derive(Clone, PartialEq, Eq, Default)]
 pub struct Bytes(pub Zeroizing<Vec<u8>>);
@@ -145,9 +149,11 @@ pub enum DaemonMsg {
         /// What to show.
         label: String,
     },
-    /// Send the client's whole standard input.
+    /// Send the next part of the client's standard input: at most `limit` bytes,
+    /// fewer only at its end. The daemon asks again until it has what it needs (a
+    /// frame holds one part, see [`CHUNK`]).
     Stdin {
-        /// Most bytes wanted (send at most one more, so "too large" shows).
+        /// Most bytes wanted in this answer.
         limit: u64,
     },
     /// The command finished.

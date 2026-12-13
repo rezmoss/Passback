@@ -42,7 +42,7 @@ fn wait_until(what: &str, mut f: impl FnMut() -> bool) {
 
 struct Page {
     port: u16,
-    cookie: String,
+    token: String,
 }
 
 impl Page {
@@ -51,9 +51,9 @@ impl Page {
         s.set_read_timeout(Some(Duration::from_secs(30))).unwrap();
         let req = format!(
             "{method} {path} HTTP/1.1\r\nHost: localhost:{p}\r\nOrigin: {origin}\r\nSec-Fetch-Site: same-origin\r\n\
-             Cookie: {c}\r\nContent-Type: application/json\r\nContent-Length: {n}\r\n\r\n{body}",
+             Authorization: Bearer {c}\r\nContent-Type: application/json\r\nContent-Length: {n}\r\n\r\n{body}",
             p = self.port,
-            c = self.cookie,
+            c = self.token,
             n = body.len()
         );
         s.write_all(req.as_bytes()).unwrap();
@@ -82,7 +82,7 @@ fn pair(h: &Home) -> Page {
         .unwrap();
     let mut p = Page {
         port: port.parse().unwrap(),
-        cookie: String::new(),
+        token: String::new(),
     };
     let mut s = TcpStream::connect(("127.0.0.1", p.port)).unwrap();
     let body = format!(r#"{{"code":"{code}"}}"#);
@@ -94,8 +94,9 @@ fn pair(h: &Home) -> Page {
     s.write_all(req.as_bytes()).unwrap();
     let mut out = String::new();
     s.read_to_string(&mut out).unwrap();
-    let line = out.lines().find(|l| l.starts_with("Set-Cookie: ")).expect("paired");
-    p.cookie = line["Set-Cookie: ".len()..].split(';').next().unwrap().to_owned();
+    let (_, body) = out.split_once("\r\n\r\n").expect("paired");
+    let v: Value = serde_json::from_str(body).unwrap();
+    p.token = v["token"].as_str().expect("paired").to_owned();
     p
 }
 
@@ -155,7 +156,7 @@ fn the_cli_and_a_browser_share_the_daemon_safely() {
         .unwrap()
         .to_owned();
     let reveal = format!(r#"{{"field":"{fid}"}}"#);
-    // A hostile origin with the stolen cookie gets nothing.
+    // A hostile origin with the stolen token gets nothing.
     let (st, body) = page.send(
         "POST",
         &format!("/api/items/{id}/reveal"),

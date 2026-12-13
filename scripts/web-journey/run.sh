@@ -24,6 +24,7 @@ echo "$pw" | pb init --password-stdin --kdf-memory-mib 64 --kdf-iterations 2 --k
 printf '%s\ns1\n' "$pw" | pb add login --title GitHub --field username=me --url https://github.com --secret password --reprompt --password-stdin --no-daemon >/dev/null
 printf '%s\ns2\n' "$pw" | pb add login --title 'gh old' --field username=me --url https://www.github.com/login --secret password --password-stdin --no-daemon >/dev/null
 printf '%s\nPB-WEB-markup\n' "$pw" | pb add login --title '<img src=x onerror=alert(1)><script>alert(2)</script>' --secret password --password-stdin --no-daemon >/dev/null
+echo "$pw" | pb add note --title Multi --field "$(printf 'lines=one\ntwo')" --password-stdin --no-daemon >/dev/null
 pb serve >/dev/null
 url=$(echo "$pw" | pb ui --no-open --json --password-stdin 2>/dev/null | sed -n 's/.*"url": *"\([^"]*\)".*/\1/p')
 [ -n "$url" ] || { echo "no pairing link"; exit 1; }

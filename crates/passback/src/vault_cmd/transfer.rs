@@ -120,7 +120,7 @@ fn read_kdbx(data: &[u8], key_file: Option<&std::path::Path>, input: &mut Input)
     }
     let kf = key_file
         .map(|p| {
-            let f = std::fs::File::open(p).map_err(|e| Failure::other(format!("cannot read the key file: {e}")))?;
+            let f = super::open_user_file(p).map_err(|e| Failure::other(format!("cannot read the key file: {e}")))?;
             read_bounded(f, 1 << 20, "the KeePass key file")
         })
         .transpose()?;
@@ -178,7 +178,11 @@ pub(super) fn export(a: ExportArgs, args: &VaultArgs, json_out: bool, input: &mu
             "--out exists; give a new file name (it is never overwritten)",
         ));
     }
-    let v = open(args, input)?;
+    let mut v = open(args, input)?;
+    // Everything at once, re-prompt items included, under a password of the
+    // exporter's choosing (or none): an unlocked session (daemon client, shell) gives
+    // the master password again first.
+    super::confirm_again(&mut v, args, input)?;
     let only = a.in_vault.as_deref().map(|n| v.vault_named(n)).transpose()?;
     let file = a.out.display().to_string();
     if as_json {
@@ -266,7 +270,7 @@ pub(super) fn import(a: ImportArgs, args: &VaultArgs, json_out: bool, input: &mu
     if a.file.as_os_str() == "-" {
         return Err(Failure::usage("import reads a file, not stdin"));
     }
-    let f = std::fs::File::open(&a.file).map_err(|e| Failure::other(format!("cannot read the file: {e}")))?;
+    let f = super::open_user_file(&a.file).map_err(|e| Failure::other(format!("cannot read the file: {e}")))?;
     // A .pbv export can be as large as a vault; other formats are parsed in memory.
     let limit = if format == Format::Passback {
         MAX_PBV_IMPORT
@@ -297,7 +301,7 @@ pub(super) fn import(a: ImportArgs, args: &VaultArgs, json_out: bool, input: &mu
         let sk = if needs_sk {
             Some(match &a.export_secret_key_file {
                 Some(p) => {
-                    let f = std::fs::File::open(p)
+                    let f = super::open_user_file(p)
                         .map_err(|e| Failure::other(format!("cannot read the Secret Key file: {e}")))?;
                     let text = super::utf8(read_bounded(f, 4096, "the Secret Key file")?, "the Secret Key file")?;
                     SecretKey::parse(text.trim()).map_err(|_| bad_secret_key())?
@@ -393,7 +397,7 @@ fn report(
 }
 
 pub(super) fn merge(file: &std::path::Path, args: &VaultArgs, json_out: bool, input: &mut Input) -> Res<()> {
-    let f = std::fs::File::open(file).map_err(|e| Failure::other(format!("cannot read the file: {e}")))?;
+    let f = super::open_user_file(file).map_err(|e| Failure::other(format!("cannot read the file: {e}")))?;
     let other = read_bounded(f, passback_format::file::MAX_BODY as u64 + (1 << 20), "the other copy")?;
     passback_format::file::peek(&other).map_err(|_| Failure::usage("that file isn't a Passback vault"))?;
     let mut v = open(args, input)?;

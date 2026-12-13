@@ -80,7 +80,9 @@ struct Locked {
     bytes: Vec<u8>,
 }
 
-fn lock_log(path: &Path) -> Result<Locked> {
+/// The writers' lock of the log at `path`, without reading the log (a reset must get
+/// past a log too large to read).
+fn lock_only(path: &Path) -> Result<std::fs::File> {
     if let Some(dir) = path.parent() {
         crate::fsutil::create_private_dir(dir)?;
     }
@@ -88,6 +90,11 @@ fn lock_log(path: &Path) -> Result<Locked> {
     name.push(".lock");
     let lock = passback_harden::fs::open_lock_private(Path::new(&name))?;
     lock.lock()?;
+    Ok(lock)
+}
+
+fn lock_log(path: &Path) -> Result<Locked> {
+    let lock = lock_only(path)?;
     let bytes = match crate::fsutil::read_bounded_no_link(path, MAX_AUDIT_FILE) {
         Ok(Some(b)) => b.to_vec(),
         Ok(None) => Vec::new(),
@@ -106,6 +113,11 @@ fn lock_log(path: &Path) -> Result<Locked> {
 impl Locked {
     /// Append `data` (the header of a new file, or framed records) and sync it.
     fn write(&mut self, data: &[u8]) -> Result<u64> {
+        // Never grow past what can be read back: a full log stops access (like a
+        // damaged one) until `audit reset` sets it aside.
+        if (self.bytes.len() + data.len()) as u64 > MAX_AUDIT_FILE {
+            return Err(damaged("the audit log is full"));
+        }
         let new = self.bytes.is_empty();
         // Owner-only, never through a symlink planted at the name.
         let mut file = passback_harden::fs::open_lock_private(&self.path)?;
@@ -170,19 +182,20 @@ fn chain_at_end(
     if (bytes.len() as u64) < head.len {
         return Err(damaged("the audit log was cut short"));
     }
-    // Every append re-hashes the chain up to the recorded head (hashes only, no
-    // decryption): an edit anywhere before it is refused here, not only when the log
-    // is read. Signatures and seals are checked by `Vault::audit_log`.
+    // Every append re-hashes the chain up to the recorded head and checks its
+    // checkpoints' signatures (no decryption): an edit anywhere before it is refused
+    // here, not only when the log is read. Entry seals are checked by
+    // `Vault::audit_log`.
     let p = fmt::parse(bytes).map_err(|_| damaged("the audit log does not parse"))?;
     check_ids(&p, account, device)?;
     let mut c = Chain::new(*account, *device);
     let mut at_head = head.len == fmt::HEADER_LEN as u64 && head.count == 0;
     for (r, end) in &p.records {
         if *end <= head.len {
-            if !matches!(r, Record::Checkpoint { .. }) {
-                c.apply_unsigned(r)
-                    .map_err(|_| damaged("the audit log's chain is broken"))?;
-            }
+            // Checkpoints aren't part of the chain hash: their signatures are checked
+            // here (a few per thousand entries), so a damaged one stops access too.
+            c.apply(r, signer)
+                .map_err(|_| damaged("the audit log's chain is broken"))?;
             if *end == head.len {
                 if c.count != head.count || c.hash != head.hash {
                     return Err(damaged("the audit log does not match the head this device recorded"));
@@ -244,12 +257,40 @@ impl Vault {
         Ok(())
     }
 
+    /// Check that the next access can be logged: the log matches the head this device
+    /// recorded (hashes only, as an append does) and has room. Run before a vault that
+    /// is already unlocked (daemon, shell) serves a command, so a log damaged or
+    /// removed since the unlock stops access before anything is read.
+    pub fn check_audit(&self) -> Result<()> {
+        let account = self.file.account();
+        let id = *account.account_id();
+        let log = lock_log(&log_path(&self.paths, &id))?;
+        let device = DeviceState::load(self.paths.device.clone())?;
+        let head = device.account(&id, account.account_key())?.and_then(|s| s.audit);
+        chain_at_end(
+            &log.bytes,
+            &id,
+            &device.device_id(),
+            head,
+            account.identity().sign.public(),
+        )?;
+        // Room for an access entry and a checkpoint.
+        if log.bytes.len() as u64 + (64 << 10) > MAX_AUDIT_FILE {
+            return Err(damaged("the audit log is full"));
+        }
+        Ok(())
+    }
+
     /// Read and verify this device's whole log: every entry opens with the audit key,
     /// the chain is unbroken, every checkpoint is signed by the account identity, and
     /// the head recorded in device state lies on the chain.
     pub fn audit_log(&self) -> Result<AuditLog> {
         let account = *self.file.account().account_id();
         let path = log_path(&self.paths, &account);
+        // The writers' lock, as appends and resets take it (log lock, then device
+        // state): another copy of the vault appending meanwhile can't make a healthy
+        // log read as changed, or pair an old head with a new file.
+        let _lock = lock_only(&path)?;
         let ak = self.file.account().account_key();
         let device = DeviceState::load(self.paths.device.clone())?;
         let head = device.account(&account, ak)?.and_then(|s| s.audit);
@@ -409,8 +450,9 @@ pub fn record_failed_unlock(paths: &Paths, client: &str, now_ms: u64) -> Result<
 pub fn reset(v: &mut Vault, now_ms: u64) -> Result<Option<PathBuf>> {
     let account = *v.file.account().account_id();
     let path = log_path(&v.paths, &account);
-    // Held through the rename: no other writer appends to the file being moved.
-    let _held = lock_log(&path)?;
+    // Held through the rename: no other writer appends to the file being moved. Only
+    // the lock: a log too large to read is set aside too.
+    let _held = lock_only(&path)?;
     let kept = path.with_extension(format!("log.damaged-{now_ms}"));
     let moved = match std::fs::symlink_metadata(&path) {
         Ok(m) if m.len() > 0 => {

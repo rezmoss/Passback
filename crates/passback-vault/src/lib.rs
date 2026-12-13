@@ -221,6 +221,14 @@ pub enum Notice {
     SecretKeySaved,
 }
 
+impl Drop for Vault {
+    fn drop(&mut self) {
+        // Secret Keys opened from the device binding or typed in: kept only while a
+        // vault is open, never past a lock or the kill switch.
+        binding::forget_secrets(self.file.account().account_id());
+    }
+}
+
 /// An unlocked, verified vault file.
 pub struct Vault {
     paths: Paths,
@@ -236,6 +244,10 @@ pub struct Vault {
     /// Items (vault, item) looked up one at a time (`Vault::find`) since
     /// `Vault::take_touched`.
     touched: std::sync::Mutex<Vec<(Id, Id)>>,
+    /// The kill-switch generation when this vault was unlocked (see
+    /// `DeviceState::enroll_slot`): fixed for its life, whatever later reloads of
+    /// device state show, so a kill switch after the unlock always refuses enrolment.
+    quick_gen: u64,
     #[cfg(test)]
     crash_before_checkpoint: bool,
 }
@@ -315,6 +327,14 @@ pub fn disable_passkey(paths: &Paths) -> Result<bool> {
     let paths = paths.clone().prepare(false)?;
     let mut device = DeviceState::load(paths.device.clone())?;
     quick::disable_passkey(&mut device, header.account_id())
+}
+
+/// Wipe the Secret Keys this process keeps from opening vaults (sealed ones opened
+/// with the device binding, ones typed in). A long-running process (the daemon) calls
+/// it whenever no vault is open: after a lock, the kill switch, or a command whose
+/// unlock failed.
+pub fn forget_cached_secrets() {
+    binding::forget_all_secrets();
 }
 
 /// Turn quick unlock off for every vault on this device (the kill switch). How many
@@ -445,6 +465,7 @@ impl Vault {
             None
         };
         let file = VaultFile::create(&factors(password, sk.as_ref(), key_file), kdf, now_ms)?;
+        let quick_gen = device.quick_gen();
         let mut v = Self {
             paths,
             file,
@@ -455,6 +476,7 @@ impl Vault {
             wrote: false,
             client: "library".to_owned(),
             touched: Default::default(),
+            quick_gen,
             #[cfg(test)]
             crash_before_checkpoint: false,
         };
@@ -562,6 +584,7 @@ impl Vault {
         let advanced = current
             .iter()
             .any(|(id, cp)| known_cps.get(id).map(|k| k.seq) != Some(cp.seq));
+        let quick_gen = device.quick_gen();
         let mut v = Self {
             paths,
             file,
@@ -572,6 +595,7 @@ impl Vault {
             wrote: false,
             client: "library".to_owned(),
             touched: Default::default(),
+            quick_gen,
             #[cfg(test)]
             crash_before_checkpoint: false,
         };
@@ -658,15 +682,7 @@ impl Vault {
     pub fn enable_quick(&mut self, kind: quick::Kind, pin: Option<&str>, now_ms: u64) -> Result<()> {
         self.usable()?;
         let account = self.file.account();
-        quick::enroll(
-            &mut self.device,
-            account.account_id(),
-            account.account_key(),
-            account.header(),
-            kind,
-            pin,
-            now_ms,
-        )
+        quick::enroll(&mut self.device, account, kind, pin, now_ms, self.quick_gen)
     }
 
     /// Bind this vault's Secret Key on this device to the device's hardware (see
@@ -695,15 +711,7 @@ impl Vault {
     pub fn enable_passkey(&mut self, credential_id: &[u8], prf: &[u8; 32], now_ms: u64) -> Result<()> {
         self.usable()?;
         let account = self.file.account();
-        quick::enroll_passkey(
-            &mut self.device,
-            account.account_id(),
-            account.account_key(),
-            account.header(),
-            credential_id,
-            prf,
-            now_ms,
-        )
+        quick::enroll_passkey(&mut self.device, account, credential_id, prf, now_ms, self.quick_gen)
     }
 
     /// Turn quick unlock off for this vault on this device. Whether it was on.

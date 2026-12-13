@@ -20,6 +20,11 @@ pub(crate) trait Term: std::any::Any {
     fn err(&mut self, data: &[u8]) -> io::Result<()>;
     /// Ask for a secret on the terminal, without echo.
     fn secret(&mut self, prompt: &str) -> io::Result<Zeroizing<String>>;
+    /// Ask for a value to store (a secret field, a seed), without echo. Its prompt
+    /// holds a name the user chose: never taken for a password or PIN prompt.
+    fn secret_value(&mut self, prompt: &str) -> io::Result<Zeroizing<String>> {
+        self.secret(prompt)
+    }
     /// All of standard input, at most `limit + 1` bytes (so the caller can tell
     /// "too large" from "exactly the limit").
     fn stdin_all(&mut self, limit: u64) -> io::Result<Zeroizing<Vec<u8>>>;
@@ -102,6 +107,11 @@ pub(crate) fn err(data: &[u8]) -> io::Result<()> {
 /// Ask for a secret on this command's terminal.
 pub(crate) fn secret(prompt: &str) -> io::Result<Zeroizing<String>> {
     on(|t| t.secret(prompt))
+}
+
+/// Ask for a value to store (see [`Term::secret_value`]).
+pub(crate) fn secret_value(prompt: &str) -> io::Result<Zeroizing<String>> {
+    on(|t| t.secret_value(prompt))
 }
 
 /// All of this command's standard input (at most `limit + 1` bytes).

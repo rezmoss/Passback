@@ -123,29 +123,22 @@ fn a_wrong_key_is_refused() {
 }
 
 /// What breaks without it: a damaged or edited file imports with changed content
-/// instead of being refused. Every byte after the signature is flipped in turn
-/// (KDBX 4: header hash and HMACs; KDBX 3: AES padding, stream start, block hashes).
+/// instead of being refused. KDBX 4: header hash, header HMAC, block HMACs (the last,
+/// empty block too). KDBX 3: the header hash inside the encrypted body (it covers the
+/// protected-value key in the clear header), AES padding, stream start, block hashes.
 #[test]
 fn any_changed_byte_is_refused() {
     for data in [KDBX3, KDBX4] {
-        let good = read(data, pw("fixture-pw")).unwrap();
-        let titles: Vec<String> = good.items.iter().map(|i| i.item.title.clone()).collect();
-        // A spread of positions keeps the test fast (each read runs the KDF).
-        for at in (12..data.len()).step_by(97).chain([data.len() - 1]) {
+        read(data, pw("fixture-pw")).unwrap();
+        // Every header byte (where the keys and settings are), the last 64 bytes
+        // (KDBX 4: the final block and its HMAC), and a spread of the rest (each read
+        // runs the KDF).
+        let header = 400.min(data.len());
+        let tail = data.len() - 64;
+        for at in (12..header).chain((header..tail).step_by(97)).chain(tail..data.len()) {
             let mut bad = data.to_vec();
             bad[at] ^= 0x01;
-            if let Ok(set) = read(&bad, pw("fixture-pw")) {
-                // Only bytes nothing reads may change without notice (KDBX 3 has no
-                // header MAC: its unused header fields aren't covered).
-                let same: Vec<String> = set.items.iter().map(|i| i.item.title.clone()).collect();
-                assert_eq!(same, titles, "byte {at} changed the content unnoticed");
-                for (a, b) in set.items.iter().zip(&good.items) {
-                    assert_eq!(a.item.fields.len(), b.item.fields.len(), "byte {at}");
-                    for (x, y) in a.item.fields.iter().zip(&b.item.fields) {
-                        assert_eq!(x.value, y.value, "byte {at}");
-                    }
-                }
-            }
+            assert!(read(&bad, pw("fixture-pw")).is_err(), "byte {at} changed unnoticed");
         }
         // Cut short anywhere: an error, never a panic or a partial import.
         for n in (0..data.len()).step_by(211) {
@@ -181,4 +174,87 @@ fn our_kdbx_export_reads_back_the_same() {
     );
     check_fixture(&read(&out, pw("export-pw")).unwrap(), true);
     assert_eq!(read(&out, pw("export-pw ")).err(), Some(ImportError::WrongKey));
+}
+
+/// What breaks without it: an expiry date before 1970 panics the export (debug) or
+/// is written as a date thousands of years away (release).
+#[test]
+fn expiry_dates_before_1970_round_trip() {
+    let d = tempfile::tempdir().unwrap();
+    let (mut v, _) = Vault::init(Paths::under(d.path(), false), "pw", None, true, KdfParams::MIN, 1).unwrap();
+    let vault = v.default_vault().unwrap();
+    for (title, date) in [("old", "1969-12-31"), ("older", "1901-02-03"), ("new", "2031-07-08")] {
+        let mut it = Item::new(passback_vault::item::ItemType::Login, title, 1);
+        it.expires = Some(date.into());
+        v.add_item(&vault, it, 1).unwrap();
+    }
+    let (out, _) = v.export_kdbx(None, "export-pw", KdfParams::MIN).unwrap();
+    let set = read(&out, pw("export-pw")).unwrap();
+    for (title, date) in [("old", "1969-12-31"), ("older", "1901-02-03"), ("new", "2031-07-08")] {
+        assert_eq!(item(&set, title).expires.as_deref(), Some(date), "{title}");
+    }
+}
+
+/// What breaks without it: a KeePass reference to a protected title or URL (moved to
+/// a secret field on import) resolves to the stand-in title, or to nothing.
+#[test]
+fn references_follow_a_protected_title_and_url() {
+    let uuid = "AQEBAQEBAQEBAQEBAQEBAQ==";
+    let hex_id = "01".repeat(16);
+    let xml = format!(
+        "<KeePassFile><Root><Group><Name>R</Name>\
+         <Entry><UUID>{uuid}</UUID>\
+           <String><Key>Title</Key><Value ProtectInMemory=\"True\">PB-CANARY-title</Value></String>\
+           <String><Key>URL</Key><Value ProtectInMemory=\"True\">https://PB-CANARY-url.example</Value></String>\
+           <String><Key>KP2A_URL_1</Key><Value>https://public.example</Value></String></Entry>\
+         <Entry><String><Key>Title</Key><Value>Alias</Value></String>\
+           <String><Key>t</Key><Value>{{REF:T@I:{hex_id}}}</Value></String>\
+           <String><Key>a</Key><Value>{{REF:A@I:{hex_id}}}</Value></String></Entry>\
+         </Group></Root></KeePassFile>"
+    );
+    let set = passback_vault::transfer::Format::KeepassXml
+        .read(xml.as_bytes())
+        .unwrap();
+    let d = tempfile::tempdir().unwrap();
+    let (mut v, _) = Vault::init(Paths::under(d.path(), false), "pw", None, true, KdfParams::MIN, 1).unwrap();
+    let vault = v.default_vault().unwrap();
+    v.import(&vault, set, 2).unwrap();
+    let alias = v.find("Alias").unwrap();
+    let value = |label: &str| {
+        let f = alias.item.fields.iter().find(|f| f.label == label).unwrap();
+        let r = v.resolve(&alias.id, &alias.item, f).unwrap();
+        (r.value.to_string(), r.secret)
+    };
+    assert_eq!(value("t"), ("PB-CANARY-title".to_owned(), true));
+    assert_eq!(value("a"), ("https://PB-CANARY-url.example".to_owned(), true));
+}
+
+/// What breaks without it: a custom field that happens to be named like a relocated
+/// value captures references to the entry's real title.
+#[test]
+fn a_custom_field_named_like_a_relocated_one_captures_nothing() {
+    let uuid = "AgICAgICAgICAgICAgICAg==";
+    let hex_id = "02".repeat(16);
+    let xml = format!(
+        "<KeePassFile><Root><Group><Name>R</Name>\
+         <Entry><UUID>{uuid}</UUID>\
+           <String><Key>Title</Key><Value>Real title</Value></String>\
+           <String><Key>Title (protected)</Key><Value ProtectInMemory=\"True\">decoy</Value></String></Entry>\
+         <Entry><String><Key>Title</Key><Value>Alias</Value></String>\
+           <String><Key>t</Key><Value>{{REF:T@I:{hex_id}}}</Value></String></Entry>\
+         </Group></Root></KeePassFile>"
+    );
+    let set = passback_vault::transfer::Format::KeepassXml
+        .read(xml.as_bytes())
+        .unwrap();
+    let d = tempfile::tempdir().unwrap();
+    let (mut v, _) = Vault::init(Paths::under(d.path(), false), "pw", None, true, KdfParams::MIN, 1).unwrap();
+    let vault = v.default_vault().unwrap();
+    v.import(&vault, set, 2).unwrap();
+    let alias = v.find("Alias").unwrap();
+    let f = alias.item.fields.iter().find(|f| f.label == "t").unwrap();
+    assert_eq!(
+        v.resolve(&alias.id, &alias.item, f).unwrap().value.as_str(),
+        "Real title"
+    );
 }

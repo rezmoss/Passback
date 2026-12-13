@@ -59,7 +59,7 @@ impl<const N: usize> LockedBytes<N> {
             Some(f) => f,
             None => {
                 let region = Region::alloc(1).expect("out of memory for secret keys");
-                let slots = (region.slice().len() / SLOT) as u32;
+                let slots = (region.capacity() / SLOT) as u32;
                 // Hand out low addresses first (pop takes from the end).
                 let mut free: Vec<u32> = (0..slots).rev().collect();
                 let s = free.pop().expect("a page holds at least one slot");
@@ -67,7 +67,9 @@ impl<const N: usize> LockedBytes<N> {
                 (pool.len() - 1, s)
             }
         };
-        let base = pool[page].region.slice().as_ptr() as *mut u8;
+        // The mapping's own pointer, never one derived from a shared slice: slots are
+        // written through it, and no reference ever covers more than one slot.
+        let base = pool[page].region.data_ptr();
         // SAFETY: `slot < slots`, so `slot * SLOT + SLOT <= page length`: in bounds.
         let ptr = unsafe { base.add(slot as usize * SLOT) };
         Self {
@@ -129,7 +131,7 @@ mod tests {
     #[test]
     fn slots_are_distinct_keep_their_bytes_and_come_back_wiped() {
         // More than one page's worth, so a second page is made and used.
-        let page_slots = Region::alloc(1).unwrap().slice().len() / SLOT;
+        let page_slots = Region::alloc(1).unwrap().capacity() / SLOT;
         let mut held: Vec<LockedBytes<32>> = (0..page_slots + 3)
             .map(|i| LockedBytes::from_array([(i % 251) as u8 + 1; 32]))
             .collect();

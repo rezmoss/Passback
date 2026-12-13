@@ -916,6 +916,37 @@ impl Item {
         self.sections.iter().find(|s| s.id == id).map(|s| s.label.as_str())
     }
 
+    /// Rename a field (by id or label), keeping its id, value, kind, section and extra
+    /// keys (references to it keep working). A field secret by its old name stays
+    /// secret. `Ok(false)` if there is no such field; refused if another field has
+    /// the new name.
+    pub fn rename_field(&mut self, name: &str, new: &str) -> Result<bool, ItemError> {
+        let Some(i) = self.position(name) else {
+            return Ok(false);
+        };
+        let new = new.trim();
+        if new.is_empty() || new.len() > MAX_NAME || new.chars().any(char::is_control) || new.contains('=') {
+            return Err(ItemError::Invalid(
+                "a field name can't be empty, too long, or hold = or control characters",
+            ));
+        }
+        if self
+            .fields
+            .iter()
+            .enumerate()
+            .any(|(j, f)| j != i && f.label.eq_ignore_ascii_case(new))
+        {
+            return Err(ItemError::Invalid("another field already has that name"));
+        }
+        let was_secret = self.is_secret(&self.fields[i]);
+        let f = &mut self.fields[i];
+        f.label = new.to_owned();
+        if was_secret && !f.kind.is_concealed() {
+            f.kind = FieldKind::Secret;
+        }
+        Ok(true)
+    }
+
     /// Remove a field by id or label. Returns false if there was none.
     pub fn remove_field(&mut self, name: &str) -> bool {
         let Some(i) = self.position(name) else {

@@ -213,8 +213,29 @@ pub(super) fn run(cmd: AuditCmd, args: &VaultArgs, json_out: bool, input: &mut I
         AuditCmd::Reset => {
             // Unlocked without logging (the log may be what is damaged); the unlock is
             // the first record of the new log, and the reset the second.
+            // An already unlocked vault (daemon, shell) still needs the password: a
+            // reset sets the log aside, so an unapproved client must not reach it.
             let mut v = match crate::held::take() {
-                Some(v) => Held(Some(v)),
+                Some(mut v) => {
+                    let checked = super::key_file(args).and_then(|kf| {
+                        let password = input.secret("Master password: ")?;
+                        Ok(v.check_password(&password, kf.as_deref().map(|k| k.as_slice()))?)
+                    });
+                    if let Err(e) = checked {
+                        if e.code == 3 {
+                            log_refused(&mut v);
+                        }
+                        crate::held::give_back_refused(v);
+                        return Err(e);
+                    }
+                    if let Err(e) = super::locked_meanwhile() {
+                        crate::held::give_back_refused(v);
+                        return Err(e);
+                    }
+                    super::PASSWORD_NOW.with(|p| p.set(true));
+                    crate::daemon::approve();
+                    Held(Some(v))
+                }
                 None => Held(Some(unlock_logged(args, input, false)?.0)),
             };
             let kept = audit::reset(&mut v, now_ms())?;

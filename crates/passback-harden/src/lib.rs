@@ -235,6 +235,16 @@ mod imp {
             (self.data, self.cap)
         }
 
+        /// The start of the read/write pages, with the mapping's own provenance (for
+        /// callers that hand out disjoint parts and must never form a whole-page reference).
+        pub fn data_ptr(&self) -> *mut u8 {
+            self.data
+        }
+
+        pub fn capacity(&self) -> usize {
+            self.cap
+        }
+
         pub fn slice(&self) -> &[u8] {
             // SAFETY: `data..data+cap` is mapped RW for the life of `self`.
             unsafe { core::slice::from_raw_parts(self.data, self.cap) }
@@ -334,6 +344,15 @@ mod imp {
         pub fn bounds(&self) -> (*mut u8, usize) {
             (self.data, self.cap)
         }
+        /// See the Unix `Region::data_ptr`.
+        pub fn data_ptr(&self) -> *mut u8 {
+            self.data
+        }
+
+        pub fn capacity(&self) -> usize {
+            self.cap
+        }
+
         pub fn slice(&self) -> &[u8] {
             // SAFETY: inner pages are RW for the life of `self`.
             unsafe { core::slice::from_raw_parts(self.data, self.cap) }

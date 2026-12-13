@@ -195,6 +195,14 @@ pub enum VaultCmd {
         /// Remove a field (by label or id).
         #[arg(long, value_name = "NAME")]
         unset: Vec<String>,
+        /// Rename a field (by label or id), keeping its value, kind and id (references
+        /// to it keep working) (repeatable).
+        #[arg(long = "rename", value_name = "FIELD=NEW-NAME")]
+        rename: Vec<String>,
+        /// Change nothing unless the item is still at this version (what an editor
+        /// showed): a newer change is never overwritten unseen.
+        #[arg(long, value_name = "VERSION")]
+        expect_version: Option<u64>,
         /// Remove a tag.
         #[arg(long, value_name = "TAG")]
         untag: Vec<String>,
@@ -504,6 +512,13 @@ pub struct ItemArgs {
     /// Set a secret field; the value is read from the terminal (or stdin) (repeatable).
     #[arg(long = "secret", visible_alias = "set-secret", value_name = "LABEL")]
     secrets: Vec<String>,
+    /// Add a new non-secret field LABEL=VALUE: never changes an existing one, even one
+    /// whose id is LABEL (refused if a field has that name or id). For the web UI.
+    #[arg(long = "new-field", value_name = "LABEL=VALUE", hide = true)]
+    new_fields: Vec<String>,
+    /// [`ItemArgs::new_fields`] for a secret field; values read after the --secret ones.
+    #[arg(long = "new-secret", value_name = "LABEL", hide = true)]
+    new_secrets: Vec<String>,
     /// Add a URL (repeatable).
     #[arg(long = "url", value_name = "URL")]
     urls: Vec<String>,
@@ -630,6 +645,18 @@ const MAX_STDIN: u64 = 1 << 20;
 
 /// Read a bounded file or stream into one pre-sized buffer (never reallocated, so
 /// no partial copies of a secret are left in freed memory).
+/// Open a file the user named (key file, notes, an attachment, an import). In the
+/// daemon only a regular file, opened without waiting: a FIFO or device named by a
+/// client (maybe one not approved yet) must not hold every other command up. Run on
+/// its own, a FIFO is a fine way to pass a secret.
+fn open_user_file(p: &std::path::Path) -> std::io::Result<std::fs::File> {
+    if crate::held::holder() == Some(crate::held::Holder::Daemon) {
+        passback_harden::fs::open_read(p, true)
+    } else {
+        std::fs::File::open(p)
+    }
+}
+
 fn read_bounded(mut r: impl Read, limit: u64, what: &str) -> Res<Zeroizing<Vec<u8>>> {
     let mut buf = Zeroizing::new(Vec::with_capacity(limit as usize + 1));
     (&mut r)
@@ -713,6 +740,22 @@ impl Input {
     }
 
     fn secret(&mut self, prompt: &str) -> Res<Zeroizing<String>> {
+        self.read_secret(prompt, false)
+    }
+
+    /// A value to store (secret field, seed): see [`crate::io::Term::secret_value`].
+    fn secret_value(&mut self, prompt: &str) -> Res<Zeroizing<String>> {
+        self.read_secret(prompt, true)
+    }
+
+    fn read_secret(&mut self, prompt: &str, value: bool) -> Res<Zeroizing<String>> {
+        let ask = |p: &str| {
+            if value {
+                crate::io::secret_value(p)
+            } else {
+                crate::io::secret(p)
+            }
+        };
         match &mut self.stdin {
             Some(s) => s.lines.pop_front().ok_or_else(|| {
                 Failure::usage(format!(
@@ -720,7 +763,7 @@ impl Input {
                     prompt.trim_end_matches([':', ' '])
                 ))
             }),
-            None => crate::io::secret(prompt).map_err(|e| {
+            None => ask(prompt).map_err(|e| {
                 Failure::usage(format!(
                     "cannot read from the terminal ({e}); use --password-stdin in scripts"
                 ))
@@ -791,7 +834,7 @@ const MAX_KEY_FILE: u64 = 1 << 20;
 
 fn key_file(args: &VaultArgs) -> Res<Option<Zeroizing<Vec<u8>>>> {
     let Some(p) = &args.key_file else { return Ok(None) };
-    let f = std::fs::File::open(p).map_err(|e| Failure::other(format!("cannot read key file: {e}")))?;
+    let f = open_user_file(p).map_err(|e| Failure::other(format!("cannot read key file: {e}")))?;
     let buf = read_bounded(f, MAX_KEY_FILE, "the key file")?;
     if buf.is_empty() {
         return Err(Failure::usage("the key file must be 1 byte to 1 MiB"));
@@ -831,7 +874,7 @@ fn secret_key_file(args: &VaultArgs) -> Res<Option<SecretKey>> {
             "--secret-key-file needs a file; stdin is reserved for --password-stdin",
         ));
     }
-    let f = std::fs::File::open(p).map_err(|e| Failure::other(format!("cannot read the Secret Key file: {e}")))?;
+    let f = open_user_file(p).map_err(|e| Failure::other(format!("cannot read the Secret Key file: {e}")))?;
     let text = utf8(
         read_bounded(f, MAX_SECRET_KEY_FILE, "the Secret Key file")?,
         "the Secret Key file",
@@ -880,31 +923,35 @@ fn open(args: &VaultArgs, input: &mut Input) -> Res<Held> {
         // gives the password on every run: it is checked, not skipped. A refusal goes
         // back untouched: nothing was accessed (only the failed attempt is logged).
         if input.stdin.is_some() || !crate::daemon::approved() {
-            match quick::try_confirm(&mut v, input) {
-                Ok(true) => {
-                    PASSWORD_NOW.with(|p| p.set(true));
-                    crate::daemon::approve();
-                    return Ok(Held(Some(v)));
-                }
-                Ok(false) => {}
+            let confirmed = match quick::try_confirm(&mut v, input) {
+                Ok(c) => c,
                 Err(e) => {
-                    crate::held::give_back(v);
+                    crate::held::give_back_refused(v);
+                    return Err(e);
+                }
+            };
+            if !confirmed {
+                let checked = key_file(args).and_then(|kf| {
+                    let password = input.secret("Master password: ")?;
+                    Ok(v.check_password(&password, kf.as_deref().map(|k| k.as_slice()))?)
+                });
+                if let Err(e) = checked {
+                    if e.code == 3 {
+                        audit::log_refused(&mut v);
+                    }
+                    crate::held::give_back_refused(v);
                     return Err(e);
                 }
             }
-            let checked = key_file(args).and_then(|kf| {
-                let password = input.secret("Master password: ")?;
-                Ok(v.check_password(&password, kf.as_deref().map(|k| k.as_slice()))?)
-            });
-            if let Err(e) = checked {
-                if e.code == 3 {
-                    audit::log_refused(&mut v);
-                }
-                crate::held::give_back(v);
-                return Err(e);
-            }
             PASSWORD_NOW.with(|p| p.set(true));
             crate::daemon::approve();
+        }
+        // Unlocked earlier: a log damaged, removed or full since then stops this
+        // command before it reads anything (its access couldn't be logged). A lock
+        // while the password was being checked ends it too.
+        if let Err(e) = locked_meanwhile().and_then(|()| Ok(v.check_audit()?)) {
+            crate::held::give_back_refused(v);
+            return Err(e);
         }
         return Ok(Held(Some(v)));
     }
@@ -914,12 +961,26 @@ fn open(args: &VaultArgs, input: &mut Input) -> Res<Held> {
     Ok(v)
 }
 
+/// A lock or the kill switch came while this command was unlocking: it ends here,
+/// without the vault (dropped by the caller) and without approving anyone.
+fn locked_meanwhile() -> Res<()> {
+    if crate::held::still_current() {
+        Ok(())
+    } else {
+        Err(Failure {
+            code: 1,
+            message: "the vault was locked while this command was unlocking it; run it again".into(),
+            details: vec![],
+        })
+    }
+}
+
 /// Unlock with quick unlock where it is on and someone is there, else (or when it
 /// doesn't work) with the password.
 fn unlock_quick_or_password(args: &VaultArgs, input: &mut Input) -> Res<Vault> {
     if let Some((mut vault, notices)) = quick::try_unlock(args, input)? {
         tell(&notices);
-        crate::held::fresh();
+        locked_meanwhile()?;
         audit::log_quick_unlock(&mut vault)?;
         return Ok(vault);
     }
@@ -931,14 +992,29 @@ fn unlock_quick_or_password(args: &VaultArgs, input: &mut Input) -> Res<Vault> {
 /// is already unlocked. Returns it with the key file.
 #[allow(clippy::type_complexity)]
 fn open_confirmed(args: &VaultArgs, input: &mut Input) -> Res<(Held, Zeroizing<String>, Option<Zeroizing<Vec<u8>>>)> {
-    if let Some(v) = crate::held::take() {
-        let v = Held(Some(v));
-        let kf = key_file(args)?;
-        let password = input.secret("Master password: ")?;
-        v.check_password(&password, kf.as_deref().map(|k| k.as_slice()))?;
+    if let Some(mut v) = crate::held::take() {
+        let checked = key_file(args).and_then(|kf| {
+            let password = input.secret("Master password: ")?;
+            v.check_password(&password, kf.as_deref().map(|k| k.as_slice()))?;
+            Ok((password, kf))
+        });
+        let (password, kf) = match checked {
+            Ok(c) => c,
+            Err(e) => {
+                if e.code == 3 {
+                    audit::log_refused(&mut v);
+                }
+                crate::held::give_back_refused(v);
+                return Err(e);
+            }
+        };
         PASSWORD_NOW.with(|p| p.set(true));
         crate::daemon::approve();
-        return Ok((v, password, kf));
+        if let Err(e) = locked_meanwhile().and_then(|()| Ok(v.check_audit()?)) {
+            crate::held::give_back_refused(v);
+            return Err(e);
+        }
+        return Ok((Held(Some(v)), password, kf));
     }
     let (v, password, kf) = unlock(args, input)?;
     PASSWORD_NOW.with(|p| p.set(true));
@@ -1022,7 +1098,7 @@ pub(crate) fn needs_own_lock(cmd: &VaultCmd) -> bool {
         cmd,
         VaultCmd::Backup(
             account::BackupCmd::Create | account::BackupCmd::Delete { .. } | account::BackupCmd::Restore { .. }
-        ) | VaultCmd::Device(_)
+        ) | VaultCmd::Device(account::DeviceCmd::Reset { .. })
     )
 }
 
@@ -1052,7 +1128,7 @@ fn unlock_logged(
         }
     };
     tell(&notices);
-    crate::held::fresh();
+    locked_meanwhile()?;
     if log {
         audit::log_unlock(&mut vault)?;
     } else {
@@ -1182,8 +1258,14 @@ fn split_template_field(arg: &str) -> Res<(&str, Option<FieldKind>)> {
 
 /// Argument checks that need no vault: run before the (slow) unlock.
 fn check_args(a: &ItemArgs) -> Res<()> {
-    for f in &a.fields {
+    for f in a.fields.iter().chain(&a.new_fields) {
         split_field(f)?;
+    }
+    if a.new_secrets
+        .iter()
+        .any(|l| l.trim().is_empty() || l.chars().any(char::is_control))
+    {
+        return Err(Failure::usage("--new-secret label is empty or has control characters"));
     }
     for r in &a.refs {
         split_ref(r)?;
@@ -1255,7 +1337,39 @@ fn rng(e: passback_vault::item::ItemError) -> Failure {
 /// Apply the non-secret options. A `--field` that targets a secret field (see
 /// [`Item::needs_secret`], e.g. a card `number`, by label or field id) is refused:
 /// its value would be on the command line.
+/// A field that must be new: no field may have `label` as its name or its id
+/// (otherwise a "new" field would land on an imported field whose id is that word).
+fn add_new_field(item: &mut Item, label: &str, value: Zeroizing<String>, kind: FieldKind) -> Res<()> {
+    if label.is_empty() || label.chars().any(char::is_control) {
+        return Err(Failure::usage("a new field's name is empty or has control characters"));
+    }
+    if item
+        .fields
+        .iter()
+        .any(|f| f.id == label || f.label.eq_ignore_ascii_case(label))
+    {
+        return Err(Failure::usage(format!(
+            "the item already has a field named {:?} (or with that id)",
+            line(label).to_string()
+        )));
+    }
+    item.push_field(label, value, kind, Default::default()).map_err(rng)?;
+    Ok(())
+}
+
 fn apply_plain(item: &mut Item, a: &ItemArgs) -> Res<()> {
+    for f in &a.new_fields {
+        let (label, value) = split_field(f)?;
+        let label = label.trim();
+        // As for --field: a name that is secret by itself (template, `password`...) is
+        // never taken from the command line.
+        if item.needs_secret(label) {
+            return Err(Failure::usage(format!(
+                "{label:?} is a secret field; command-line arguments are visible to other programs"
+            )));
+        }
+        add_new_field(item, label, Zeroizing::new(value.to_owned()), FieldKind::Text)?;
+    }
     for f in &a.fields {
         let (label, value) = split_field(f)?;
         if item.needs_secret(label) {
@@ -1382,6 +1496,8 @@ fn show_big(json_out: bool, e: &Entry, field: &str, value: &str, qr: bool) -> Re
 /// `keep` with what `dup` has and it lacks (see `merge-items`).
 fn merge_into(keep: &Entry, dup: &Entry) -> Res<Item> {
     let mut it = keep.item.clone();
+    // The duplicate's values move here: so does its re-prompt.
+    it.reprompt |= dup.item.reprompt;
     for f in &dup.item.fields {
         if it.fields.iter().any(|x| x.label == f.label && x.value == f.value) {
             continue;
@@ -1463,11 +1579,31 @@ thread_local! {
     static PASSWORD_NOW: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+/// The running command checked the master password (or a quick confirmation): its
+/// client is authenticated for this request even where no approval can be kept (a
+/// terminal session that can't be told).
+pub(crate) fn password_now() -> bool {
+    PASSWORD_NOW.with(std::cell::Cell::get)
+}
+
 /// For an item with re-prompt: the master password, again, unless it was typed in
 /// this command (a plain command unlocks with it; an unlocked `shell`, daemon client
 /// or browser doesn't).
 fn reprompt(v: &mut Vault, e: &Entry, args: &VaultArgs, input: &mut Input) -> Res<()> {
-    if !e.item.reprompt || PASSWORD_NOW.with(|p| p.get()) {
+    if PASSWORD_NOW.with(|p| p.get()) {
+        return Ok(());
+    }
+    // The item itself, or an item one of its references reads from.
+    if !v.needs_reprompt(&e.id, &e.item)? {
+        return Ok(());
+    }
+    confirm_again(v, args, input)
+}
+
+/// The master password again (or quick confirmation), unless it was typed in this
+/// command: for a step that reveals or unprotects re-prompt items.
+fn confirm_again(v: &mut Vault, args: &VaultArgs, input: &mut Input) -> Res<()> {
+    if PASSWORD_NOW.with(|p| p.get()) {
         return Ok(());
     }
     if quick::try_confirm(v, input)? {
@@ -1487,15 +1623,20 @@ fn reprompt(v: &mut Vault, e: &Entry, args: &VaultArgs, input: &mut Input) -> Re
 fn apply_secrets(item: &mut Item, a: &ItemArgs, input: &mut Input) -> Res<()> {
     for label in &a.secrets {
         let label = label.trim();
-        let value = input.secret(&format!("{}: ", line(label)))?;
+        let value = input.secret_value(&format!("{}: ", line(label)))?;
         // Keep a concealed kind the field already has (or its template gives it), e.g.
         // `totp` or a kind from a newer Passback; otherwise make it a secret.
         let keep = item.kind_for(label).is_some_and(|k| k.is_concealed());
         let kind = (!keep).then_some(FieldKind::Secret);
         item.set_field(label, value, kind).map_err(rng)?;
     }
+    for label in &a.new_secrets {
+        let label = label.trim();
+        let value = input.secret_value(&format!("{}: ", line(label)))?;
+        add_new_field(item, label, value, FieldKind::Secret)?;
+    }
     if a.totp {
-        let value = input.secret("One-time password seed (otpauth:// URI or base32 secret): ")?;
+        let value = input.secret_value("One-time password seed (otpauth:// URI or base32 secret): ")?;
         // The error never quotes the value: it is the seed.
         Otp::parse(&value).map_err(|e| Failure::usage(e.to_string()))?;
         // Replaces the item's one-time password if it has one.
@@ -1510,7 +1651,7 @@ fn apply_secrets(item: &mut Item, a: &ItemArgs, input: &mut Input) -> Res<()> {
         let notes = if p.as_os_str() == "-" {
             input.rest()?
         } else {
-            let f = std::fs::File::open(p).map_err(|e| Failure::other(format!("cannot read notes file: {e}")))?;
+            let f = open_user_file(p).map_err(|e| Failure::other(format!("cannot read notes file: {e}")))?;
             utf8(read_bounded(f, MAX_STDIN, "the notes file")?, "the notes file")?
         };
         item.notes = (!notes.is_empty()).then_some(notes);
@@ -1997,7 +2138,7 @@ pub fn run(cmd: VaultCmd, args: &VaultArgs, json_out: bool) -> Res<()> {
     // command that reads no secret at all.
     let stdin = match &cmd {
         VaultCmd::Add { edit, .. } | VaultCmd::Edit { edit, .. } => Some((
-            1 + edit.secrets.len() + usize::from(edit.totp),
+            1 + edit.secrets.len() + edit.new_secrets.len() + usize::from(edit.totp),
             edit.notes_file.as_deref() == Some(Path::new("-")),
         )),
         VaultCmd::Generate { what, out, .. } => match what {
@@ -2043,6 +2184,7 @@ pub fn run(cmd: VaultCmd, args: &VaultArgs, json_out: bool) -> Res<()> {
 
 fn run_cmd(cmd: VaultCmd, args: &VaultArgs, json_out: bool, input: &mut Input) -> Res<()> {
     audit::begin(&cmd);
+    crate::held::begin_command();
     PASSWORD_NOW.with(|p| p.set(false));
     match cmd {
         VaultCmd::Init {
@@ -2428,7 +2570,7 @@ fn run_cmd(cmd: VaultCmd, args: &VaultArgs, json_out: bool, input: &mut Input) -
             if file.as_os_str() == "-" {
                 return Err(Failure::usage("attach reads a file, not stdin"));
             }
-            let f = std::fs::File::open(&file).map_err(|e| Failure::other(format!("cannot read the file: {e}")))?;
+            let f = open_user_file(&file).map_err(|e| Failure::other(format!("cannot read the file: {e}")))?;
             let data = read_bounded(
                 f,
                 passback_vault::attachments::MAX_ATTACHMENT,
@@ -2482,6 +2624,8 @@ fn run_cmd(cmd: VaultCmd, args: &VaultArgs, json_out: bool, input: &mut Input) -
             item,
             edit,
             unset,
+            rename,
+            expect_version,
             untag,
             remove_url,
             unfavorite,
@@ -2495,6 +2639,15 @@ fn run_cmd(cmd: VaultCmd, args: &VaultArgs, json_out: bool, input: &mut Input) -
             report::check_names(&include, "--include")?;
             let mut v = open(args, input)?;
             let e = v.find(&item)?;
+            if expect_version.is_some_and(|n| n != e.version) {
+                return Err(VaultError::Conflict.into());
+            }
+            // Turning re-prompt off is guarded like what it protects: otherwise an
+            // unlocked session (daemon client, browser) could switch it off and then
+            // read the secret without the password.
+            if no_reprompt {
+                reprompt(&mut v, &e, args, input)?;
+            }
             let mut it = e.item.clone();
             // Judge `--field` targets on the item as stored, before any `--unset`: removing
             // a secret field and re-adding it from argv must not turn it into plain text.
@@ -2503,6 +2656,16 @@ fn run_cmd(cmd: VaultCmd, args: &VaultArgs, json_out: bool, input: &mut Input) -
             for name in &unset {
                 if !it.remove_field(name) {
                     return Err(Failure::usage(format!("the item has no field {name:?}")));
+                }
+            }
+            for r in &rename {
+                let (name, new) = r
+                    .split_once('=')
+                    .ok_or_else(|| Failure::usage("--rename takes FIELD=NEW-NAME"))?;
+                match it.rename_field(name, new) {
+                    Ok(true) => {}
+                    Ok(false) => return Err(Failure::usage(format!("the item has no field {name:?}"))),
+                    Err(e) => return Err(Failure::usage(e.to_string())),
                 }
             }
             apply_template_fields(&mut it, &edit)?;
@@ -2671,6 +2834,9 @@ fn run_cmd(cmd: VaultCmd, args: &VaultArgs, json_out: bool, input: &mut Input) -
             let mut v = open(args, input)?;
             let e = v.find(&item)?;
             if let Some(n) = restore {
+                // An old version may predate re-prompt: bringing it back takes the
+                // protection off, so it is guarded like a reveal.
+                reprompt(&mut v, &e, args, input)?;
                 let new = v.restore_version(&e, n, now_ms())?;
                 if json_out {
                     print_json(json!({"id": new.id_hex(), "version": new.version, "restored_from": n}))?;
